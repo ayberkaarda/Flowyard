@@ -9,11 +9,11 @@
 [![CI](https://github.com/ayberkaarda/Flowyard/actions/workflows/ci.yml/badge.svg)](https://github.com/ayberkaarda/Flowyard/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-<img src="docs/images/design/01-run-detail.png" alt="Flowyard çalıştırma detay ekranının tasarım maketi: görevleri durumlarına göre renklendirilmiş iş akışı DAG'i, görev sayılarını gösteren çalıştırma başlığı ve canlı olay ve log paneli" width="900">
+<img src="docs/images/app/01-run-live.png" alt="15 görevli etl-nightly iş akışının canlı bir çalıştırmasını gösteren Flowyard dashboard'u: soldan sağa yerleştirilmiş DAG'de 8 görev başarılı, join-orders-customers çalışıyor, kalanlar bekliyor; kalan lease süresini ve idempotency anahtarını gösteren görev paneli ve süren denemeyi takip eden canlı log" width="900">
 
 </div>
 
-> **Yayın öncesi.** Motorun çekirdeği uçtan uca çalışıyor: döngü tespitli, sürümlenen iş akışı tanımları, çalıştırmalar, SKIP LOCKED ile görev alma döngüsü, fencing'li tamamlama ve alt görevlerin terfisi, heartbeat ile yenilenen lease'ler, lease reaper, full-jitter backoff ile yeniden denemeler ve yeniden kuyruğa alınabilen dead-letter kuyruğu. Hepsi REST API üzerinden kullanılabiliyor ve entegrasyon ile container testleriyle kapsanıyor. Canlı olay akışı ve dashboard şu anda geliştiriliyor (Faz 4); bu yüzden aşağıdaki görseller ekran görüntüsü değil, o dashboard'un tasarım maketleri. Ayrıntılar için [Proje durumu](#proje-durumu).
+> **Yayın öncesi.** Faz 0-4 tamamlandı: döngü tespitli, sürümlenen iş akışı tanımları, çalıştırmalar, SKIP LOCKED ile görev alma döngüsü, fencing'li tamamlama ve alt görevlerin terfisi, heartbeat ile yenilenen lease'ler, lease reaper, full-jitter backoff ile yeniden denemeler, yeniden kuyruğa alınabilen dead-letter kuyruğu, canlı olay akışı ve React dashboard; bunlara ek olarak operatör token'ı ile kimlik doğrulama ve çalıştırma iptali. Hepsi entegrasyon, container ve tarayıcı üzerinden uçtan uca testlerle kapsanıyor. Sırada Faz 5 var: gözlemlenebilirlik (OpenTelemetry, Grafana dashboard'u) ve benchmark'lar. Ayrıntılar için [Proje durumu](#proje-durumu).
 
 **Göz atmaya değer:**
 
@@ -23,6 +23,14 @@
 - **Alt görev terfisi run satırı kilidi altında.** Her tamamlama önce run satırını kilitler; böylece aynı anda biten iki ebeveyn ortak alt görevlerini birlikte gözden kaçıramaz. Sınırlı bir güvenlik taraması (safety sweep), çöken bir worker'ın yarım bıraktığı her şey için aynı idempotent kuralları yeniden uygular ([Completion and promotion](docs/execution-model.md#completion-and-promotion), [Safety sweep](docs/execution-model.md#safety-sweep)).
 - **Gerçek bir öldürme testi.** `KillWorkerContainerIT` iki worker sürecini container içinde çalıştırır, uzun bir görevi yürüten worker'a `SIGKILL` gönderir ve diğer worker'ın görevi lease + reaper aralığı içinde devraldığını ve çalıştırmanın başarıyla bittiğini doğrular. Testin kısa lease ayarıyla görev, öldürmeden yaklaşık 3,3 sn sonra geri alınıyor ([Tests](docs/execution-model.md#tests)).
 - **Döngüyü adıyla söyleyen hatalar.** Tanımlar Kahn algoritmasıyla doğrulanır; sıralanamayan görevler içinde gerçek döngüler aranır. Böylece `400` yanıtı yalnızca "geçersiz" demek yerine `dependency cycle: a -> b -> c -> a` der ([Validation](docs/workflow-definition.md#validation)).
+- **Canlı güncellemeler doğrudan veritabanından.** Trigger'lar her durum değişikliğinde, lease yenilemesinde ve log satırında `pg_notify` çağırır; PostgreSQL bunları commit anında ve commit sırasıyla teslim eder, böylece akış geri alınmış (rollback) bir değişikliği asla göstermez. API bunları Server-Sent Events ile dağıtır; tarayıcı akışı 30 sn içinde geçerliliğini yitiren tek kullanımlık bir bilet (ticket) ile açar, böylece operatör token'ı hiçbir URL'de görünmez. Tarayıcı üzerinden çalışan uçtan uca test, veritabanı zaman damgasından sayfaya varışa kadar geçen teslim süresini ölçer ve 95. yüzdeliğin 300 ms'nin altında olduğunu doğrular; son CI çalıştırmalarında medyan 4-6 ms, 95. yüzdelik 13-35 ms ölçüldü ([Event stream](docs/api.md#event-stream-get-events), [ADR-0003](docs/adr/0003-sse-over-websockets.md)).
+- **Varsayılan olarak kilitli.** Her route operatör token'ı ister ve API token olmadan başlamayı reddeder. `http.call` loopback, özel ağ, link-local ve diğer iç hedefleri izin verilmedikçe reddeder ve kontrolü host adının gerçekten çözümlendiği, bağlantının açıldığı adres üzerinde yapar; böylece DNS rebinding ile atlatılamaz. Her yönlendirme (redirect) adımı yeniden kontrol edilir. API ve worker PostgreSQL'e yalnızca satır okuyup yazabilen, superuser olmayan bir rolle bağlanır ([Authentication](docs/api.md#authentication), [http.call destinations](docs/workflow-definition.md#httpcall-destinations-and-redirects), [Database roles](docs/deployment.md#database-roles)).
+
+## Demo
+
+<img src="docs/images/app/demo.webp" alt="Flowyard dashboard'unun kaydı: bir çalıştırma başlar, görev düğümleri başarılı oldukça yeşile döner, bir worker görevin ortasında öldürülür, lease süresi dolunca görevi başka bir worker geri alır ve çalıştırma tamamlanır" width="900">
+
+Kayıt, çalışan bir yığına bağlı gerçek dashboard'u gösterir: bir worker görev çalıştırırken öldürülür, lease reaper görevi başka bir worker'a verir ve çalıştırma yine de tamamlanır.
 
 ## Özellikler
 
@@ -35,7 +43,10 @@
 - **Idempotency anahtarları.** Çalıştırma başına bir kez işlenen, görev başına bir şablon (`{workflow}:{runId}:{taskKey}`) handler'lara iletilir; `http.call` bunu `Idempotency-Key` başlığı olarak gönderir.
 - **Yerleşik handler'lar.** `echo`, `sleep`, `http.call` ve `fail.randomly` (seed verilebilir, kaos denemeleri için).
 - **Düzgün kapanış.** Duran bir worker yeni görev almayı bırakır, süren görevlere bir bekleme süresi tanır, kalanları fencing'li bir güncellemeyle serbest bırakır.
-- **Geliştiriliyor:** canlı olay akışı (PostgreSQL `LISTEN/NOTIFY`, Server-Sent Events ile dağıtılır) ve DAG grafiği, çalıştırma listesi, görev inceleyici ve dead-letter sayfasıyla React dashboard ([ADR-0003](docs/adr/0003-sse-over-websockets.md)).
+- **Çalıştırma iptali.** `POST /runs/{id}/cancel` çalıştırmayı ve bitmemiş bütün görevlerini tek transaction içinde iptal eder; süren bir deneme fencing ile dışarıda bırakılır ve sonucu atılır ([Cancel](docs/execution-model.md#cancel)).
+- **Canlı olay akışı.** PostgreSQL `LISTEN/NOTIFY`, Server-Sent Events ile dağıtılır; istemci başına sınırlı kuyruklar, keepalive'lar ve dinleyici yeniden bağlandığında bir resync sinyali ([docs/api.md](docs/api.md#event-stream-get-events)).
+- **Dashboard.** Canlı DAG grafiği, çalıştırma listesi, deneme geçmişi ve canlı log içeren görev inceleyici, iş akışı sürümleri, reddedilen döngüleri gösteren tanım editörü, dead-letter sayfası, iptal ve yeniden kuyruğa alma eylemleri ve koyu temayla React uygulaması.
+- **Operatör token'ı.** Tek bir bearer token, API'nin bütün route'larını ve dashboard girişini korur; sağlık kontrolleri açık kalır ([Authentication](docs/api.md#authentication)).
 
 Hedef dışı olanlar: rastgele kod yükleme veya sandbox (görev handler'ları worker kodunda kayıtlıdır) ve exactly-once teslim. Flowyard, idempotency anahtarlarıyla birlikte at-least-once teslim sağlar.
 
@@ -80,7 +91,7 @@ flowchart LR
   Workers -.-> OTEL
 ```
 
-Bu diyagramdaki olay akışı ve OpenTelemetry hattı hedef tasarımdır; Faz 4 ve Faz 5'te gelecekler.
+Bu diyagramdaki olay akışı çalışıyor; OpenTelemetry hattı ise hedef tasarımdır ve Faz 5'te gelecek.
 
 **Kritik yol: claim, heartbeat, çökme, geri alma**
 
@@ -104,69 +115,69 @@ sequenceDiagram
 
 Yürütme durumunu değiştiren bütün SQL `common` modülündedir; yeniden deneme politikası, lease reaper ve dead-letter'dan yeniden kuyruğa alma da orada bir kez uygulanır. Böylece API ve worker'lar, bir hata nerede tespit edilirse edilsin ona aynı anlamı verir. Modelin tamamı [docs/execution-model.md](docs/execution-model.md) dosyasında, arkasındaki kararlar [docs/adr/](docs/adr/) klasöründe.
 
-## Tasarım önizlemesi
+## Ekran görüntüleri
 
-Bunlar Faz 4'te geliştirilen dashboard'un tasarım maketleridir; dashboard yayınlandığında yerlerini gerçek ekran görüntüleri alacak.
+Çalışan yığından (`docker compose up`) headless bir tarayıcıyla alınmıştır.
 
-### Çalıştırma detayı
+### Canlı çalıştırma
 
-Soldan sağa yerleştirilmiş iş akışı DAG'i, her görev durumuna göre renklendirilmiş; çalıştırma başlığı, görev sayıları ve canlı olay ve log paneli.
+Süren bir çalıştırma: DAG olay akışından gelen değişikliklerle dolar, seçili görev kalan lease süresini ve idempotency anahtarını gösterir, canlı log da süren denemeyi takip eder.
 
-![Çalıştırma detayı maketi](docs/images/design/01-run-detail.png)
+![etl-nightly iş akışının canlı çalıştırması](docs/images/app/01-run-live.png)
 
-### Çalıştırma detayı, koyu tema
+### Canlı çalıştırma, koyu tema
 
 Aynı ekranın koyu teması.
 
-![Çalıştırma detayı koyu tema maketi](docs/images/design/02-run-detail-dark.png)
+![Koyu temada canlı çalıştırma](docs/images/app/02-run-live-dark.png)
 
 ### Çalıştırmalar
 
-Son çalıştırmalar, en yeni en üstte; iş akışı ve sürümü, durum, görev ilerlemesi ve süre, iş akışına göre filtrelenebilir.
+Son çalıştırmalar, en yeni en üstte; durum, görev başına ilerleme noktaları, başlama zamanı ve süre. Duruma ve iş akışına göre filtrelenebilir, canlı güncellenir.
 
-![Çalıştırma listesi maketi](docs/images/design/03-runs.png)
+![Çalıştırma listesi](docs/images/app/03-runs.png)
 
 ### Dead letter'lar
 
-Dead-letter kuyruğundaki görevler; çalıştırmaları, iş akışı sürümü, hata nedeni, son hata ve deneme sayısıyla birlikte, her görev için bir yeniden kuyruğa alma eylemi.
+Deneme hakkı biten görevler; burada hedef politikasının reddettiği, özel bir adrese giden bir `http.call`. Son hata, deneme geçmişi, bekleyen alt görevler ve yeniden kuyruğa alma eylemiyle.
 
-![Dead letter maketi](docs/images/design/04-dead-letters.png)
+![Dead-letter kuyruğu](docs/images/app/04-dead-letters.png)
 
 ### İş akışları
 
-Kayıtlı iş akışları; en son sürüm, sürüm geçmişi ve saklanan tanım.
+Kayıtlı iş akışları, sürüm geçmişleri ve seçili sürümün saklanan tanımı.
 
-![İş akışları maketi](docs/images/design/05-workflows.png)
+![İş akışları ve sürümleri](docs/images/app/05-workflows.png)
 
 ### Reddedilen döngü
 
-`400` ile reddedilmiş bir tanım: adıyla gösterilen bağımlılık döngüsü dahil doğrulama ihlalleri.
+Döngü içeren bir tanımı kaydetmeye çalışmak: `400` problem yanıtı döngüyü adıyla söyler, editör döngüyü oluşturan satırları işaretler ve döngü çizilir.
 
-![Reddedilen iş akışı döngüsü maketi](docs/images/design/06-workflow-cycle-rejected.png)
+![Bağımlılık döngüsü yüzünden reddedilen iş akışı kaydı](docs/images/app/06-register-cycle.png)
 
-### Görev inceleyici
+### İptal edilen çalıştırma
 
-Tek bir görevin ayrıntıları: durum, denemeler, lease sahibi, idempotency anahtarı, girdi, çıktı, son hata ve deneme başına log satırları.
+Bir görev çalışırken iptal edilen çalıştırma: bitmemiş görevler `Cancelled` olur ve log, süren denemenin fencing ile dışarıda bırakıldığını kaydeder.
 
-![Görev inceleyici maketi](docs/images/design/07-task-inspector.png)
+![İptal edilen çalıştırma](docs/images/app/07-run-cancelled.png)
 
-### Kaos zaman çizelgesi
+### Giriş
 
-Çalıştırma ortasında öldürülen bir worker: kaçırılan heartbeat'ler, süresi dolan lease, görevi geri alan reaper ve görevi bitiren başka bir worker.
+Dashboard operatör token'ını ister ve yalnızca açık tarayıcı sekmesinde tutar.
 
-![Kaos zaman çizelgesi maketi](docs/images/design/08-chaos-timeline.png)
+![Giriş ekranı](docs/images/app/08-sign-in.png)
 
-### Boş ve yükleniyor durumları
+### Öldürülen worker, geri alınan görev
 
-Her sayfanın henüz veri yokken ve veri yüklenirken gösterdikleri.
+`reconcile` görevini çalıştıran worker öldürüldü: lease süresi dolunca 1. deneme geri alındı olarak işaretlenir, 2. deneme diğer worker'da çalışır.
 
-![Boş ve yükleniyor durumları maketi](docs/images/design/09-empty-loading-states.png)
+![Öldürülen bir worker'dan geri alınan görevli çalıştırma](docs/images/app/09-run-retry.png)
 
 ### Tasarım sistemi
 
-Her görev durumu için renk token'ları, tipografi (IBM Plex Sans ve Mono) ve ortak bileşenler.
+Tasarım aşamasından: her görev durumu için renk token'ları, tipografi (IBM Plex Sans ve Mono) ve ortak bileşenler.
 
-![Tasarım sistemi maketi](docs/images/design/10-design-system.png)
+![Tasarım sistemi](docs/images/design/10-design-system.png)
 
 ## Teknoloji yığını
 
@@ -184,37 +195,56 @@ Her görev durumu için renk token'ları, tipografi (IBM Plex Sans ve Mono) ve o
 
 **Gereksinimler:** Docker ve Docker Compose. Container dışında derlemek için: JDK 21; dashboard için Node.js 22.12 veya üstü ve pnpm.
 
+API'nin her route'u, `FLOWYARD_API_TOKEN` değişkeninden okunan operatör token'ını ister. Compose, belgelenmiş bir geliştirme varsayılanına geri düşer; API bunu kabul eder ama yüksek sesle uyarı loglar. Yığına sizden başka biri erişebilmeden önce kendi token'ınızı belirleyin (varsayılan değer ve diğer gizli bilgiler [docs/deployment.md](docs/deployment.md#secrets-to-change) dosyasında listelenir):
+
 ```sh
 git clone https://github.com/ayberkaarda/Flowyard.git
 cd Flowyard
+export FLOWYARD_API_TOKEN="$(openssl rand -base64 32)"   # at least 24 characters
 docker compose up --build
 ```
 
-Bu komut PostgreSQL'i, http://localhost:8080 adresinde API'yi, bir worker'ı ve http://localhost:3000 adresinde dashboard'u başlatır. `scripts/smoke.sh` çalışan bir yığını kontrol eder (API sağlığı `UP`, dashboard `200`).
+Bu komut PostgreSQL'i, http://localhost:8080 adresinde API'yi, bir worker'ı ve http://localhost:3000 adresinde dashboard'u başlatır; dashboard'a aynı token ile giriş yaparsınız. İki port da `127.0.0.1` adresine bağlıdır. `scripts/smoke.sh` çalışan bir yığını kontrol eder (API sağlığı `UP`, token olmadan `401`, token ile `200`, dashboard `200`).
 
 15 görevli örnek iş akışını kaydedin, bir çalıştırma başlatın ve izleyin:
 
 ```sh
+AUTH="Authorization: Bearer $FLOWYARD_API_TOKEN"
+
 # Register (201 for a new version, 200 if the definition is unchanged)
-curl -s -X POST http://localhost:8080/workflows \
+curl -s -X POST http://localhost:8080/workflows -H "$AUTH" \
   -H 'Content-Type: application/json' --data @examples/etl-15.json
 
 # Start a run of the latest version; the body is optional
-curl -s -X POST http://localhost:8080/workflows/etl-nightly/runs \
+curl -s -X POST http://localhost:8080/workflows/etl-nightly/runs -H "$AUTH" \
   -H 'Content-Type: application/json' -d '{"params": {}}'
 
 # Run state, task counts, tasks and edges (use the id returned above)
-curl -s http://localhost:8080/runs/<run-id>
+curl -s -H "$AUTH" http://localhost:8080/runs/<run-id>
 
 # Recent runs, and the dead-letter queue
-curl -s 'http://localhost:8080/runs?page=0&size=20'
-curl -s 'http://localhost:8080/dlq?page=0&size=20'
+curl -s -H "$AUTH" 'http://localhost:8080/runs?page=0&size=20'
+curl -s -H "$AUTH" 'http://localhost:8080/dlq?page=0&size=20'
 
 # Requeue a dead-lettered task
-curl -s -X POST http://localhost:8080/dlq/<task-id>/requeue
+curl -s -X POST -H "$AUTH" http://localhost:8080/dlq/<task-id>/requeue
+
+# Cancel a run that has not finished (409 if it already has)
+curl -s -X POST -H "$AUTH" http://localhost:8080/runs/<run-id>/cancel
 ```
 
-Örnek `fail.randomly` kullandığı için bazı çalıştırmalar yeniden dener, birkaçı da bir görevi dead-letter kuyruğuna düşürebilir. Çökmeden kurtulmayı görmek için daha fazla worker çalıştırın (`docker compose up --scale worker=3`) ve bir çalıştırma sürerken bunlardan birini `docker kill` ile durdurun. Bütün endpoint'ler [docs/workflow-definition.md](docs/workflow-definition.md#endpoints) dosyasında listelenir.
+Bir çalıştırmanın olay akışını izleyin. Başlık gönderebilen bir istemci token'ı doğrudan kullanabilir; tarayıcı ise 30 sn geçerli, tek kullanımlık bir bilet kullanır:
+
+```sh
+# With the token
+curl -N -H "$AUTH" "http://localhost:8080/events?runId=<run-id>"
+
+# With a ticket, as the dashboard does
+TICKET=$(curl -s -X POST -H "$AUTH" http://localhost:8080/events/tickets | sed 's/.*"ticket":"\([^"]*\)".*/\1/')
+curl -N "http://localhost:8080/events?ticket=$TICKET&runId=<run-id>"
+```
+
+Örnek `fail.randomly` kullandığı için bazı çalıştırmalar yeniden dener, birkaçı da bir görevi dead-letter kuyruğuna düşürebilir. Çökmeden kurtulmayı görmek için daha fazla worker çalıştırın (`docker compose up --scale worker=3`) ve bir çalıştırma sürerken bunlardan birini `docker kill` ile durdurun. Bütün endpoint'ler ve olaylar [docs/api.md](docs/api.md) dosyasında listelenir.
 
 ## Testleri çalıştırma
 
@@ -226,9 +256,11 @@ curl -s -X POST http://localhost:8080/dlq/<task-id>/requeue
 cd web
 pnpm install
 pnpm lint && pnpm test && pnpm build
+pnpm exec playwright install chromium   # once
+pnpm e2e                                # browser end-to-end tests against a running stack
 ```
 
-Entegrasyon testleri PostgreSQL'i Testcontainers ile başlatır, bu yüzden Docker'ın çalışıyor olması gerekir. `container` etiketli testler gerçek worker boot jar'larını `eclipse-temurin:21-jre` container'larında çalıştırır; bunlar `check` ve `build` görevlerinin de içerdiği ayrı `containerTest` görevinde bulunur.
+Entegrasyon testleri PostgreSQL'i Testcontainers ile başlatır, bu yüzden Docker'ın çalışıyor olması gerekir. `container` etiketli testler gerçek worker boot jar'larını `eclipse-temurin:21-jre` container'larında çalıştırır; bunlar `check` ve `build` görevlerinin de içerdiği ayrı `containerTest` görevinde bulunur. Uçtan uca testler headless Chromium ile http://localhost:3000 adresine (`E2E_BASE_URL`) bağlanır ve `FLOWYARD_API_TOKEN` ile giriş yapar.
 
 ## CI
 
@@ -237,19 +269,21 @@ Tek bir workflow, `ci`, pull request'lerde ve `main` dalına yapılan push'larda
 - **backend:** JDK 21 ve `./gradlew build`, container testleri dahil.
 - **web:** pnpm ve Node 22, `pnpm install --frozen-lockfile`, ardından lint, testler ve build.
 - **smoke:** ikisinden sonra `docker compose up --wait` bütün yığını ayağa kaldırır ve `scripts/smoke.sh` kontrol eder.
+- **e2e:** smoke'tan sonra yığın yeniden başlatılır ve Playwright testleri ona karşı headless Chromium ile çalışır: canlı güncellemeler ve gecikme ölçümüyle başarıyla biten bir çalıştırma, reddedilen bir döngü ve iptal edilen bir çalıştırma.
 
 Bir pull request ancak CI yeşilken birleştirilir.
 
 ## Güvenlik notları
 
-Flowyard yayın öncesi aşamadadır ve yalnızca güvenilir bir ağda, örneğin kendi makinenizde çalıştırılmak üzere tasarlanmıştır:
+Flowyard yayın öncesi aşamadadır. Kendi makinenizde güvenle çalıştırılabilir ve daha fazlası için sağlamlaştırılmıştır, ancak tek bir operatörü vardır ve kullanıcı hesabı yoktur:
 
-- **Henüz kimlik doğrulama yok.** API'ye erişebilen herkes iş akışı kaydedebilir, çalıştırma başlatabilir ve dead-letter'daki görevleri yeniden kuyruğa alabilir.
-- **`http.call` her hosta erişebilir.** URL'yi iş akışı tanımı belirler; worker, iç servisler dahil erişebildiği her adresi çağırır. Henüz bir izin listesi (allowlist) yok.
-- **Varsayılan kimlik bilgileri.** Compose dosyası PostgreSQL için sabit geliştirme kimlik bilgileri kullanır ve portunu dışarı açar.
-- **Mevcut önlemler:** istek gövdeleri ayrıştırılmadan önce boyutça sınırlanır, tanımlar sıkı doğrulanır (bilinmeyen alanlar reddedilir; görev, kenar ve girdi boyutu için limitler vardır), `http.call` yanıtları sınırlanır ve beklenmeyen hatalar iç ayrıntı vermeden genel bir `500` döner.
+- **Token ile kimlik doğrulama, kapalı varsayılan (fail closed).** Sağlık kontrolleri dışında her route `Authorization: Bearer <token>` ister; token sabit zamanda karşılaştırılır. API token olmadan ya da 24 karakterden kısa bir token ile başlamayı reddeder ve compose varsayılanı kullanıldığı sürece yüksek sesle uyarı loglar. Olay akışı bunun yerine tek kullanımlık bir bilet kabul eder, böylece token hiçbir zaman URL içinde taşınmaz ([Authentication](docs/api.md#authentication)).
+- **Dar ağ yüzeyi.** Compose, API'yi ve dashboard'u `127.0.0.1` adresine bağlar; PostgreSQL ve worker'ın actuator'ı hiç dışarı açılmaz. Başka makinelere sunmak için önüne TLS'li bir reverse proxy koyun ([Network exposure](docs/deployment.md#network-exposure)).
+- **En az yetkili veritabanı rolleri.** Migration'lar şema sahibi rolle, API ve worker ise yalnızca satır okuyup yazabilen bir rolle çalışır; ikisi de superuser değildir ([Database roles](docs/deployment.md#database-roles)).
+- **`http.call` hedef politikası.** Loopback, özel ağ, link-local (bulut metadata adresi dahil), CGNAT ve diğer genel olmayan adresler ile bunları içeren IPv6 biçimleri reddedilir. Kontrol, bağlantının açıldığı adresler üzerinde yapılır; her yönlendirme adımı yeniden kontrol edilir, `https`'ten `http`'ye yönlendirmeler reddedilir ve bir yönlendirme kaynağın (origin) dışına çıktığında kimlik bilgisi taşıyan başlıklar düşürülür. İç hedeflere worker üzerinde `FLOWYARD_WORKER_HTTP_ALLOW_HOSTS` ve `FLOWYARD_WORKER_HTTP_ALLOW_CIDRS` ile izin verilir ([http.call destinations](docs/workflow-definition.md#httpcall-destinations-and-redirects)).
+- **Limitler.** İstek gövdeleri ayrıştırılmadan önce boyutça sınırlanır, tanımlar sıkı doğrulanır (bilinmeyen alanlar reddedilir; görev, bağımlılık, kenar ve girdi boyutu için limitler vardır), `http.call` yanıtları ve zaman aşımları sınırlanır, olay akışı biletleri, aboneleri ve istemci başına kuyrukları sınırlar, beklenmeyen hatalar da iç ayrıntı vermeden genel bir `500` döner.
 
-Bir güvenlik incelemesi sürüyor; bulguları, proje hazır ilan edilmeden önce düzeltilecek.
+Yığının tamamı için bir güvenlik incelemesi yapıldı ve bulguları düzeltildi. Token'a sahip olan herkes API'nin sunduğu her şeyi yapabilir; henüz roller veya kullanıcı başına izinler yok.
 
 ## Proje durumu
 
@@ -259,32 +293,33 @@ Bir güvenlik incelemesi sürüyor; bulguları, proje hazır ilan edilmeden önc
 | P1 | Tanımlar ve çalıştırmalar: döngüleri adıyla bildiren doğrulama, sürümlenen tanımlar, çalıştırma oluşturma | Tamamlandı |
 | P2 | Görev alma ve yürütme: tek ifadelik SKIP LOCKED claim, handler kaydı, fencing'li tamamlama, run satırı kilidi altında alt görev terfisi, 1.000 görev x 8 worker exactly-once testi | Tamamlandı |
 | P3 | Lease'ler, yeniden denemeler, DLQ: heartbeat ile lease yenileme ve süreye dayalı kayıp tespiti, lease reaper, full-jitter backoff, yeniden kuyruğa alınabilen dead-letter kuyruğu, worker öldürme container testi | Tamamlandı |
-| P4 | Canlı olay akışı (`LISTEN/NOTIFY` ile SSE) ve dashboard: DAG grafiği, çalıştırmalar, görev inceleyici, dead-letter sayfası | Sürüyor |
-| P5 | Gözlemlenebilirlik ve sağlamlaştırma: OpenTelemetry trace ve metrikleri, Grafana dashboard'u, benchmark | Planlandı |
+| P4 | Canlı olay akışı (biletli `LISTEN/NOTIFY` ile SSE) ve dashboard: DAG grafiği, çalıştırmalar, görev inceleyici, iş akışları, dead-letter sayfası, tarayıcı üzerinden uçtan uca testler; ayrıca operatör token'ı ile kimlik doğrulama, çalıştırma iptali, `http.call` hedef politikası ve kısıtlı veritabanı rolleri | Tamamlandı |
+| P5 | Gözlemlenebilirlik ve sağlamlaştırma: OpenTelemetry trace ve metrikleri, Grafana dashboard'u, benchmark'lar | Sırada |
 
-P5'ten sonra isteğe bağlı modüller gelebilir; henüz takvime alınmadılar.
+P5'ten sonra, aralarında lider seçimli yüksek erişilebilir bir zamanlayıcının da bulunduğu isteğe bağlı modüller gelebilir; henüz takvime alınmadılar.
 
 ### Bilinen sınırlamalar
 
-- **Kimlik doğrulama ve yetkilendirme yok**, `http.call` için de dışarı çıkış izin listesi yok (bkz. [Güvenlik notları](#güvenlik-notları)).
-- **Exactly-once değil, at-least-once.** Lease'ini kaybeden bir worker, bunu fark etmeden önce yan etkilere yol açmış olabilir; handler'lar idempotent olmalıdır, idempotency anahtarları da bunun için vardır.
-- **Reaper'ı ve güvenlik taramasını tek bir API örneği çalıştırır.** İki örnek olsaydı ikisi de çalıştırırdı; bu güvenlidir (her değişiklik fencing'lidir ve yeniden kontrol edilir) ama gereksizdir. Lider seçimi yok.
+- **Tek operatör token'ı.** Kullanıcı hesapları, roller veya kullanıcı bazında denetim kaydı yok; token'a sahip olan her şeyi yapabilir (bkz. [Güvenlik notları](#güvenlik-notları)).
+- **Exactly-once değil, at-least-once.** Lease'ini kaybeden ya da çalıştırması iptal edilen bir worker, bunu fark etmeden önce yan etkilere yol açmış olabilir; handler'lar idempotent olmalıdır, idempotency anahtarları da bunun için vardır.
+- **Tek API örneği.** Olay dağıtıcısı (event hub), akış biletleri, lease reaper ve güvenlik taraması tek bir API sürecinde yaşar. İkinci bir örnek reaper'ı ve taramayı yeniden çalıştırır (her değişiklik fencing'li olduğu ve yeniden kontrol edildiği için güvenli ama gereksiz), olay akışı numaraları ve biletleri de kendine ait olur. Lider seçimi yok; yüksek erişilebilirlik olası bir isteğe bağlı modüldür.
+- **Henüz metrik veya trace yok.** Faz 5'e kadar tek telemetri loglardır.
 - **İş hacmi tek bir PostgreSQL örneğiyle sınırlı.** Görev alma, veritabanını uyarlanabilir bir aralıkla yoklar; henüz benchmark yapılmadı (Faz 5).
-- **Henüz canlı güncelleme yok.** Faz 4 yayınlanana kadar çalıştırma durumu REST API üzerinden okunur ve dashboard yalnızca bir iskelettir.
+- **Olay tekrarı (replay) yok.** Olay akışına yeniden bağlanan bir istemci `Last-Event-ID` ile kaldığı yerden devam etmez, çalıştırmayı yeniden yükler.
 - **Handler'lar worker'a derlenir.** Tasarım gereği kod yükleme yoktur.
 
 ## Proje yapısı
 
 ```text
 Flowyard/
-├── api/                   Kontrol düzlemi: REST API, güvenlik taraması, lease reaper, Flyway migration'ları
+├── api/                   Kontrol düzlemi: REST API, kimlik doğrulama, olay akışı, güvenlik taraması, lease reaper, Flyway migration'ları
 ├── worker/                Worker: claim döngüsü, heartbeat'ler, görev çalıştırıcı, handler kaydı, yerleşik handler'lar
-├── common/                Ortak yürütme SQL'i, yeniden deneme politikası, backoff, lease reaper, dead letter'lar, iş akışı doğrulama
-├── web/                   React dashboard (Vite, React Flow)
+├── common/                Ortak yürütme SQL'i, yeniden deneme politikası, backoff, lease reaper, dead letter'lar, iptal, iş akışı doğrulama
+├── web/                   React dashboard (Vite, React Flow) ve Playwright uçtan uca testleri
 ├── examples/              Örnek iş akışı tanımları (etl-15.json)
-├── scripts/               Çalışan yığın için smoke.sh
-├── docs/                  Yürütme modeli, tanım formatı, ADR'ler, tasarım maketleri
-├── .github/workflows/     CI: backend, web, compose smoke testi
+├── scripts/               Çalışan yığın için smoke.sh, veritabanı rollerinin kurulumu
+├── docs/                  API, dağıtım, yürütme modeli, tanım formatı, ADR'ler, ekran görüntüleri
+├── .github/workflows/     CI: backend, web, compose smoke testi, uçtan uca testler
 ├── docker-compose.yml     PostgreSQL, api, worker ve web
 └── build.gradle.kts       Gradle çok modüllü derleme
 ```
@@ -295,8 +330,10 @@ Belgeler İngilizcedir.
 
 | Belge | İçerik |
 |---|---|
-| [docs/workflow-definition.md](docs/workflow-definition.md) | Tanım formatı, yerleşik handler'lar, doğrulama ve hata kodları, limitler, sürümleme, endpoint'ler, çalıştırma oluşturma |
-| [docs/execution-model.md](docs/execution-model.md) | Claim, heartbeat'ler, deneme zaman aşımı, fencing, tamamlama ve terfi, yeniden deneme politikası, lease reaper, dead-letter kuyruğu, güvenlik taraması, kapanış, ayarlar, testler |
+| [docs/api.md](docs/api.md) | HTTP API: kimlik doğrulama ve biletler, REST endpoint'leri, çalıştırma iptali, olay akışı ve olayları |
+| [docs/deployment.md](docs/deployment.md) | Docker Compose ile dağıtım: değiştirilmesi gereken gizli bilgiler, ağa açılma, veritabanı erişimi ve rolleri, yeniden başlatmalar |
+| [docs/workflow-definition.md](docs/workflow-definition.md) | Tanım formatı, yerleşik handler'lar, `http.call` hedefleri ve yönlendirmeleri, doğrulama ve hata kodları, limitler, sürümleme, endpoint'ler, çalıştırma oluşturma |
+| [docs/execution-model.md](docs/execution-model.md) | Claim, heartbeat'ler, deneme zaman aşımı, fencing, tamamlama ve terfi, yeniden deneme politikası, lease reaper, dead-letter kuyruğu, iptal, güvenlik taraması, kapanış, ayarlar, testler |
 | [docs/adr/](docs/adr/) | Mimari karar kayıtları: [0001](docs/adr/0001-postgres-skip-locked-queue.md) görev kuyruğu olarak PostgreSQL SKIP LOCKED, [0002](docs/adr/0002-lease-fencing-tokens.md) lease'ler, heartbeat'ler ve fencing token'lar, [0003](docs/adr/0003-sse-over-websockets.md) canlı dashboard için Server-Sent Events |
 
 ## Katkı
