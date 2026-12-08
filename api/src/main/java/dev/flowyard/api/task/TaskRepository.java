@@ -14,7 +14,8 @@ public class TaskRepository {
     public record TaskDetailRow(UUID id, UUID runId, String taskKey, String handler, String state, int attempt,
             int maxAttempts, OffsetDateTime availableAt, OffsetDateTime leaseUntil, String workerId,
             String idempotencyKey, String input, String output, String error, OffsetDateTime createdAt,
-            OffsetDateTime updatedAt, OffsetDateTime startedAt, OffsetDateTime finishedAt) {
+            OffsetDateTime updatedAt, OffsetDateTime startedAt, OffsetDateTime finishedAt, String fanOutKey,
+            Integer fanOutIndex) {
     }
 
     /**
@@ -38,7 +39,7 @@ public class TaskRepository {
         return jdbc.sql("""
                         SELECT id, run_id, task_key, handler, state, attempt, max_attempts, available_at, lease_until,
                                worker_id, idempotency_key, input::text AS input, output::text AS output, error,
-                               created_at, updated_at, started_at, finished_at
+                               created_at, updated_at, started_at, finished_at, fan_out_key, fan_out_index
                         FROM task_instance WHERE id = :id""")
                 .param("id", id)
                 .query(TaskDetailRow.class)

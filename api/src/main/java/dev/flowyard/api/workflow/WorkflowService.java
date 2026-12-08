@@ -68,7 +68,7 @@ public class WorkflowService {
         if (!violations.isEmpty()) {
             throw new InvalidWorkflowException(violations);
         }
-        String body = json.write(definition.normalized());
+        String body = json.write(definition.normalized(limits.maxFanOutItems()));
         for (int attempt = 1; ; attempt++) {
             try {
                 return registerTx.execute(status -> store(definition.name(), body));

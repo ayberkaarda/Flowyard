@@ -23,18 +23,31 @@ public class RunRepository {
             OffsetDateTime createdAt, OffsetDateTime finishedAt, String taskCounts) {
     }
 
+    /**
+     * {@code fanOutKey} and {@code fanOutIndex} are set on fan-out children (ADR 0006); {@code fanOutExpanded} on a
+     * source whose fan-outs were materialised.
+     */
     public record TaskRow(UUID id, String taskKey, String handler, String state, int attempt, int maxAttempts,
             OffsetDateTime availableAt, OffsetDateTime leaseUntil, String workerId, String idempotencyKey,
             boolean hasOutput, String error, OffsetDateTime createdAt, OffsetDateTime updatedAt,
-            OffsetDateTime startedAt, OffsetDateTime finishedAt) {
+            OffsetDateTime startedAt, OffsetDateTime finishedAt, String fanOutKey, Integer fanOutIndex,
+            boolean fanOutExpanded) {
+    }
+
+    /** The stored fan-outs ({@code fan_out}, a FanOutSpec array) of one source row. */
+    public record FanOutRow(String taskKey, String fanOut) {
     }
 
     public record EdgeRow(String parentKey, String childKey) {
     }
 
-    /** A task row to insert. */
+    /**
+     * A task row to insert. {@code fanOutJson}: the fan-outs a source materialises when it succeeds;
+     * {@code fanInJson}: the fan-outs a join collects (ADR 0006). Both null for other tasks.
+     */
     public record NewTask(String key, String handler, String state, int maxAttempts, String idempotencyKey,
-            String inputJson, int backoffMillis, int maxBackoffMillis, int timeoutMillis) {
+            String inputJson, int backoffMillis, int maxBackoffMillis, int timeoutMillis, String fanOutJson,
+            String fanInJson) {
     }
 
     private final JdbcClient jdbc;
@@ -60,8 +73,10 @@ public class RunRepository {
         batch.batchUpdate("""
                         INSERT INTO task_instance
                             (run_id, task_key, handler, state, attempt, max_attempts, available_at,
-                             idempotency_key, input, backoff_base_ms, backoff_cap_ms, timeout_ms, trace_parent)
-                        VALUES (?, ?, ?, ?, 0, ?, now(), ?, CAST(? AS jsonb), ?, ?, ?, ?)""",
+                             idempotency_key, input, backoff_base_ms, backoff_cap_ms, timeout_ms, trace_parent,
+                             fan_out, fan_in)
+                        VALUES (?, ?, ?, ?, 0, ?, now(), ?, CAST(? AS jsonb), ?, ?, ?, ?, CAST(? AS jsonb),
+                                CAST(? AS jsonb))""",
                 tasks, 500, (ps, task) -> {
                     ps.setObject(1, runId);
                     ps.setString(2, task.key());
@@ -74,6 +89,8 @@ public class RunRepository {
                     ps.setInt(9, task.maxBackoffMillis());
                     ps.setInt(10, task.timeoutMillis());
                     ps.setString(11, traceParent);
+                    ps.setString(12, task.fanOutJson());
+                    ps.setString(13, task.fanInJson());
                 });
     }
 
@@ -104,10 +121,21 @@ public class RunRepository {
         return jdbc.sql("""
                         SELECT id, task_key, handler, state, attempt, max_attempts, available_at, lease_until,
                                worker_id, idempotency_key, output IS NOT NULL AS has_output, error,
-                               created_at, updated_at, started_at, finished_at
+                               created_at, updated_at, started_at, finished_at, fan_out_key, fan_out_index,
+                               fan_out_expanded_at IS NOT NULL AS fan_out_expanded
                         FROM task_instance WHERE run_id = :runId""")
                 .param("runId", runId)
                 .query(TaskRow.class)
+                .list();
+    }
+
+    /** Source rows of a run with their stored fan-outs. */
+    public List<FanOutRow> findFanOuts(UUID runId) {
+        return jdbc.sql("""
+                        SELECT task_key, fan_out::text AS fan_out FROM task_instance
+                        WHERE run_id = :runId AND fan_out IS NOT NULL""")
+                .param("runId", runId)
+                .query(FanOutRow.class)
                 .list();
     }
 

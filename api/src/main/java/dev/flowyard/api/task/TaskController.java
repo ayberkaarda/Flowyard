@@ -34,11 +34,16 @@ class TaskController {
             String workerId, String outcome, String reason) {
     }
 
+    /** A fan-out child's fan-out key and item position (ADR 0006). */
+    record FanOutRef(String key, int index) {
+    }
+
+    /** {@code fanOut}: null for a task of the definition, {@code {key, index}} for a fan-out child. */
     record TaskDetail(UUID id, UUID runId, String key, String taskKey, String handler, String state, int attempt,
             int maxAttempts, OffsetDateTime availableAt, OffsetDateTime leaseUntil, String workerId,
             String idempotencyKey, JsonNode input, JsonNode output, String error, OffsetDateTime createdAt,
             OffsetDateTime updatedAt, OffsetDateTime startedAt, OffsetDateTime finishedAt,
-            List<AttemptSummary> attempts) {
+            List<AttemptSummary> attempts, FanOutRef fanOut) {
     }
 
     record LogLine(long id, int attempt, OffsetDateTime ts, String level, String message) {
@@ -62,7 +67,8 @@ class TaskController {
         return new TaskDetail(t.id(), t.runId(), t.taskKey(), t.taskKey(), t.handler(), t.state(), t.attempt(),
                 t.maxAttempts(), t.availableAt(), t.leaseUntil(), t.workerId(), t.idempotencyKey(),
                 json.tree(t.input()), json.tree(t.output()), t.error(), t.createdAt(), t.updatedAt(), t.startedAt(),
-                t.finishedAt(), attempts);
+                t.finishedAt(), attempts, t.fanOutKey() == null ? null : new FanOutRef(t.fanOutKey(),
+                        t.fanOutIndex()));
     }
 
     /**
