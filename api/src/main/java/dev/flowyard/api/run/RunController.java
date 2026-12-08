@@ -34,9 +34,11 @@ class RunController {
     record WorkflowRef(UUID id, String name, int version) {
     }
 
-    record TaskResponse(UUID id, String key, String handler, String state, int attempt, int maxAttempts,
-            OffsetDateTime availableAt, OffsetDateTime leaseUntil, String workerId, String idempotencyKey,
-            JsonNode input, JsonNode output, String error, OffsetDateTime updatedAt) {
+    /** {@code key} and {@code taskKey} carry the same value ({@code taskKey} matches the event payloads). */
+    record TaskResponse(UUID id, String key, String taskKey, String handler, String state, int attempt,
+            int maxAttempts, OffsetDateTime availableAt, OffsetDateTime leaseUntil, String workerId,
+            String idempotencyKey, JsonNode input, JsonNode output, String error, OffsetDateTime createdAt,
+            OffsetDateTime updatedAt, OffsetDateTime startedAt, OffsetDateTime finishedAt) {
     }
 
     record EdgeResponse(String parent, String child) {
@@ -107,8 +109,9 @@ class RunController {
     }
 
     private TaskResponse toTask(TaskRow t) {
-        return new TaskResponse(t.id(), t.taskKey(), t.handler(), t.state(), t.attempt(), t.maxAttempts(),
-                t.availableAt(), t.leaseUntil(), t.workerId(), t.idempotencyKey(), json.tree(t.input()),
-                json.tree(t.output()), t.error(), t.updatedAt());
+        return new TaskResponse(t.id(), t.taskKey(), t.taskKey(), t.handler(), t.state(), t.attempt(),
+                t.maxAttempts(), t.availableAt(), t.leaseUntil(), t.workerId(), t.idempotencyKey(),
+                json.tree(t.input()), json.tree(t.output()), t.error(), t.createdAt(), t.updatedAt(), t.startedAt(),
+                t.finishedAt());
     }
 }

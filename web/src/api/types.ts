@@ -1,0 +1,155 @@
+import type { TaskState } from '../domain/taskState';
+
+export interface Page<T> {
+  items: T[];
+  page: number;
+  size: number;
+  total: number;
+}
+
+export interface RunTask {
+  id: string;
+  key: string;
+  handler: string;
+  state: TaskState;
+  attempt: number;
+  maxAttempts: number;
+  workerId: string | null;
+  leaseUntil: string | null;
+  availableAt: string | null;
+  error: string | null;
+  idempotencyKey: string | null;
+  input: unknown;
+  output: unknown;
+  createdAt: string | null;
+  updatedAt: string | null;
+  startedAt: string | null;
+  finishedAt: string | null;
+  /** Client-side: when the current lease was taken or last renewed (from the event stream). */
+  leaseRenewedAt: string | null;
+}
+
+export interface RunEdge {
+  parent: string;
+  child: string;
+}
+
+export interface RunDetail {
+  id: string;
+  workflow: { id: string; name: string; version: number };
+  state: string;
+  params: unknown;
+  createdAt: string;
+  finishedAt: string | null;
+  taskCounts: Record<string, number>;
+  tasks: RunTask[];
+  edges: RunEdge[];
+}
+
+export interface RunSummary {
+  id: string;
+  workflowName: string;
+  workflowVersion: number;
+  state: string;
+  createdAt: string;
+  finishedAt: string | null;
+  taskCounts: Record<string, number>;
+}
+
+export interface WorkflowSummary {
+  name: string;
+  latestVersion: number;
+  versionCount: number;
+  updatedAt: string | null;
+}
+
+export interface WorkflowVersion {
+  id: string;
+  name: string;
+  version: number;
+  createdAt: string;
+  definition: WorkflowDefinition;
+}
+
+export interface WorkflowDetail {
+  name: string;
+  latest: WorkflowVersion;
+  versions: { id: string; version: number; createdAt: string }[];
+}
+
+export interface WorkflowTaskDefinition {
+  key: string;
+  handler: string;
+  dependsOn?: string[];
+  input?: unknown;
+  maxAttempts?: number;
+  idempotencyKey?: string;
+  [extra: string]: unknown;
+}
+
+export interface WorkflowDefinition {
+  name: string;
+  tasks: WorkflowTaskDefinition[];
+  [extra: string]: unknown;
+}
+
+export interface DeadLetter {
+  task: { id: string; key: string; handler: string };
+  run: { id: string; state: string };
+  workflow: { name: string; version: number };
+  reason: string | null;
+  lastError: string | null;
+  attempts: number;
+  maxAttempts: number;
+  movedAt: string;
+}
+
+export interface RequeueResult {
+  taskId: string;
+  state: string;
+  attempt: number;
+  runId: string;
+  runState: string;
+}
+
+export interface AttemptSummary {
+  attempt: number;
+  firstTs: string | null;
+  lastTs: string | null;
+  workerId: string | null;
+  outcome: string | null;
+  /** Why an attempt ended early: HANDLER_ERROR, ATTEMPT_TIMEOUT, LEASE_EXPIRED. */
+  reason: string | null;
+}
+
+export interface TaskDetail extends RunTask {
+  runId: string;
+  attempts: AttemptSummary[];
+}
+
+export interface LogLine {
+  id: number;
+  attempt: number;
+  ts: string;
+  level: string;
+  message: string;
+}
+
+export interface LogPage {
+  items: LogLine[];
+  nextAfterId: number | null;
+}
+
+export interface Violation {
+  code: string;
+  path: string;
+  message: string;
+}
+
+export interface Problem {
+  type?: string;
+  title?: string;
+  status?: number;
+  detail?: string;
+  violations?: Violation[];
+}

@@ -1,67 +1,114 @@
-import type { SVGProps } from 'react';
+import type { ReactNode } from 'react';
+import type { DisplayState } from '../domain/taskState';
 
-type IconProps = SVGProps<SVGSVGElement>;
+/** Glyph paths drawn on a 16-unit grid; every state has its own shape so colour is never the only cue. */
+const STATE_PATHS: Record<DisplayState, ReactNode> = {
+  succeeded: <path d="M3.6 8.4l2.9 2.9 5.9-6.4" />,
+  running: (
+    <>
+      <circle cx="8" cy="8" r="5" />
+      <path d="M8 3a5 5 0 0 1 0 10z" fill="currentColor" stroke="none" />
+    </>
+  ),
+  ready: (
+    <>
+      <circle cx="8" cy="8" r="5" />
+      <circle cx="8" cy="8" r="1.9" fill="currentColor" stroke="none" />
+    </>
+  ),
+  retry: (
+    <>
+      <path d="M12.7 9.2A4.9 4.9 0 1 1 11.6 4.6" />
+      <path d="M12.4 2.4v2.9H9.5" />
+    </>
+  ),
+  pending: <circle cx="8" cy="8" r="5" strokeDasharray="2.4 2.1" />,
+  dead: <path d="M4.3 4.3l7.4 7.4M11.7 4.3l-7.4 7.4" />,
+  upstream: (
+    <>
+      <path d="M8 13.4V6.2" />
+      <path d="M4.9 9.1 8 6l3.1 3.1" />
+      <path d="M3.6 2.7h8.8" />
+    </>
+  ),
+  cancelled: (
+    <>
+      <circle cx="8" cy="8" r="5" />
+      <path d="M4.6 11.4l6.8-6.8" />
+    </>
+  ),
+};
 
-function base(props: IconProps) {
-  return {
-    width: 16,
-    height: 16,
-    viewBox: '0 0 16 16',
-    fill: 'none',
-    stroke: 'currentColor',
-    strokeWidth: 1.5,
-    strokeLinecap: 'round' as const,
-    strokeLinejoin: 'round' as const,
-    'aria-hidden': true,
-    focusable: false,
-    ...props,
-  };
-}
-
-/** Brand mark: three yard tracks merging into one, read as a tiny DAG. */
-export function BrandMark(props: IconProps) {
+export function StateGlyph({ state, size = 16, strokeWidth = 1.8 }: { state: DisplayState; size?: number; strokeWidth?: number }) {
   return (
-    <svg {...base(props)} viewBox="0 0 20 20" width={20} height={20}>
-      <circle cx="4" cy="4.5" r="2" />
-      <circle cx="4" cy="15.5" r="2" />
-      <circle cx="16" cy="10" r="2.25" fill="currentColor" stroke="none" />
-      <path d="M6 4.5h2.5c2 0 3 1 3.6 2.6l.5 1.2c.3.9 1 1.7 1.9 1.7M6 15.5h2.5c2 0 3-1 3.6-2.6l.5-1.2c.3-.9 1-1.7 1.9-1.7" />
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 16 16"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={strokeWidth}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+      style={{ flex: 'none' }}
+    >
+      {STATE_PATHS[state]}
     </svg>
   );
 }
 
-export function RunsIcon(props: IconProps) {
-  return (
-    <svg {...base(props)}>
-      <path d="M2.5 4h2M2.5 8h2M2.5 12h2M7 4h6.5M7 8h6.5M7 12h4" />
-    </svg>
-  );
-}
+const ICON_PATHS = {
+  search: (
+    <>
+      <circle cx="7" cy="7" r="4.5" />
+      <path d="M10.5 10.5 14 14" />
+    </>
+  ),
+  close: <path d="M4 4l8 8M12 4l-8 8" />,
+  plus: <path d="M8 3v10M3 8h10" />,
+  chevronDown: <path d="M4 6l4 4 4-4" />,
+  chevronUp: <path d="M4 10l4-4 4 4" />,
+  heartbeat: <path d="M1.5 8.5h3l1.6-3.5 3 7 1.7-3.5h3.7" />,
+  bolt: <path d="M9.5 1 3 9h4.5L6 15l7-8.5H8.5z" />,
+  retry: (
+    <>
+      <path d="M12.7 9.2A4.9 4.9 0 1 1 11.6 4.6" />
+      <path d="M12.4 2.4v2.9H9.5" />
+    </>
+  ),
+  sun: (
+    <>
+      <circle cx="8" cy="8" r="2.8" />
+      <path d="M8 1.6v1.5M8 12.9v1.5M1.6 8h1.5M12.9 8h1.5M3.5 3.5l1 1M11.5 11.5l1 1M3.5 12.5l1-1M11.5 4.5l1-1" />
+    </>
+  ),
+  moon: <path d="M13.2 9.6A5.6 5.6 0 0 1 6.4 2.8a5.6 5.6 0 1 0 6.8 6.8z" />,
+  copy: (
+    <>
+      <rect x="5.5" y="5.5" width="8" height="8" rx="1.6" />
+      <path d="M10.5 5.5V3.6c0-.9-.7-1.6-1.6-1.6H3.6C2.7 2 2 2.7 2 3.6v5.3c0 .9.7 1.6 1.6 1.6h1.9" />
+    </>
+  ),
+} as const;
 
-export function WorkflowsIcon(props: IconProps) {
-  return (
-    <svg {...base(props)}>
-      <rect x="1.75" y="2.25" width="4.5" height="3.5" rx="1" />
-      <rect x="1.75" y="10.25" width="4.5" height="3.5" rx="1" />
-      <rect x="9.75" y="6.25" width="4.5" height="3.5" rx="1" />
-      <path d="M6.25 4h1.5a1 1 0 0 1 1 1v6a1 1 0 0 1-1 1h-1.5M8.75 8h1" />
-    </svg>
-  );
-}
+export type IconName = keyof typeof ICON_PATHS;
 
-export function DeadLetterIcon(props: IconProps) {
+export function Icon({ name, size = 16, strokeWidth = 1.7 }: { name: IconName; size?: number; strokeWidth?: number }) {
   return (
-    <svg {...base(props)}>
-      <path d="M2 9.5l1.6-5.2A1.5 1.5 0 0 1 5 3.25h6a1.5 1.5 0 0 1 1.4 1.05L14 9.5V12a1.25 1.25 0 0 1-1.25 1.25h-9.5A1.25 1.25 0 0 1 2 12z" />
-      <path d="M2 9.5h3.25l.75 1.5h4l.75-1.5H14" />
-    </svg>
-  );
-}
-
-export function TerminalIcon(props: IconProps) {
-  return (
-    <svg {...base(props)}>
-      <path d="M3 4.5l3 3-3 3M8 11.5h5" />
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 16 16"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={strokeWidth}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+      style={{ flex: 'none' }}
+    >
+      {ICON_PATHS[name]}
     </svg>
   );
 }

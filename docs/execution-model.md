@@ -278,6 +278,16 @@ puts them back to `READY` without a worker or lease so another worker picks them
 failure: the release takes the attempt back, so restarts and deployments never move a task closer to the
 dead-letter queue.
 
+## Events
+
+Every change described here is also published as it commits: database triggers on `task_instance`, `run` and
+`task_log` call `pg_notify`, and the API streams the notifications to clients as server-sent events
+(`GET /events?runId=`). A claim is one `READY -> RUNNING` event, each heartbeat one small `task.lease_renewed`
+event, a retry one `RUNNING -> READY` event with the error. On a state change a trigger also sets the
+task's `updated_at` to `clock_timestamp()` (overriding the `now()` of the SQL above, which is the transaction
+start) and keeps `started_at` and `finished_at` from it; a run's `finished_at` and a log line's `ts` use the same
+clock, and every event's `ts` is that row value. Event names, payloads and delivery are documented in [api.md](api.md#event-stream-get-events).
+
 ## Worker settings
 
 | Property (`flowyard.worker.*`) | Environment | Default |

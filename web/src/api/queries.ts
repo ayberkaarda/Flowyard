@@ -1,0 +1,178 @@
+import { keepPreviousData, useMutation, useQuery, useQueryClient, type QueryClient } from '@tanstack/react-query';
+import { mergeLogLines, mergeRunSnapshot } from '../events/merge';
+import { apiGet, apiPost, apiPostRaw } from './client';
+import { arr, obj, toLogPage, toRunDetail, toRunSummary, toTaskDetail } from './normalize';
+import type {
+  DeadLetter,
+  LogLine,
+  Page,
+  RequeueResult,
+  RunDetail,
+  RunSummary,
+  WorkflowDetail,
+  WorkflowSummary,
+  WorkflowVersion,
+} from './types';
+
+export const RUNS_PAGE_SIZE = 50;
+export const LOG_PAGE_SIZE = 500;
+
+export const keys = {
+  runs: (workflow: string | null, page: number) => ['runs', workflow ?? '', page] as const,
+  runsAll: ['runs'] as const,
+  run: (id: string) => ['run', id] as const,
+  task: (id: string) => ['task', id] as const,
+  taskLogs: (id: string) => ['task-logs', id] as const,
+  workflows: ['workflows'] as const,
+  workflow: (name: string) => ['workflow', name] as const,
+  workflowVersion: (name: string, version: number) => ['workflow-version', name, version] as const,
+  dlq: ['dlq'] as const,
+};
+
+function page<T>(raw: unknown, map: (item: unknown) => T): Page<T> {
+  const o = obj(raw);
+  const items = arr(o.items).map(map);
+  return {
+    items,
+    page: typeof o.page === 'number' ? o.page : 0,
+    size: typeof o.size === 'number' ? o.size : items.length,
+    total: typeof o.total === 'number' ? o.total : items.length,
+  };
+}
+
+export function useRuns(workflow: string | null, pageNo = 0) {
+  return useQuery({
+    queryKey: keys.runs(workflow, pageNo),
+    placeholderData: keepPreviousData,
+    queryFn: async ({ signal }) => {
+      const query = new URLSearchParams({ page: String(pageNo), size: String(RUNS_PAGE_SIZE) });
+      if (workflow) query.set('workflow', workflow);
+      return page<RunSummary>(await apiGet(`/runs?${query.toString()}`, signal), toRunSummary);
+    },
+  });
+}
+
+export async function fetchRun(client: QueryClient, id: string, signal?: AbortSignal): Promise<RunDetail> {
+  const fresh = toRunDetail(await apiGet(`/runs/${encodeURIComponent(id)}`, signal));
+  return mergeRunSnapshot(client.getQueryData<RunDetail>(keys.run(id)), fresh);
+}
+
+export function useRun(id: string) {
+  const client = useQueryClient();
+  return useQuery({ queryKey: keys.run(id), queryFn: ({ signal }) => fetchRun(client, id, signal) });
+}
+
+export function useTask(id: string | null) {
+  return useQuery({
+    queryKey: keys.task(id ?? ''),
+    enabled: !!id,
+    queryFn: async ({ signal }) => toTaskDetail(await apiGet(`/tasks/${encodeURIComponent(id ?? '')}`, signal)),
+  });
+}
+
+/** Reads every stored line by paging forward, then folds in anything the stream delivered meanwhile. */
+export async function fetchAllLogs(client: QueryClient, taskId: string, signal?: AbortSignal): Promise<LogLine[]> {
+  let afterId = 0;
+  let lines: LogLine[] = [];
+  for (let pageNo = 0; pageNo < 40; pageNo++) {
+    const q = new URLSearchParams({ afterId: String(afterId), limit: String(LOG_PAGE_SIZE) });
+    const result = toLogPage(await apiGet(`/tasks/${encodeURIComponent(taskId)}/logs?${q.toString()}`, signal));
+    lines = mergeLogLines(lines, result.items);
+    const next = result.nextAfterId;
+    if (next === null || next <= afterId || result.items.length < LOG_PAGE_SIZE) break;
+    afterId = next;
+  }
+  return mergeLogLines(client.getQueryData<LogLine[]>(keys.taskLogs(taskId)), lines);
+}
+
+export function useTaskLogs(taskId: string | null) {
+  const client = useQueryClient();
+  return useQuery({
+    queryKey: keys.taskLogs(taskId ?? ''),
+    enabled: !!taskId,
+    queryFn: ({ signal }) => fetchAllLogs(client, taskId ?? '', signal),
+  });
+}
+
+export function useWorkflows() {
+  return useQuery({
+    queryKey: keys.workflows,
+    queryFn: async ({ signal }) =>
+      arr(obj(await apiGet('/workflows', signal)).items).map((raw): WorkflowSummary => {
+        const o = obj(raw);
+        return {
+          name: typeof o.name === 'string' ? o.name : '',
+          latestVersion: typeof o.latestVersion === 'number' ? o.latestVersion : 1,
+          versionCount: typeof o.versionCount === 'number' ? o.versionCount : 1,
+          updatedAt: typeof o.updatedAt === 'string' ? o.updatedAt : null,
+        };
+      }),
+  });
+}
+
+export function useWorkflow(name: string | null) {
+  return useQuery({
+    queryKey: keys.workflow(name ?? ''),
+    enabled: !!name,
+    queryFn: async ({ signal }) => (await apiGet(`/workflows/${encodeURIComponent(name ?? '')}`, signal)) as WorkflowDetail,
+  });
+}
+
+export function useWorkflowVersion(name: string | null, version: number | null) {
+  return useQuery({
+    queryKey: keys.workflowVersion(name ?? '', version ?? 0),
+    enabled: !!name && version !== null,
+    queryFn: async ({ signal }) =>
+      (await apiGet(`/workflows/${encodeURIComponent(name ?? '')}/versions/${String(version)}`, signal)) as WorkflowVersion,
+  });
+}
+
+export function useDeadLetters() {
+  return useQuery({
+    queryKey: keys.dlq,
+    queryFn: async ({ signal }) => page<DeadLetter>(await apiGet('/dlq?page=0&size=100', signal), (raw) => raw as DeadLetter),
+  });
+}
+
+export function useStartRun() {
+  const client = useQueryClient();
+  return useMutation({
+    mutationFn: async (input: { workflow: string; version?: number }) =>
+      toRunDetail(
+        await apiPost(
+          `/workflows/${encodeURIComponent(input.workflow)}/runs`,
+          input.version ? { version: input.version } : {},
+        ),
+      ),
+    onSuccess: (run) => {
+      client.setQueryData(keys.run(run.id), run);
+      void client.invalidateQueries({ queryKey: keys.runsAll });
+    },
+  });
+}
+
+export function useRequeue() {
+  const client = useQueryClient();
+  return useMutation({
+    mutationFn: async (taskId: string) => {
+      const o = obj(await apiPost(`/dlq/${encodeURIComponent(taskId)}/requeue`));
+      return o as unknown as RequeueResult;
+    },
+    onSuccess: (result) => {
+      void client.invalidateQueries({ queryKey: keys.dlq });
+      void client.invalidateQueries({ queryKey: keys.run(result.runId) });
+      void client.invalidateQueries({ queryKey: keys.runsAll });
+    },
+  });
+}
+
+export function useRegisterWorkflow() {
+  const client = useQueryClient();
+  return useMutation({
+    mutationFn: async (json: string) => (await apiPostRaw('/workflows', json)) as WorkflowVersion,
+    onSuccess: (wf) => {
+      void client.invalidateQueries({ queryKey: keys.workflows });
+      void client.invalidateQueries({ queryKey: keys.workflow(wf.name) });
+    },
+  });
+}
