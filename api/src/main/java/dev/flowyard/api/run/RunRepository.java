@@ -55,12 +55,13 @@ public class RunRepository {
                 .update();
     }
 
-    public void insertTasks(UUID runId, List<NewTask> tasks) {
+    /** {@code traceParent}: W3C trace context the workers continue (null when the request is not traced). */
+    public void insertTasks(UUID runId, List<NewTask> tasks, String traceParent) {
         batch.batchUpdate("""
                         INSERT INTO task_instance
                             (run_id, task_key, handler, state, attempt, max_attempts, available_at,
-                             idempotency_key, input, backoff_base_ms, backoff_cap_ms, timeout_ms)
-                        VALUES (?, ?, ?, ?, 0, ?, now(), ?, CAST(? AS jsonb), ?, ?, ?)""",
+                             idempotency_key, input, backoff_base_ms, backoff_cap_ms, timeout_ms, trace_parent)
+                        VALUES (?, ?, ?, ?, 0, ?, now(), ?, CAST(? AS jsonb), ?, ?, ?, ?)""",
                 tasks, 500, (ps, task) -> {
                     ps.setObject(1, runId);
                     ps.setString(2, task.key());
@@ -72,6 +73,7 @@ public class RunRepository {
                     ps.setInt(8, task.backoffMillis());
                     ps.setInt(9, task.maxBackoffMillis());
                     ps.setInt(10, task.timeoutMillis());
+                    ps.setString(11, traceParent);
                 });
     }
 
