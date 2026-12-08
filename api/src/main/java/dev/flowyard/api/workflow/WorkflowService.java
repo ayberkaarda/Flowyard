@@ -3,6 +3,7 @@ package dev.flowyard.api.workflow;
 import dev.flowyard.api.web.InvalidWorkflowException;
 import dev.flowyard.api.web.JsonSupport;
 import dev.flowyard.api.web.NotFoundException;
+import dev.flowyard.api.web.NulCharacters;
 import dev.flowyard.api.workflow.WorkflowRepository.StoredWorkflow;
 import dev.flowyard.api.workflow.WorkflowRepository.VersionInfo;
 import dev.flowyard.api.workflow.WorkflowRepository.WorkflowSummary;
@@ -57,6 +58,12 @@ public class WorkflowService {
         List<Violation> violations = new ArrayList<>(validator.validate(definition));
         if (definition != null && definition.tasks() != null) {
             checkInputSizes(definition.tasks(), violations);
+        }
+        if (definition != null) {
+            for (String path : NulCharacters.find(json.tree(json.write(definition)), "")) {
+                violations.add(new Violation(Violation.Code.INVALID_CHARACTER, path,
+                        "contains the character U+0000, which cannot be stored"));
+            }
         }
         if (!violations.isEmpty()) {
             throw new InvalidWorkflowException(violations);

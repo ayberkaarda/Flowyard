@@ -29,7 +29,8 @@ import org.springframework.web.filter.OncePerRequestFilter;
  * JSON is parsed. Bodies without a declared length are read up to the limit and replayed.
  */
 @Component
-@Order(Ordered.HIGHEST_PRECEDENCE)
+// After the token check (ApiTokenFilter): bodies of unauthenticated requests are never read.
+@Order(Ordered.HIGHEST_PRECEDENCE + 10)
 public class RequestSizeFilter extends OncePerRequestFilter {
 
     public static final URI PAYLOAD_TOO_LARGE = URI.create("urn:flowyard:problem:payload-too-large");
