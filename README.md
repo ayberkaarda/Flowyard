@@ -114,8 +114,8 @@ scripts/smoke.sh
 
 ## Roadmap
 
-- [ ] P0 - Skeleton: monorepo, Gradle modules, Vite web app, Compose with Postgres, Flyway V1, CI
-- [ ] P1 - Definitions and runs: DAG validation, versioned definitions, run creation, root tasks ready
+- [x] P0 - Skeleton: monorepo, Gradle modules, Vite web app, Compose with Postgres, Flyway V1, CI
+- [x] P1 - Definitions and runs: DAG validation, versioned definitions, run creation, root tasks ready
 - [ ] P2 - Claiming and execution: worker claim loop, handler registry, completion, child promotion
 - [ ] P3 - Leases, heartbeat, retries, DLQ: reaper, jittered backoff, fencing tokens, DLQ endpoints
 - [ ] P4 - Event stream and dashboard: LISTEN/NOTIFY to SSE, React Flow graph, task drawer, DLQ page
