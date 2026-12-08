@@ -12,14 +12,19 @@ dependencies {
     implementation("org.springframework.boot:spring-boot-starter-jdbc")
     // http.call: a DNS resolver hook lets the destination policy check exactly the addresses it connects to.
     implementation("org.apache.httpcomponents.client5:httpclient5")
+    // Metrics scraped by Prometheus on the management port; traces through Micrometer Tracing to OTLP.
+    implementation("io.micrometer:micrometer-registry-prometheus")
+    implementation("io.micrometer:micrometer-tracing-bridge-otel")
+    implementation("io.opentelemetry:opentelemetry-exporter-otlp")
     runtimeOnly("org.postgresql:postgresql")
 
     testImplementation("org.springframework.boot:spring-boot-starter-test")
     testImplementation("org.testcontainers:junit-jupiter")
     testImplementation("org.testcontainers:postgresql")
+    testImplementation("io.opentelemetry:opentelemetry-sdk-testing")
     testImplementation("org.flywaydb:flyway-core")
     testImplementation("org.flywaydb:flyway-database-postgresql")
-    testRuntimeOnly("org.postgresql:postgresql")
+    testImplementation("org.postgresql:postgresql")
     testRuntimeOnly("org.junit.platform:junit-platform-launcher")
 }
 
@@ -31,4 +36,9 @@ tasks.named<Jar>("jar") {
 tasks.withType<Test>().configureEach {
     systemProperty("flowyard.migrations", rootProject.file("api/src/main/resources/db/migration").absolutePath)
     inputs.dir(rootProject.file("api/src/main/resources/db/migration"))
+    // Replays the randomized writer mix of CompletionLockingIT with a fixed seed: -Dflowyard.mix.seed=<seed>.
+    System.getProperty("flowyard.mix.seed")?.let {
+        systemProperty("flowyard.mix.seed", it)
+        inputs.property("flowyard.mix.seed", it)
+    }
 }

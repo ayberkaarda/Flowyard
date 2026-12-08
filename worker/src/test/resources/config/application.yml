@@ -1,0 +1,5 @@
+# Test overrides (merged over the main application.yml): bind the management port on a free port, so several
+# application contexts can run at once.
+flowyard:
+  management:
+    port: 0
