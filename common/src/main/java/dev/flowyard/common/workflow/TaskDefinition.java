@@ -15,6 +15,8 @@ import java.util.List;
  * @param backoffMillis    base of the retry backoff; null means {@link #DEFAULT_BACKOFF_MILLIS}
  * @param maxBackoffMillis cap of the retry backoff; null means {@link #DEFAULT_MAX_BACKOFF_MILLIS}
  * @param timeoutMillis    how long one attempt may run before it fails; null means {@link #DEFAULT_TIMEOUT_MILLIS}
+ * @param fanOut           makes this entry a fan-out template (ADR 0006): no task of its own, one child per item of
+ *                         the source task's output; null for an ordinary task
  */
 public record TaskDefinition(
         String key,
@@ -25,7 +27,8 @@ public record TaskDefinition(
         String idempotencyKey,
         Integer backoffMillis,
         Integer maxBackoffMillis,
-        Integer timeoutMillis) {
+        Integer timeoutMillis,
+        FanOut fanOut) {
 
     public static final int DEFAULT_MAX_ATTEMPTS = 3;
     public static final int MAX_ATTEMPTS_LIMIT = 100;
@@ -39,10 +42,17 @@ public record TaskDefinition(
     /** Upper limit of {@code timeoutMillis}: one day. */
     public static final int TIMEOUT_LIMIT_MILLIS = 86_400_000;
 
+    /** Ordinary task (no fan-out). */
+    public TaskDefinition(String key, String handler, List<String> dependsOn, Object input, Integer maxAttempts,
+            String idempotencyKey, Integer backoffMillis, Integer maxBackoffMillis, Integer timeoutMillis) {
+        this(key, handler, dependsOn, input, maxAttempts, idempotencyKey, backoffMillis, maxBackoffMillis,
+                timeoutMillis, null);
+    }
+
     /** Definition without retry settings (defaults apply). */
     public TaskDefinition(String key, String handler, List<String> dependsOn, Object input, Integer maxAttempts,
             String idempotencyKey) {
-        this(key, handler, dependsOn, input, maxAttempts, idempotencyKey, null, null, null);
+        this(key, handler, dependsOn, input, maxAttempts, idempotencyKey, null, null, null, null);
     }
 
     /** Dependencies, never null. */
@@ -50,12 +60,27 @@ public record TaskDefinition(
         return dependsOn == null ? List.of() : dependsOn;
     }
 
-    /** Copy with defaults applied: empty dependency list, default attempt count, backoff and timeout. */
+    /** Whether this entry is a fan-out template rather than an ordinary task (not a bean getter: never serialized). */
+    public boolean hasFanOut() {
+        return fanOut != null;
+    }
+
+    /** Copy with defaults applied, the fan-out's {@code maxItems} defaulting to {@link FanOut#DEFAULT_MAX_ITEMS}. */
     public TaskDefinition normalized() {
+        return normalized(FanOut.DEFAULT_MAX_ITEMS);
+    }
+
+    /**
+     * Copy with defaults applied: empty dependency list, default attempt count, backoff and timeout, and for a
+     * fan-out its {@code path} and {@code maxItems} (default {@link FanOut#DEFAULT_MAX_ITEMS}, or
+     * {@code maxFanOutItems} when lower).
+     */
+    public TaskDefinition normalized(int maxFanOutItems) {
         return new TaskDefinition(key, handler, List.copyOf(dependencies()), input,
                 maxAttempts == null ? DEFAULT_MAX_ATTEMPTS : maxAttempts, idempotencyKey,
                 backoffMillis == null ? DEFAULT_BACKOFF_MILLIS : backoffMillis,
                 maxBackoffMillis == null ? DEFAULT_MAX_BACKOFF_MILLIS : maxBackoffMillis,
-                timeoutMillis == null ? DEFAULT_TIMEOUT_MILLIS : timeoutMillis);
+                timeoutMillis == null ? DEFAULT_TIMEOUT_MILLIS : timeoutMillis,
+                fanOut == null ? null : fanOut.normalized(maxFanOutItems));
     }
 }
