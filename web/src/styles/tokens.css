@@ -1,0 +1,128 @@
+/*
+ * Flowyard design tokens.
+ *
+ * Principle: the chrome is monochrome; colour is reserved for task state.
+ * Every state colour is paired with a glyph so state never relies on hue alone.
+ * Foreground state colours meet WCAG AA (>= 4.5:1) on --surface-1 and --surface-2.
+ */
+
+:root,
+[data-theme='dark'] {
+  color-scheme: dark;
+
+  /* Surfaces: graphite with a faint cool cast, stepped by elevation. */
+  --surface-0: #0c0f13; /* app background */
+  --surface-1: #12161c; /* panels, sidebar */
+  --surface-2: #181d24; /* nodes, raised rows */
+  --surface-3: #1f252e; /* hover, inputs */
+  --surface-inset: #0a0c10; /* canvas wells */
+
+  --line-subtle: #1c2129;
+  --line: #262d37;
+  --line-strong: #353e4a;
+
+  --text-1: #e7eaee; /* primary */
+  --text-2: #a3acb8; /* secondary */
+  --text-3: #7a8491; /* tertiary, labels (4.6:1 on surface-1) */
+  --text-inverse: #0c0f13;
+
+  /* Interactive chrome stays neutral; focus uses a high-contrast ring. */
+  --focus-ring: #e7eaee;
+  --nav-active-bg: #1d232b;
+  --nav-active-bar: #e7eaee;
+
+  /* Task state palette. fg = text/glyph/stroke, bg = tinted fill, line = border. */
+  --state-pending: #8e99a8;
+  --state-pending-bg: rgb(142 153 168 / 0.08);
+  --state-pending-line: rgb(142 153 168 / 0.38);
+
+  --state-ready: #b4a6ff;
+  --state-ready-bg: rgb(180 166 255 / 0.07);
+  --state-ready-line: rgb(180 166 255 / 0.45);
+
+  --state-running: #5ea8ff;
+  --state-running-bg: rgb(94 168 255 / 0.13);
+  --state-running-line: rgb(94 168 255 / 0.6);
+
+  --state-succeeded: #46c983;
+  --state-succeeded-bg: rgb(70 201 131 / 0.05);
+  --state-succeeded-line: rgb(70 201 131 / 0.3);
+
+  --state-failed-retryable: #f0b03f;
+  --state-failed-retryable-bg: rgb(240 176 63 / 0.1);
+  --state-failed-retryable-line: rgb(240 176 63 / 0.5);
+
+  --state-dead: #ff6b66;
+  --state-dead-bg: rgb(255 107 102 / 0.13);
+  --state-dead-line: rgb(255 107 102 / 0.6);
+
+  --state-cancelled: #b9ae9f;
+  --state-cancelled-bg: rgb(185 174 159 / 0.04);
+  --state-cancelled-line: rgb(185 174 159 / 0.3);
+
+  --state-upstream-failed: #ec7fc0;
+  --state-upstream-failed-bg: rgb(236 127 192 / 0.06);
+  --state-upstream-failed-line: rgb(236 127 192 / 0.34);
+
+  /* Health indicator reuses the state language. */
+  --health-up: var(--state-succeeded);
+  --health-down: var(--state-dead);
+  --health-unknown: var(--state-pending);
+
+  /* Canvas */
+  --canvas-dot: #222833;
+  --edge: #3a4350;
+  --edge-active: var(--state-running);
+
+  /* Elevation */
+  --shadow-1: 0 1px 0 rgb(255 255 255 / 0.02) inset, 0 1px 2px rgb(0 0 0 / 0.4);
+  --shadow-2: 0 1px 0 rgb(255 255 255 / 0.03) inset, 0 6px 20px rgb(0 0 0 / 0.45);
+}
+
+:root {
+  /* Typography: IBM Plex, a typeface drawn for engineering contexts. */
+  --font-sans: 'IBM Plex Sans', ui-sans-serif, system-ui, -apple-system, 'Segoe UI', sans-serif;
+  --font-mono: 'IBM Plex Mono', ui-monospace, 'SFMono-Regular', Consolas, monospace;
+
+  --text-xs: 0.6875rem; /* 11px: overlines, meta */
+  --text-sm: 0.75rem; /* 12px: secondary, table meta */
+  --text-md: 0.8125rem; /* 13px: body, tables */
+  --text-base: 0.875rem; /* 14px: nav, emphasis */
+  --text-lg: 1rem; /* 16px: section titles */
+  --text-xl: 1.25rem; /* 20px: page titles */
+
+  --leading-tight: 1.25;
+  --leading-normal: 1.5;
+
+  --weight-regular: 400;
+  --weight-medium: 500;
+  --weight-semibold: 600;
+
+  --tracking-overline: 0.08em;
+
+  /* Spacing: 4px grid. */
+  --space-0-5: 2px;
+  --space-1: 4px;
+  --space-1-5: 6px;
+  --space-2: 8px;
+  --space-2-5: 10px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 20px;
+  --space-6: 24px;
+  --space-8: 32px;
+  --space-10: 40px;
+  --space-12: 48px;
+
+  --radius-sm: 4px;
+  --radius-md: 6px;
+  --radius-lg: 10px;
+  --radius-pill: 999px;
+
+  --sidebar-width: 232px;
+  --content-max: 1280px;
+
+  --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
+  --duration-fast: 120ms;
+  --duration-base: 200ms;
+}
