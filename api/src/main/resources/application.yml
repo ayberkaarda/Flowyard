@@ -11,6 +11,10 @@ spring:
   flyway:
     enabled: true
     locations: classpath:db/migration
+  jackson:
+    deserialization:
+      fail-on-unknown-properties: true
+      accept-float-as-int: false
 
 server:
   port: ${PORT:8080}
@@ -25,3 +29,7 @@ management:
     health:
       probes:
         enabled: true
+
+# Accepted handler names: flowyard.handlers.known replaces the built-ins (sleep, http.call, fail.randomly, echo)
+# when set; flowyard.handlers.additional extends the effective set. Environment variables:
+# FLOWYARD_HANDLERS_KNOWN / FLOWYARD_HANDLERS_ADDITIONAL (comma-separated).
