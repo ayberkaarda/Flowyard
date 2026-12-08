@@ -37,6 +37,13 @@ management:
 # Safety sweep re-applying child promotion and run completion, and the lease reaper that reclaims tasks of
 # workers that stopped heartbeating. Both run in this (single) API instance.
 flowyard:
+  # Operator authentication (docs/api.md#authentication). The API refuses to start without a token of at least 24
+  # characters unless FLOWYARD_ALLOW_ANONYMOUS=true is set (and no token is), which opens every route.
+  security:
+    api-token: ${FLOWYARD_API_TOKEN:}
+    allow-anonymous: ${FLOWYARD_ALLOW_ANONYMOUS:false}
+    ticket-ttl: ${FLOWYARD_EVENTS_TICKET_TTL:30s}
+
   scheduler:
     enabled: true
     sweep-interval: ${FLOWYARD_SCHEDULER_SWEEP_INTERVAL:5s}

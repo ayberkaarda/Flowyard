@@ -4,6 +4,7 @@ import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import java.util.UUID;
+import org.junit.jupiter.api.BeforeEach;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.web.client.TestRestTemplate;
@@ -14,8 +15,11 @@ import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 import org.testcontainers.containers.PostgreSQLContainer;
 
-/** Base for integration tests: one Postgres container and one application context shared by all IT classes. */
-@SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT)
+/**
+ * Base for integration tests: one Postgres container and one application context shared by all IT classes. Every
+ * request of {@link #http} carries the operator token ({@link TestAuth}).
+ */
+@SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT, properties = TestAuth.TOKEN_PROPERTY)
 public abstract class PostgresIT {
 
     @ServiceConnection
@@ -30,6 +34,11 @@ public abstract class PostgresIT {
 
     @Autowired
     protected ObjectMapper mapper;
+
+    @BeforeEach
+    void sendOperatorToken() {
+        TestAuth.authorize(http);
+    }
 
     protected ResponseEntity<String> postJson(String path, String body) {
         HttpHeaders headers = new HttpHeaders();
