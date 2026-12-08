@@ -10,6 +10,7 @@ import { Skeleton, Stat, StateChip, StateDot } from '../components/ui';
 import { clock, elapsedClock, shortId } from '../domain/format';
 import { DISPLAY_STATES, DISPLAY_STATE_META, displayStateOf, isTerminalRunState, runStateMeta } from '../domain/taskState';
 import { DagView } from '../features/dag/DagView';
+import { CancelRunButton } from '../features/run/CancelRun';
 import { LiveLog } from '../features/run/LiveLog';
 import { runNarrative } from '../features/run/narrative';
 import { TaskInspector } from '../features/run/TaskInspector';
@@ -178,26 +179,29 @@ export function RunDetailPage() {
           <Stat value={elapsedClock(Math.max(0, end - started))} label={terminal ? 'took' : 'elapsed'} />
           <Stat value={workers} label={workers === 1 ? 'worker involved' : 'workers involved'} />
           <div className="run-actions">
-            <button
-              type="button"
-              className="btn"
-              disabled={startRun.isPending}
-              onClick={() => {
-                startRun.mutate(
-                  { workflow: data.workflow.name, version: data.workflow.version },
-                  {
-                    onSuccess: (next) => {
-                      void navigate(`/runs/${next.id}`);
+            <div className="run-actions__row">
+              <CancelRunButton run={data} />
+              <button
+                type="button"
+                className="btn"
+                disabled={startRun.isPending}
+                onClick={() => {
+                  startRun.mutate(
+                    { workflow: data.workflow.name, version: data.workflow.version },
+                    {
+                      onSuccess: (next) => {
+                        void navigate(`/runs/${next.id}`);
+                      },
+                      onError: (error) => {
+                        toast.show({ tone: 'error', message: describeError(error), sticky: false });
+                      },
                     },
-                    onError: (error) => {
-                      toast.show({ tone: 'error', message: describeError(error), sticky: false });
-                    },
-                  },
-                );
-              }}
-            >
-              Run again
-            </button>
+                  );
+                }}
+              >
+                Run again
+              </button>
+            </div>
             <Link to={`/workflows/${encodeURIComponent(data.workflow.name)}?v=${data.workflow.version}`} className="btn ghost">
               View definition
             </Link>

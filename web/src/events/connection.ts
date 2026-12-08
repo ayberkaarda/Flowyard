@@ -1,8 +1,11 @@
 import { API_BASE } from '../api/client';
 import { EVENT_NAMES, parseEvent, type FlowEvent } from './eventTypes';
 
-export function eventsUrl(runId: string | null): string {
-  return runId ? `${API_BASE}/events?runId=${encodeURIComponent(runId)}` : `${API_BASE}/events`;
+/** The stream URL for one connection. The ticket is single use: never reuse a URL. */
+export function eventsUrl(ticket: string, runId: string | null): string {
+  const query = new URLSearchParams({ ticket });
+  if (runId) query.set('runId', runId);
+  return `${API_BASE}/events?${query.toString()}`;
 }
 
 export type StreamStatus =
@@ -11,7 +14,11 @@ export type StreamStatus =
   | { kind: 'reconnecting'; retryAt: number | null };
 
 export interface StreamOptions {
-  url: string;
+  /**
+   * Builds the URL for the next connection. Called before every (re)connect, so each one gets
+   * a fresh single-use ticket. A rejection counts as a failed attempt and is retried.
+   */
+  resolveUrl: () => Promise<string>;
   onEvent: (event: FlowEvent) => void;
   /** Called on every (re)connect, after the stream is open: the place to resync from REST. */
   onOpen: () => void;
@@ -19,46 +26,58 @@ export interface StreamOptions {
   /** Injected in tests. */
   createSource?: (url: string) => EventSource;
   backoffMs?: readonly number[];
+  /** Delay before the first quiet retry after a live stream drops. */
+  quickRetryMs?: number;
 }
 
-/** EventSource.CLOSED, spelled out so the module loads where EventSource does not exist. */
-const SOURCE_CLOSED = 2;
 const DEFAULT_BACKOFF = [1000, 2000, 3000, 5000, 10000] as const;
 
 /**
- * One EventSource with reconnects. The browser retries dropped connections by itself; when it
- * gives up (the source is CLOSED, e.g. the API answered an error) this schedules a fresh one
- * with a stepped backoff. Every successful open triggers `onOpen` so callers can resync.
+ * One EventSource with reconnects. The browser's own retry would replay the same URL, and its
+ * ticket is already spent, so on any error this closes the source and opens a new one with a
+ * new ticket: once quietly right after a live stream drops, then with a stepped backoff that
+ * the status reports. Every successful open triggers `onOpen` so callers can resync.
  */
 export function openEventStream(options: StreamOptions): () => void {
   const create = options.createSource ?? ((url: string) => new EventSource(url));
   const backoff = options.backoffMs ?? DEFAULT_BACKOFF;
+  const quickRetry = options.quickRetryMs ?? 250;
   let source: EventSource | null = null;
   let timer: ReturnType<typeof setTimeout> | null = null;
   let failures = 0;
+  let wasLive = false;
   let stopped = false;
+  let generation = 0;
 
-  const connect = () => {
+  const scheduleRetry = () => {
     if (stopped) return;
-    const es = create(options.url);
+    if (wasLive) {
+      // A live stream dropped (an API restart, a proxy timeout): try again at once, quietly.
+      wasLive = false;
+      options.onStatus({ kind: 'reconnecting', retryAt: null });
+      timer = setTimeout(connect, quickRetry);
+      return;
+    }
+    const delay = backoff[Math.min(failures, backoff.length - 1)] ?? 5000;
+    failures++;
+    options.onStatus({ kind: 'reconnecting', retryAt: Date.now() + delay });
+    timer = setTimeout(connect, delay);
+  };
+
+  const attach = (es: EventSource) => {
     source = es;
     es.addEventListener('open', () => {
       if (stopped || source !== es) return;
       failures = 0;
+      wasLive = true;
       options.onStatus({ kind: 'live' });
       options.onOpen();
     });
     es.addEventListener('error', () => {
       if (stopped || source !== es) return;
-      if (es.readyState === SOURCE_CLOSED) {
-        es.close();
-        const delay = backoff[Math.min(failures, backoff.length - 1)] ?? 5000;
-        failures++;
-        options.onStatus({ kind: 'reconnecting', retryAt: Date.now() + delay });
-        timer = setTimeout(connect, delay);
-      } else {
-        options.onStatus({ kind: 'reconnecting', retryAt: null });
-      }
+      es.close();
+      source = null;
+      scheduleRetry();
     });
     // The server lost its database listener for a moment: events may be missing, so refetch.
     es.addEventListener('stream.resync', () => {
@@ -73,6 +92,22 @@ export function openEventStream(options: StreamOptions): () => void {
       });
     }
   };
+
+  function connect() {
+    timer = null;
+    if (stopped) return;
+    const mine = ++generation;
+    options.resolveUrl().then(
+      (url) => {
+        if (stopped || mine !== generation) return;
+        attach(create(url));
+      },
+      () => {
+        if (stopped || mine !== generation) return;
+        scheduleRetry();
+      },
+    );
+  }
 
   options.onStatus({ kind: 'connecting' });
   connect();

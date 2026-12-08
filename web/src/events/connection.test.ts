@@ -1,6 +1,8 @@
 import { QueryClient, QueryObserver } from '@tanstack/react-query';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { fetchRun, keys } from '../api/queries';
+import { fetchEventTicket } from '../api/tickets';
+import { clearToken, storeToken } from '../auth/token';
 import { toRunDetail } from '../api/normalize';
 import type { RunDetail } from '../api/types';
 import { eventsUrl, openEventStream, type StreamStatus } from './connection';
@@ -47,40 +49,107 @@ describe('openEventStream', () => {
     vi.useRealTimers();
   });
 
-  it('filters by run when asked', () => {
-    expect(eventsUrl(null)).toBe('/api/events');
-    expect(eventsUrl('a b')).toBe('/api/events?runId=a%20b');
+  it('puts the single-use ticket in the URL and filters by run when asked', () => {
+    expect(eventsUrl('t1', null)).toBe('/api/events?ticket=t1');
+    expect(eventsUrl('t-2_x', 'a b')).toBe('/api/events?ticket=t-2_x&runId=a+b');
   });
 
-  it('resyncs on every open and reconnects with backoff after the source closes', () => {
+  it('fetches a fresh ticket before the first connect and before every reconnect', async () => {
     const statuses: StreamStatus['kind'][] = [];
     const onOpen = vi.fn();
-    const stop = openEventStream({ url: '/api/events', onEvent: vi.fn(), onOpen, onStatus: (s) => statuses.push(s.kind), createSource: create, backoffMs: [1000, 2000] });
+    let issued = 0;
+    const resolveUrl = vi.fn(() => Promise.resolve(eventsUrl(`t${++issued}`, 'r')));
+    const stop = openEventStream({ resolveUrl, onEvent: vi.fn(), onOpen, onStatus: (s) => statuses.push(s.kind), createSource: create, backoffMs: [1000, 2000], quickRetryMs: 250 });
 
+    // The ticket comes first; only then is a source opened, with that ticket.
+    expect(resolveUrl).toHaveBeenCalledTimes(1);
+    expect(FakeSource.all).toHaveLength(0);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(FakeSource.all.map((s) => s.url)).toEqual(['/api/events?ticket=t1&runId=r']);
     FakeSource.all[0]?.open();
     expect(onOpen).toHaveBeenCalledTimes(1);
 
-    // The browser is retrying by itself: no new source yet.
+    // The live stream drops: the spent source is closed (the browser would replay its used
+    // ticket) and a quiet retry asks for a new ticket.
     FakeSource.all[0]?.fail(false);
-    expect(FakeSource.all).toHaveLength(1);
+    expect(FakeSource.all[0]?.closed).toBe(true);
+    await vi.advanceTimersByTimeAsync(249);
+    expect(resolveUrl).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(resolveUrl).toHaveBeenCalledTimes(2);
+    expect(FakeSource.all.map((s) => s.url)).toEqual(['/api/events?ticket=t1&runId=r', '/api/events?ticket=t2&runId=r']);
 
-    // It gave up: a fresh source after the first backoff step, and a resync once it opens.
-    FakeSource.all[0]?.fail(true);
-    vi.advanceTimersByTime(999);
-    expect(FakeSource.all).toHaveLength(1);
-    vi.advanceTimersByTime(1);
-    expect(FakeSource.all).toHaveLength(2);
-    FakeSource.all[1]?.open();
+    // That one fails before opening: now the stepped backoff applies, again with a new ticket.
+    FakeSource.all[1]?.fail(true);
+    await vi.advanceTimersByTimeAsync(999);
+    expect(resolveUrl).toHaveBeenCalledTimes(2);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(resolveUrl).toHaveBeenCalledTimes(3);
+    expect(FakeSource.all[2]?.url).toBe('/api/events?ticket=t3&runId=r');
+    FakeSource.all[2]?.open();
     expect(onOpen).toHaveBeenCalledTimes(2);
     expect(statuses).toEqual(['connecting', 'live', 'reconnecting', 'reconnecting', 'live']);
 
     stop();
-    expect(FakeSource.all[1]?.closed).toBe(true);
+    expect(FakeSource.all[2]?.closed).toBe(true);
   });
 
-  it('parses named events and drops malformed ones', () => {
+  it('retries with backoff when a ticket cannot be had, without opening a source', async () => {
+    const statuses: StreamStatus[] = [];
+    const resolveUrl = vi
+      .fn<() => Promise<string>>()
+      .mockRejectedValueOnce(new Error('down'))
+      .mockResolvedValue(eventsUrl('fresh', null));
+    const stop = openEventStream({ resolveUrl, onEvent: vi.fn(), onOpen: vi.fn(), onStatus: (s) => statuses.push(s), createSource: create, backoffMs: [1000] });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(FakeSource.all).toHaveLength(0);
+    expect(statuses.at(-1)).toMatchObject({ kind: 'reconnecting' });
+    expect((statuses.at(-1) as { retryAt: number | null }).retryAt).not.toBeNull();
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(FakeSource.all.map((s) => s.url)).toEqual(['/api/events?ticket=fresh']);
+    stop();
+  });
+
+  it('trades the stored token for a ticket over POST, and only the ticket reaches the URL', async () => {
+    const token = 'operator-token-0123456789abcdef';
+    storeToken(token);
+    const calls: { url: string; method: string; auth: string | null }[] = [];
+    let n = 0;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+        calls.push({ url: typeof input === 'string' ? input : input instanceof URL ? input.href : input.url, method: init?.method ?? 'GET', auth: new Headers(init?.headers).get('Authorization') });
+        return Promise.resolve(new Response(JSON.stringify({ ticket: `tk${++n}`, expiresAt: '2026-12-08T14:00:30Z' }), { status: 201, headers: { 'Content-Type': 'application/json' } }));
+      }),
+    );
+    const stop = openEventStream({
+      resolveUrl: async () => eventsUrl((await fetchEventTicket()).ticket, null),
+      onEvent: vi.fn(),
+      onOpen: vi.fn(),
+      onStatus: vi.fn(),
+      createSource: create,
+      quickRetryMs: 100,
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    FakeSource.all[0]?.open();
+    FakeSource.all[0]?.fail(true);
+    await vi.advanceTimersByTimeAsync(100);
+
+    expect(calls).toEqual([
+      { url: '/api/events/tickets', method: 'POST', auth: `Bearer ${token}` },
+      { url: '/api/events/tickets', method: 'POST', auth: `Bearer ${token}` },
+    ]);
+    expect(FakeSource.all.map((s) => s.url)).toEqual(['/api/events?ticket=tk1', '/api/events?ticket=tk2']);
+    for (const source of FakeSource.all) expect(source.url).not.toContain(token);
+    stop();
+    clearToken();
+    vi.unstubAllGlobals();
+  });
+
+  it('parses named events and drops malformed ones', async () => {
     const onEvent = vi.fn();
-    openEventStream({ url: '/api/events', onEvent, onOpen: vi.fn(), onStatus: vi.fn(), createSource: create });
+    openEventStream({ resolveUrl: () => Promise.resolve('/api/events?ticket=t'), onEvent, onOpen: vi.fn(), onStatus: vi.fn(), createSource: create });
+    await vi.advanceTimersByTimeAsync(0);
     const source = FakeSource.all[0];
     source?.emit('task.state_changed', { runId: 'r', taskId: 't', taskKey: 'k', state: 'RUNNING', previousState: 'READY', attempt: 1, ts: '2026-12-08T14:00:00.000Z' });
     source?.emit('task.state_changed', { runId: 'r', state: 'BOGUS' });
@@ -137,7 +206,10 @@ describe('stream.resync', () => {
     });
 
     const { dispatch, resync, dispose } = createDispatcher(client);
-    const stop = openEventStream({ url: eventsUrl('r'), onEvent: dispatch, onOpen: () => { resync('r'); }, onStatus: vi.fn(), createSource: create });
+    const stop = openEventStream({ resolveUrl: () => Promise.resolve(eventsUrl('t', 'r')), onEvent: dispatch, onOpen: () => { resync('r'); }, onStatus: vi.fn(), createSource: create });
+    await vi.waitFor(() => {
+      expect(FakeSource.all).toHaveLength(1);
+    });
     const source = FakeSource.all[0];
     source?.open();
     await vi.waitFor(() => {

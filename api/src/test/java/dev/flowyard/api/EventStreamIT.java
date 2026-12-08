@@ -26,6 +26,7 @@ import java.util.UUID;
 import javax.sql.DataSource;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.slf4j.Logger;
@@ -54,7 +55,8 @@ import org.testcontainers.containers.PostgreSQLContainer;
  */
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT, properties = {
         "flowyard.events.keepalive=1s",
-        "flowyard.scheduler.sweep-interval=1s"})
+        "flowyard.scheduler.sweep-interval=1s",
+        TestAuth.TOKEN_PROPERTY})
 class EventStreamIT {
 
     private static final Logger log = LoggerFactory.getLogger(EventStreamIT.class);
@@ -83,6 +85,11 @@ class EventStreamIT {
 
     @LocalServerPort
     private int port;
+
+    @BeforeEach
+    void sendOperatorToken() {
+        TestAuth.authorize(http);
+    }
 
     @BeforeAll
     static void openWorkerPool() {
@@ -233,7 +240,9 @@ class EventStreamIT {
             assertThat(events.stream().filter(e -> e.name().equals("task.log")))
                     .anySatisfy(e -> assertThat(e.data().path("message").asText())
                             .startsWith("attempt 1 started on worker events-w"));
-            List<SseTestClient.Event> runEvents = events.stream().filter(e -> e.name().startsWith("run.")).toList();
+            // The creation event of the run may arrive after the subscription (asynchronous delivery); skip it.
+            List<SseTestClient.Event> runEvents = events.stream().filter(e -> e.name().startsWith("run."))
+                    .filter(e -> !TaskApiIT.isRunCreation(e)).toList();
             assertThat(runEvents).extracting(SseTestClient.Event::name)
                     .containsExactly("run.state_changed", "run.finished");
             assertThat(runEvents.get(0).data().path("state").asText()).isEqualTo("SUCCEEDED");

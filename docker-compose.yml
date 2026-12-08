@@ -1,18 +1,22 @@
 name: flowyard
 
 services:
+  # Not published on the host. To reach it for debugging, see docs/deployment.md ("Database access").
   postgres:
     image: postgres:16-alpine
     environment:
       POSTGRES_DB: flowyard
-      POSTGRES_USER: flowyard
-      POSTGRES_PASSWORD: flowyard
-    ports:
-      - "${POSTGRES_PORT:-5432}:5432"
+      # Bootstrap superuser: used only by the init script below and the healthcheck, never by the services.
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${FLOWYARD_DB_SUPERUSER_PASSWORD:-flowyard-superuser-change-me}
+      # Roles created by scripts/db/init-roles.sh on an empty volume: schema owner (migrations) and app (runtime).
+      FLOWYARD_DB_OWNER_PASSWORD: ${FLOWYARD_DB_OWNER_PASSWORD:-flowyard-owner-change-me}
+      FLOWYARD_DB_APP_PASSWORD: ${FLOWYARD_DB_APP_PASSWORD:-flowyard-app-change-me}
     volumes:
       - pgdata:/var/lib/postgresql/data
+      - ./scripts/db/init-roles.sh:/docker-entrypoint-initdb.d/10-init-roles.sh:ro
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U flowyard -d flowyard"]
+      test: ["CMD-SHELL", "pg_isready -U postgres -d flowyard"]
       interval: 5s
       timeout: 3s
       retries: 20
@@ -21,18 +25,25 @@ services:
     build:
       context: .
       dockerfile: api/Dockerfile
+    restart: unless-stopped
     environment:
       FLOWYARD_DB_URL: jdbc:postgresql://postgres:5432/flowyard
-      FLOWYARD_DB_USER: flowyard
-      FLOWYARD_DB_PASSWORD: flowyard
+      # Runtime role: rows only. Flyway migrates with the schema owner (both roles are not superusers).
+      FLOWYARD_DB_USER: flowyard_app
+      FLOWYARD_DB_PASSWORD: ${FLOWYARD_DB_APP_PASSWORD:-flowyard-app-change-me}
+      SPRING_FLYWAY_USER: flowyard_owner
+      SPRING_FLYWAY_PASSWORD: ${FLOWYARD_DB_OWNER_PASSWORD:-flowyard-owner-change-me}
+      # Operator token for every API route (docs/api.md#authentication). Change it: export FLOWYARD_API_TOKEN.
+      FLOWYARD_API_TOKEN: ${FLOWYARD_API_TOKEN:-flowyard-local-dev-token-change-me}
       # Lease reaper and safety sweep (see docs/execution-model.md).
       FLOWYARD_SCHEDULER_REAPER_INTERVAL: "5s"
       FLOWYARD_SCHEDULER_SWEEP_INTERVAL: "5s"
       # Live event stream (GET /events, see docs/api.md).
       FLOWYARD_EVENTS_KEEPALIVE: "15s"
       FLOWYARD_EVENTS_QUEUE_CAPACITY: "1024"
+    # Loopback only: put a TLS reverse proxy in front to serve other machines.
     ports:
-      - "8080:8080"
+      - "127.0.0.1:8080:8080"
     depends_on:
       postgres:
         condition: service_healthy
@@ -47,10 +58,11 @@ services:
     build:
       context: .
       dockerfile: worker/Dockerfile
+    restart: unless-stopped
     environment:
       FLOWYARD_DB_URL: jdbc:postgresql://postgres:5432/flowyard
-      FLOWYARD_DB_USER: flowyard
-      FLOWYARD_DB_PASSWORD: flowyard
+      FLOWYARD_DB_USER: flowyard_app
+      FLOWYARD_DB_PASSWORD: ${FLOWYARD_DB_APP_PASSWORD:-flowyard-app-change-me}
       FLOWYARD_WORKER_CONCURRENCY: "8"
       # A running task renews its lease every heartbeat; a worker that dies loses it after the lease.
       FLOWYARD_WORKER_LEASE_DURATION: "30s"
@@ -72,8 +84,9 @@ services:
   web:
     build:
       context: ./web
+    restart: unless-stopped
     ports:
-      - "3000:80"
+      - "127.0.0.1:3000:80"
     depends_on:
       api:
         condition: service_healthy

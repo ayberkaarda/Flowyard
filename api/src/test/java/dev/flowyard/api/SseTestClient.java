@@ -38,13 +38,29 @@ final class SseTestClient implements AutoCloseable {
     SseTestClient(int port, String pathAndQuery, ObjectMapper mapper) throws IOException, InterruptedException {
         this.mapper = mapper;
         HttpClient client = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(5)).build();
-        HttpRequest request = HttpRequest.newBuilder(URI.create("http://localhost:" + port + pathAndQuery))
+        String ticket = ticket(client, port, mapper);
+        String url = "http://localhost:" + port + pathAndQuery + (pathAndQuery.contains("?") ? "&" : "?")
+                + "ticket=" + ticket;
+        HttpRequest request = HttpRequest.newBuilder(URI.create(url))
                 .header("Accept", "text/event-stream")
                 .GET()
                 .build();
         response = client.send(request, HttpResponse.BodyHandlers.ofInputStream());
         body = response.body();
         reader = Thread.ofVirtual().start(this::read);
+    }
+
+    /** A fresh single-use stream ticket, like the web client gets before every (re)connect. */
+    static String ticket(HttpClient client, int port, ObjectMapper mapper) throws IOException, InterruptedException {
+        HttpResponse<String> response = client.send(HttpRequest.newBuilder(
+                        URI.create("http://localhost:" + port + "/events/tickets"))
+                .header("Authorization", "Bearer " + TestAuth.TOKEN)
+                .POST(HttpRequest.BodyPublishers.noBody())
+                .build(), HttpResponse.BodyHandlers.ofString());
+        if (response.statusCode() != 201) {
+            throw new AssertionError("ticket request failed: " + response.statusCode() + " " + response.body());
+        }
+        return mapper.readTree(response.body()).path("ticket").asText();
     }
 
     private void read() {

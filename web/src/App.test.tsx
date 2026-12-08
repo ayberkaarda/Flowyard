@@ -1,8 +1,9 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
-import { MemoryRouter } from 'react-router';
+import { MemoryRouter, useLocation } from 'react-router';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { App } from './App';
+import { clearToken, storeToken, TOKEN_STORAGE_KEY } from './auth/token';
 import { Toaster } from './components/Toaster';
 import { THEME_STORAGE_KEY } from './theme/theme';
 
@@ -17,12 +18,14 @@ vi.mock('./features/dag/DagView', () => ({
   ),
 }));
 
-type Route = (init?: RequestInit) => { status?: number; body: unknown; type?: string };
+type Answer = { status?: number; body: unknown; type?: string };
+type Route = (init?: RequestInit) => Answer | Promise<Answer>;
 
 function json(body: unknown, status = 200, type = 'application/json') {
   return new Response(JSON.stringify(body), { status, headers: { 'Content-Type': type } });
 }
 
+const TOKEN = 'flowyard-test-token-0123456789';
 const RUN_ID = '3f2a91c0-0000-4000-8000-000000000001';
 const TASK_ID = '7b0d1e00-0000-4000-8000-000000000002';
 
@@ -82,17 +85,26 @@ const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => 
   const key = `${init?.method ?? 'GET'} ${url.pathname}`;
   const route = routes[key];
   if (!route) return json({ title: 'Not found', status: 404 }, 404, 'application/problem+json');
-  const { status = 200, body, type } = route(init);
-  return Promise.resolve(json(body, status, type));
+  const { status = 200, body, type } = await route(init);
+  return json(body, status, type);
 });
+
+function LocationProbe() {
+  const location = useLocation();
+  return <span hidden data-testid="location">{`${location.pathname}${location.search}`}</span>;
+}
+
+let currentClient: QueryClient;
 
 function renderAt(path: string) {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  currentClient = client;
   return render(
     <QueryClientProvider client={client}>
       <MemoryRouter initialEntries={[path]}>
         <Toaster>
           <App />
+          <LocationProbe />
         </Toaster>
       </MemoryRouter>
     </QueryClientProvider>,
@@ -103,13 +115,21 @@ beforeEach(() => {
   routes = { ...baseRoutes };
   vi.stubGlobal('fetch', fetchMock);
   localStorage.clear();
+  storeToken(TOKEN);
   document.documentElement.removeAttribute('data-theme');
 });
 
 afterEach(() => {
   vi.unstubAllGlobals();
   fetchMock.mockClear();
+  clearToken();
+  sessionStorage.clear();
 });
+
+function authOf(call: unknown[]): string | null {
+  const init = call[1] as RequestInit | undefined;
+  return new Headers(init?.headers).get('Authorization');
+}
 
 describe('dashboard', () => {
   it('opens on Runs, lists runs from the API and marks the current section', async () => {
@@ -223,5 +243,193 @@ describe('dashboard', () => {
     expect(localStorage.getItem(THEME_STORAGE_KEY)).toBe('dark');
     fireEvent.click(screen.getByRole('button', { name: 'Switch to light theme' }));
     expect(document.documentElement).not.toHaveAttribute('data-theme');
+  });
+});
+
+describe('operator sign-in', () => {
+  it('sends the stored token as Bearer on every request', async () => {
+    renderAt('/runs');
+    await screen.findByRole('table');
+    expect(fetchMock.mock.calls.length).toBeGreaterThan(0);
+    for (const call of fetchMock.mock.calls) expect(authOf(call)).toBe(`Bearer ${TOKEN}`);
+  });
+
+  it('asks for the token first, checks it, then opens the page that was asked for', async () => {
+    clearToken();
+    routes['GET /api/runs'] = (init) => {
+      if (new Headers(init?.headers).get('Authorization') !== `Bearer ${TOKEN}`) {
+        return { status: 401, type: 'application/problem+json', body: { type: 'urn:flowyard:problem:unauthorized', title: 'Unauthorized', status: 401 } };
+      }
+      return baseRoutes['GET /api/runs']?.(init) ?? { body: null };
+    };
+    renderAt(`/runs/${RUN_ID}?task=load-warehouse`);
+
+    expect(await screen.findByRole('heading', { level: 1, name: 'Sign in' })).toBeInTheDocument();
+    expect(screen.getByTestId('location')).toHaveTextContent(`/sign-in?next=${encodeURIComponent(`/runs/${RUN_ID}?task=load-warehouse`)}`);
+    expect(screen.getByText('FLOWYARD_API_TOKEN')).toBeInTheDocument();
+    const field = screen.getByLabelText('Operator token');
+    expect(field).toHaveAttribute('type', 'password');
+
+    fireEvent.change(field, { target: { value: 'not-the-right-token-000000' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Sign in' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent("The API didn't accept that token.");
+    expect(field).toHaveAttribute('aria-invalid', 'true');
+    expect(sessionStorage.getItem(TOKEN_STORAGE_KEY)).toBeNull();
+
+    fireEvent.change(field, { target: { value: TOKEN } });
+    fireEvent.click(screen.getByRole('button', { name: 'Sign in' }));
+    expect(await screen.findByRole('heading', { level: 1, name: 'etl-nightly' })).toBeInTheDocument();
+    expect(screen.getByTestId('location')).toHaveTextContent(`/runs/${RUN_ID}?task=load-warehouse`);
+    expect(sessionStorage.getItem(TOKEN_STORAGE_KEY)).toBe(TOKEN);
+    expect(localStorage.getItem(TOKEN_STORAGE_KEY)).toBeNull();
+    for (const call of fetchMock.mock.calls) {
+      const url = typeof call[0] === 'string' ? call[0] : JSON.stringify(call[0]);
+      expect(url).not.toContain(TOKEN);
+    }
+  });
+
+  it('goes back to sign-in on any 401, keeping the route, and drops the token', async () => {
+    routes['GET /api/workflows'] = () => ({ status: 401, type: 'application/problem+json', body: { title: 'Unauthorized', status: 401 } });
+    renderAt('/workflows?x=1');
+    expect(await screen.findByRole('heading', { level: 1, name: 'Sign in' })).toBeInTheDocument();
+    expect(screen.getByRole('status')).toHaveTextContent('Your session ended');
+    expect(screen.getByTestId('location')).toHaveTextContent(`/sign-in?next=${encodeURIComponent('/workflows?x=1')}`);
+    expect(sessionStorage.getItem(TOKEN_STORAGE_KEY)).toBeNull();
+  });
+
+  it('signs out from the top bar', async () => {
+    renderAt('/runs');
+    await screen.findByRole('table');
+    fireEvent.click(screen.getByRole('button', { name: 'Sign out' }));
+    expect(await screen.findByRole('heading', { level: 1, name: 'Sign in' })).toBeInTheDocument();
+    expect(sessionStorage.getItem(TOKEN_STORAGE_KEY)).toBeNull();
+    expect(screen.queryByRole('status')).not.toBeInTheDocument();
+  });
+});
+
+const RUNNING_RUN = {
+  id: RUN_ID,
+  workflow: { id: 'w', name: 'etl-nightly', version: 3 },
+  state: 'RUNNING',
+  createdAt: '2026-12-08T13:00:00Z',
+  finishedAt: null,
+  tasks: [
+    { id: 'a1', key: 'extract', handler: 'sleep', state: 'SUCCEEDED', attempt: 1, maxAttempts: 3, updatedAt: '2026-12-08T13:00:05Z' },
+    { id: 'a2', key: 'transform', handler: 'sleep', state: 'RUNNING', attempt: 1, maxAttempts: 3, workerId: 'worker-1', leaseUntil: '2099-01-01T00:00:00Z' },
+    { id: 'a3', key: 'load', handler: 'echo', state: 'PENDING', attempt: 0, maxAttempts: 3 },
+    { id: 'a4', key: 'notify', handler: 'echo', state: 'PENDING', attempt: 0, maxAttempts: 3 },
+  ],
+  edges: [
+    { parent: 'extract', child: 'transform' },
+    { parent: 'transform', child: 'load' },
+    { parent: 'load', child: 'notify' },
+  ],
+};
+
+describe('cancel run', () => {
+  beforeEach(() => {
+    routes[`GET /api/runs/${RUN_ID}`] = () => ({ body: RUNNING_RUN });
+    routes['GET /api/tasks/a2'] = () => ({ body: { ...RUNNING_RUN.tasks[1], runId: RUN_ID, attempts: [] } });
+  });
+
+  it('asks first, says what happens to waiting and running tasks, then cancels with a toast', async () => {
+    let cancels = 0;
+    routes[`POST /api/runs/${RUN_ID}/cancel`] = () => {
+      cancels++;
+      routes[`GET /api/runs/${RUN_ID}`] = () => ({
+        body: { ...RUNNING_RUN, state: 'CANCELLED', finishedAt: '2026-12-08T13:01:00Z', tasks: RUNNING_RUN.tasks.map((t) => (t.state === 'SUCCEEDED' ? t : { ...t, state: 'CANCELLED' })) },
+      });
+      return { body: { ...RUNNING_RUN, state: 'CANCELLED', finishedAt: '2026-12-08T13:01:00Z', tasks: [] } };
+    };
+    renderAt(`/runs/${RUN_ID}?task=transform`);
+    const button = await screen.findByRole('button', { name: 'Cancel run' });
+    expect(button).toBeEnabled();
+    fireEvent.click(button);
+
+    const dialog = await screen.findByRole('alertdialog', { name: 'Cancel this run?' });
+    expect(dialog).toHaveTextContent("2 waiting tasks won't start; they move to Cancelled.");
+    expect(dialog).toHaveTextContent('1 running task (transform) loses its lease and its worker drops it.');
+    expect(dialog).toHaveTextContent('may still finish its side effect');
+    expect(dialog).toHaveTextContent('1 finished task keeps its output.');
+    expect(within(dialog).getByRole('button', { name: 'Keep it running' })).toHaveFocus();
+    expect(cancels).toBe(0);
+
+    // Esc closes the dialog only; the task inspector stays open.
+    fireEvent.keyDown(dialog, { key: 'Escape' });
+    expect(screen.queryByRole('alertdialog')).not.toBeInTheDocument();
+    expect(screen.getByTestId('inspector')).toBeInTheDocument();
+    expect(cancels).toBe(0);
+
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel run' }));
+    fireEvent.click(within(await screen.findByRole('alertdialog')).getByRole('button', { name: 'Cancel run' }));
+    expect(await screen.findByRole('status')).toHaveTextContent("Run cancelled. 3 tasks won't run.");
+    expect(cancels).toBe(1);
+    expect(screen.queryByRole('alertdialog')).not.toBeInTheDocument();
+    // The graph keeps its stops and shows them cancelled once the run is refetched.
+    expect(await screen.findByRole('button', { name: 'load:CANCELLED' })).toBeInTheDocument();
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: 'Cancel run' })).toBeDisabled();
+    });
+  });
+
+  it('still confirms with a toast when the live stream reports the cancel before the answer', async () => {
+    routes[`POST /api/runs/${RUN_ID}/cancel`] = async () => {
+      // The run.state_changed event lands first and makes the run terminal on screen.
+      currentClient.setQueryData<{ state: string }>(['run', RUN_ID], (run) => run && { ...run, state: 'CANCELLED' });
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      return { body: { ...RUNNING_RUN, state: 'CANCELLED', finishedAt: '2026-12-08T13:01:00Z', tasks: [] } };
+    };
+    renderAt(`/runs/${RUN_ID}?task=transform`);
+    fireEvent.click(await screen.findByRole('button', { name: 'Cancel run' }));
+    fireEvent.click(within(await screen.findByRole('alertdialog')).getByRole('button', { name: 'Cancel run' }));
+    expect(await screen.findByRole('status')).toHaveTextContent("Run cancelled. 3 tasks won't run.");
+    expect(screen.queryByRole('alertdialog')).not.toBeInTheDocument();
+  });
+
+  it('explains a 409 when the run finished meanwhile', async () => {
+    routes[`POST /api/runs/${RUN_ID}/cancel`] = () => {
+      routes[`GET /api/runs/${RUN_ID}`] = () => ({ body: { ...RUNNING_RUN, state: 'SUCCEEDED', finishedAt: '2026-12-08T13:01:00Z' } });
+      return { status: 409, type: 'application/problem+json', body: { type: 'urn:flowyard:problem:run-finished', title: 'Run already finished', status: 409 } };
+    };
+    renderAt(`/runs/${RUN_ID}?task=transform`);
+    fireEvent.click(await screen.findByRole('button', { name: 'Cancel run' }));
+    fireEvent.click(within(await screen.findByRole('alertdialog')).getByRole('button', { name: 'Cancel run' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent('This run had already finished, so there was nothing to cancel.');
+    expect(screen.queryByRole('alertdialog')).not.toBeInTheDocument();
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: 'Cancel run' })).toBeDisabled();
+    });
+  });
+
+  it('is disabled for a finished run', async () => {
+    routes[`GET /api/runs/${RUN_ID}`] = baseRoutes[`GET /api/runs/${RUN_ID}`] ?? (() => ({ body: null }));
+    renderAt(`/runs/${RUN_ID}`);
+    expect(await screen.findByRole('button', { name: 'Cancel run' })).toBeDisabled();
+  });
+});
+
+describe('task inspector', () => {
+  it('reads input and output from GET /tasks/{id}, not from the run payload', async () => {
+    routes[`GET /api/runs/${RUN_ID}`] = () => ({
+      body: {
+        ...RUNNING_RUN,
+        state: 'SUCCEEDED',
+        finishedAt: '2026-12-08T13:01:00Z',
+        // C5: the run payload carries no input or output.
+        tasks: RUNNING_RUN.tasks.map((t) => ({ ...t, state: 'SUCCEEDED', attempt: 1 })),
+      },
+    });
+    let taskReads = 0;
+    routes['GET /api/tasks/a2'] = () => {
+      taskReads++;
+      return {
+        body: { ...RUNNING_RUN.tasks[1], state: 'SUCCEEDED', runId: RUN_ID, input: { millis: 400 }, output: { sleptMillis: 400 }, attempts: [{ attempt: 1, workerId: 'worker-1', outcome: 'SUCCEEDED' }] },
+      };
+    };
+    renderAt(`/runs/${RUN_ID}?task=transform`);
+    const inspector = await screen.findByTestId('inspector');
+    expect(await within(inspector).findByText('{ "sleptMillis": 400 }')).toBeInTheDocument();
+    expect(within(inspector).getByText('{ "millis": 400 }')).toBeInTheDocument();
+    expect(taskReads).toBeGreaterThanOrEqual(1);
   });
 });

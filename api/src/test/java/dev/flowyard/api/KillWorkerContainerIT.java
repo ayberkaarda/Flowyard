@@ -12,6 +12,7 @@ import java.util.Map;
 import java.util.UUID;
 import java.util.function.Supplier;
 import org.junit.jupiter.api.AfterAll;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
@@ -48,7 +49,8 @@ import org.testcontainers.utility.MountableFile;
 @Tag("container")
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT, properties = {
         "flowyard.scheduler.reaper-interval=1s",
-        "flowyard.scheduler.sweep-interval=1s"})
+        "flowyard.scheduler.sweep-interval=1s",
+        TestAuth.TOKEN_PROPERTY})
 class KillWorkerContainerIT {
 
     private static final Logger log = LoggerFactory.getLogger(KillWorkerContainerIT.class);
@@ -103,6 +105,11 @@ class KillWorkerContainerIT {
                 .withLogConsumer(new Slf4jLogConsumer(LoggerFactory.getLogger("worker." + id)))
                 .waitingFor(Wait.forLogMessage(".*Claim loop started.*", 1)
                         .withStartupTimeout(Duration.ofSeconds(120)));
+    }
+
+    @BeforeEach
+    void sendOperatorToken() {
+        TestAuth.authorize(http);
     }
 
     @AfterAll

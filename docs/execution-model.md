@@ -226,6 +226,30 @@ the dead-letter queue (never failed, or already requeued) is `409` problem+json,
 repeated requeue is therefore harmless. The requeued task runs with its original retry settings. Log lines
 of the new attempts reuse the attempt numbers from 1.
 
+## Cancel
+
+`POST /runs/{id}/cancel` (`RunCancellation` in `common`) runs in one transaction under the run lock, run row
+first and task rows second like every other multi-row change of a run:
+
+- a run that is `SUCCEEDED`, `FAILED` or `CANCELLED` is left alone (`409`);
+- every `PENDING`, `READY` or `RUNNING` task of the run is locked and becomes `CANCELLED` with its lease token and
+  `lease_until` cleared (its `worker_id` stays, to show where it was running); finished tasks keep their state;
+- a task that was `RUNNING` gets a `WARN` log line on its current attempt saying it was cancelled while running;
+- the run becomes `CANCELLED` with `finished_at`.
+
+Cancel takes effect at once in the database; a running handler is stopped by fencing, not by a message to the
+worker. Its next heartbeat (at most one heartbeat interval later), log line or completion is fenced by the lease
+token and updates no row, so the worker interrupts the handler and discards whatever it returns. The worker then
+checks the task's state and logs `Task ... was cancelled; discarding ... result` instead of a lost lease. A side
+effect the handler already started (an HTTP request in flight, or anything a handler that ignores interrupts still
+does) may complete: cancel stops the workflow, it does not undo work.
+
+Races are closed by the locks. A claim that locks a `READY` task first wins the row, the cancel waits for it,
+re-reads the row (now `RUNNING`) and cancels it, fencing out the new attempt. A completion, failure or reaper pass
+takes the run lock and finds the task no longer `RUNNING` with its token (`LEASE_LOST`, nothing written). The safety
+sweep only touches `RUNNING` runs and `PENDING` tasks, so it never re-opens a cancelled run, and a dead-letter requeue
+refuses tasks of a cancelled run.
+
 ## When the outcome cannot be recorded
 
 Database writes retry transient errors up to three times; fencing makes a retry after an unseen commit

@@ -1,10 +1,11 @@
+import { useQueryClient } from '@tanstack/react-query';
 import { useEffect } from 'react';
 import { NavLink, Outlet, useMatch } from 'react-router';
 import { useDeadLetters } from '../api/queries';
+import { clearToken } from '../auth/token';
 import { EventStream } from '../events/EventStream';
 import { useStreamStatus } from '../events/streamContext';
-import { useTheme } from '../theme/theme';
-import { Icon } from './icons';
+import { ThemeToggle } from './ThemeToggle';
 import { useToast } from './toastContext';
 import { LiveDot } from './ui';
 
@@ -39,12 +40,20 @@ function DeadLetterBadge() {
   );
 }
 
-function ThemeToggle() {
-  const [theme, toggle] = useTheme();
-  const next = theme === 'dark' ? 'light' : 'dark';
+function SignOut() {
+  const client = useQueryClient();
+  const toast = useToast();
   return (
-    <button type="button" className="btn ghost btn--icon" onClick={toggle} aria-label={`Switch to ${next} theme`} title={`Switch to ${next} theme`}>
-      <Icon name={theme === 'dark' ? 'sun' : 'moon'} size={18} />
+    <button
+      type="button"
+      className="btn ghost topbar__signout"
+      onClick={() => {
+        toast.clear();
+        client.clear();
+        clearToken('signed-out');
+      }}
+    >
+      Sign out
     </button>
   );
 }
@@ -72,6 +81,7 @@ export function AppShell() {
             <span className="grow" />
             <ThemeToggle />
             <LiveStatus />
+            <SignOut />
           </div>
         </header>
         <main id="main" className="page" tabIndex={-1}>

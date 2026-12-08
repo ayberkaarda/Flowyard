@@ -11,6 +11,8 @@ public record Violation(Code code, String path, String message) {
 
     public enum Code {
         INVALID_FIELD,
+        /** A string or field name contains a character that cannot be stored (U+0000). */
+        INVALID_CHARACTER,
         EMPTY_WORKFLOW,
         LIMIT_EXCEEDED,
         DUPLICATE_KEY,

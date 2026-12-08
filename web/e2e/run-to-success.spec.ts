@@ -1,4 +1,5 @@
 import { expect, test, type Page } from '@playwright/test';
+import { signInAndOpen } from './signIn';
 
 /**
  * The etl-15 example with its random failures replaced by plain sleeps, so the run is
@@ -76,8 +77,8 @@ test('a registered workflow runs to success and the graph follows it live', asyn
   const name = `e2e-etl-${Date.now().toString(36)}`;
   const definition = deterministicEtl(name);
 
-  // Register through the form, exactly as an operator would.
-  await page.goto('/workflows/new');
+  // Sign in and register through the form, exactly as an operator would.
+  await signInAndOpen(page, '/workflows/new');
   await page.getByRole('textbox', { name: 'Definition JSON' }).fill(JSON.stringify(definition, null, 2));
   await page.getByRole('button', { name: 'Register', exact: true }).click();
   await expect(page).toHaveURL(new RegExp(`/workflows/${name}$`));
@@ -116,7 +117,7 @@ test('a registered workflow runs to success and the graph follows it live', asyn
 
 test('a definition with a cycle is rejected with its path', async ({ page }) => {
   const name = `e2e-cycle-${Date.now().toString(36)}`;
-  await page.goto('/workflows/new');
+  await signInAndOpen(page, '/workflows/new');
   await page.getByRole('textbox', { name: 'Definition JSON' }).fill(
     JSON.stringify({
       name,

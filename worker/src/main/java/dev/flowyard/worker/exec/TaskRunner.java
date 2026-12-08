@@ -31,8 +31,8 @@ import org.springframework.dao.TransientDataAccessException;
  * every heartbeat interval and enforces the attempt timeout. The outcome is recorded with fenced writes.
  *
  * <ul>
- *   <li>Heartbeat updates no row: another party owns the task now (the reaper reclaimed it). The handler is
- *       interrupted and its result discarded.</li>
+ *   <li>Heartbeat updates no row: another party owns the task now (the reaper reclaimed it) or its run was
+ *       cancelled. The handler is interrupted and its result discarded.</li>
  *   <li>No heartbeat has succeeded for {@code lease - heartbeat interval} (database unreachable, a hung
  *       connection): the lease is given up before it can expire, the same way. This is judged on the
  *       supervisor's clock; heartbeats run on their own thread, so a call that never returns cannot stall it.</li>
@@ -447,8 +447,23 @@ public class TaskRunner {
     }
 
     private void lostLease(ClaimedTask task, String outcome) {
+        if (cancelled(task)) {
+            log.info("Task {} ({}, attempt {}) was cancelled; discarding {} result", task.id(), task.taskKey(),
+                    task.attempt(), outcome);
+            return;
+        }
         log.warn("Lease lost for task {} ({}, attempt {}); discarding {} result", task.id(), task.taskKey(),
                 task.attempt(), outcome);
+    }
+
+    /** Whether the fenced write failed because the run was cancelled (best effort: false when unknown). */
+    private boolean cancelled(ClaimedTask task) {
+        Thread.interrupted();
+        try {
+            return store.isCancelled(task);
+        } catch (RuntimeException e) {
+            return false;
+        }
     }
 
     private JsonNode parse(String json) throws JsonProcessingException {

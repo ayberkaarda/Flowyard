@@ -117,6 +117,7 @@ All problems are collected and returned together as `400` with `application/prob
 | Code | Example message |
 |---|---|
 | `INVALID_FIELD` | `tasks[0].maxAttempts`: maxAttempts must be between 1 and 100 |
+| `INVALID_CHARACTER` | `tasks[0].input.msg[1]`: contains the character U+0000, which cannot be stored (PostgreSQL rejects it; also checked in run `params`, as a `400` bad request) |
 | `EMPTY_WORKFLOW` | workflow must contain at least one task |
 | `LIMIT_EXCEEDED` | `tasks[3].dependsOn`: task has 120 dependencies; the limit is 100 |
 | `DUPLICATE_KEY` | duplicate task key 'a' (first used at tasks[0]) |

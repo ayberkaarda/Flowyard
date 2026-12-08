@@ -80,7 +80,8 @@ class RunApiIT extends PostgresIT {
         assertThat(tasks.get("a").path("maxAttempts").asInt()).isEqualTo(3);
         assertThat(tasks.get("d").path("maxAttempts").asInt()).isEqualTo(5);
         assertThat(tasks.get("a").path("handler").asText()).isEqualTo("echo");
-        assertThat(tasks.get("b").path("input").path("millis").asInt()).isEqualTo(10);
+        // Inputs and outputs are read per task (GET /tasks/{id}), not with the whole run.
+        assertThat(tasks.get("b").has("input")).isFalse();
         assertThat(tasks.get("a").path("idempotencyKey").asText()).isEqualTo(runId + ":a");
         assertThat(tasks.get("c").path("idempotencyKey").asText()).isEqualTo(name + "/c");
 
@@ -188,5 +189,29 @@ class RunApiIT extends PostgresIT {
 
         assertThat(json(get("/runs")).path("items").size()).isPositive();
         assertThat(get("/runs?size=1000").getStatusCode()).isEqualTo(HttpStatus.BAD_REQUEST);
+    }
+
+    /** The run payload stays small however large task outputs are: they are only served by GET /tasks/{id}. */
+    @Test
+    void runPayloadCarriesNoTaskInputOrOutput() {
+        String name = registerDiamond();
+        UUID runId = UUID.fromString(json(postJson("/workflows/" + name + "/runs", "{}")).path("id").asText());
+        String big = "x".repeat(200_000);
+        jdbc.update("UPDATE task_instance SET state = 'SUCCEEDED', output = jsonb_build_object('blob', ?::text) "
+                + "WHERE run_id = ? AND task_key = 'a'", big, runId);
+
+        JsonNode run = json(get("/runs/" + runId));
+        Map<String, JsonNode> tasks = tasksByKey(run);
+        tasks.values().forEach(t -> {
+            assertThat(t.has("input")).as("input of " + t.path("key")).isFalse();
+            assertThat(t.has("output")).as("output of " + t.path("key")).isFalse();
+        });
+        assertThat(tasks.get("a").path("hasOutput").asBoolean()).isTrue();
+        assertThat(tasks.get("b").path("hasOutput").asBoolean()).isFalse();
+        assertThat(run.toString()).doesNotContain("xxxxxxxxxx");
+
+        JsonNode task = json(get("/tasks/" + tasks.get("a").path("id").asText()));
+        assertThat(task.path("output").path("blob").asText()).isEqualTo(big);
+        assertThat(task.path("input").path("message").asText()).isEqualTo("hi");
     }
 }

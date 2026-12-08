@@ -1,0 +1,64 @@
+package dev.flowyard.api.security;
+
+import com.fasterxml.jackson.databind.ObjectMapper;
+import java.time.Clock;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.boot.context.properties.EnableConfigurationProperties;
+import org.springframework.boot.web.servlet.FilterRegistrationBean;
+import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Configuration;
+import org.springframework.core.Ordered;
+
+/**
+ * Operator authentication. Fails closed: the API does not start without a token of at least 24 characters unless
+ * {@code flowyard.security.allow-anonymous=true} is set and no token is configured.
+ */
+@Configuration
+@EnableConfigurationProperties(SecurityProperties.class)
+class SecurityConfig {
+
+    private static final Logger log = LoggerFactory.getLogger(SecurityConfig.class);
+
+    private final SecurityProperties properties;
+
+    SecurityConfig(SecurityProperties properties) {
+        properties.validate();
+        this.properties = properties;
+        if (!properties.enforced()) {
+            log.warn("""
+
+                    ******************************************************************************
+                    * AUTHENTICATION IS DISABLED (flowyard.security.allow-anonymous=true).       *
+                    * Every route, including run creation, cancel and requeue, is open to anyone *
+                    * who can reach this port. Set FLOWYARD_API_TOKEN for any shared network.    *
+                    ******************************************************************************""");
+        } else if (properties.usesDefaultToken()) {
+            log.warn("""
+
+                    ******************************************************************************
+                    * The default operator token from docker-compose.yml is in use. It is public *
+                    * knowledge: anyone who can reach this port can use the API. Set             *
+                    * FLOWYARD_API_TOKEN to a random value before sharing access.                *
+                    ******************************************************************************""");
+        }
+        if (properties.enforced() && properties.allowAnonymous()) {
+            log.warn("flowyard.security.allow-anonymous=true is ignored because an operator token is configured");
+        }
+    }
+
+    @Bean
+    EventTickets eventTickets() {
+        return new EventTickets(properties.ticketTtl(), Clock.systemUTC());
+    }
+
+    /** Runs first, before any other filter reads or buffers the request. */
+    @Bean
+    FilterRegistrationBean<ApiTokenFilter> apiTokenFilter(EventTickets tickets, ObjectMapper mapper) {
+        FilterRegistrationBean<ApiTokenFilter> registration = new FilterRegistrationBean<>(
+                new ApiTokenFilter(properties.enforced() ? properties.apiToken() : "", tickets, mapper));
+        registration.setOrder(Ordered.HIGHEST_PRECEDENCE);
+        registration.setEnabled(properties.enforced());
+        return registration;
+    }
+}

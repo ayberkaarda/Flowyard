@@ -157,6 +157,15 @@ public class TaskStore {
                 .update() == 1);
     }
 
+    /** Whether the task was cancelled (its run was cancelled while the task was claimed or running). */
+    public boolean isCancelled(ClaimedTask task) {
+        return jdbc.sql("SELECT state = 'CANCELLED' FROM task_instance WHERE id = :id")
+                .param("id", task.id())
+                .query(Boolean.class)
+                .optional()
+                .orElse(false);
+    }
+
     /**
      * Retries transient failures (deadlock, serialization, connection loss). Safe because writes are fenced: a
      * retry after an unseen commit finds the lease gone and reports that nothing was written.

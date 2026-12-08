@@ -19,8 +19,6 @@ export interface RunTask {
   availableAt: string | null;
   error: string | null;
   idempotencyKey: string | null;
-  input: unknown;
-  output: unknown;
   createdAt: string | null;
   updatedAt: string | null;
   startedAt: string | null;
@@ -122,8 +120,11 @@ export interface AttemptSummary {
   reason: string | null;
 }
 
+/** GET /tasks/{id}: the only place a task's input and output are read (GET /runs/{id} omits them). */
 export interface TaskDetail extends RunTask {
   runId: string;
+  input: unknown;
+  output: unknown;
   attempts: AttemptSummary[];
 }
 
@@ -144,6 +145,11 @@ export interface Violation {
   code: string;
   path: string;
   message: string;
+}
+
+export interface EventTicket {
+  ticket: string;
+  expiresAt: string | null;
 }
 
 export interface Problem {

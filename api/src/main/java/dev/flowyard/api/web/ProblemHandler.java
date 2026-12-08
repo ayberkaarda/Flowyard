@@ -10,6 +10,8 @@ import java.net.URI;
 import java.util.stream.Collectors;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import dev.flowyard.api.security.EventTickets;
+import org.springframework.beans.TypeMismatchException;
 import org.springframework.dao.DuplicateKeyException;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
@@ -20,6 +22,7 @@ import org.springframework.http.converter.HttpMessageNotReadableException;
 import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.bind.annotation.RestControllerAdvice;
 import org.springframework.web.context.request.WebRequest;
+import org.springframework.web.method.annotation.MethodArgumentTypeMismatchException;
 import org.springframework.web.servlet.mvc.method.annotation.ResponseEntityExceptionHandler;
 
 /** Renders every API error as RFC 7807 problem details ({@code application/problem+json}). */
@@ -31,6 +34,14 @@ public class ProblemHandler extends ResponseEntityExceptionHandler {
     public static final URI BAD_REQUEST = URI.create("urn:flowyard:problem:bad-request");
     public static final URI CONFLICT = URI.create("urn:flowyard:problem:conflict");
     public static final URI INTERNAL = URI.create("urn:flowyard:problem:internal");
+    public static final URI UNAUTHORIZED = URI.create("urn:flowyard:problem:unauthorized");
+    public static final URI METHOD_NOT_ALLOWED = URI.create("urn:flowyard:problem:method-not-allowed");
+    public static final URI NOT_ACCEPTABLE = URI.create("urn:flowyard:problem:not-acceptable");
+    public static final URI UNSUPPORTED_MEDIA_TYPE = URI.create("urn:flowyard:problem:unsupported-media-type");
+    public static final URI TOO_MANY_REQUESTS = URI.create("urn:flowyard:problem:too-many-requests");
+    public static final URI UNAVAILABLE = URI.create("urn:flowyard:problem:unavailable");
+
+    private static final URI ABOUT_BLANK = URI.create("about:blank");
 
     private static final Logger log = LoggerFactory.getLogger(ProblemHandler.class);
 
@@ -68,12 +79,55 @@ public class ProblemHandler extends ResponseEntityExceptionHandler {
                 "a concurrent request changed the same resource; retry the request");
     }
 
+    @ExceptionHandler(EventTickets.TooManyTicketsException.class)
+    ProblemDetail tooManyTickets(EventTickets.TooManyTicketsException ex) {
+        return problem(HttpStatus.TOO_MANY_REQUESTS, TOO_MANY_REQUESTS, "Too many requests", ex.getMessage());
+    }
+
     /** Anything unexpected: logged in full, answered without internals. */
     @ExceptionHandler(Exception.class)
     ProblemDetail unexpected(Exception ex) {
         log.error("Unhandled error", ex);
         return problem(HttpStatus.INTERNAL_SERVER_ERROR, INTERNAL, "Internal error",
                 "the request could not be processed");
+    }
+
+    /**
+     * Every error the framework handles (type mismatch, unknown route, wrong verb or media type, missing parameter,
+     * ...) passes here: its problem gets one of our types instead of {@code about:blank}, and conversion errors name
+     * the parameter without echoing Java types or the rejected value.
+     */
+    @Override
+    protected ResponseEntity<Object> handleExceptionInternal(Exception ex, Object body, HttpHeaders headers,
+            HttpStatusCode statusCode, WebRequest request) {
+        ResponseEntity<Object> response = super.handleExceptionInternal(ex, body, headers, statusCode, request);
+        if (response != null && response.getBody() instanceof ProblemDetail problem
+                && (problem.getType() == null || ABOUT_BLANK.equals(problem.getType()))) {
+            problem.setType(typeFor(response.getStatusCode()));
+            if (ex instanceof TypeMismatchException mismatch) {
+                String name = mismatch instanceof MethodArgumentTypeMismatchException argument
+                        ? argument.getName() : mismatch.getPropertyName();
+                problem.setDetail(name == null ? "a parameter has an invalid value"
+                        : "parameter '" + name + "' has an invalid value");
+            }
+        }
+        return response;
+    }
+
+    static URI typeFor(HttpStatusCode status) {
+        return switch (status.value()) {
+            case 400 -> BAD_REQUEST;
+            case 401 -> UNAUTHORIZED;
+            case 404 -> NOT_FOUND;
+            case 405 -> METHOD_NOT_ALLOWED;
+            case 406 -> NOT_ACCEPTABLE;
+            case 409 -> CONFLICT;
+            case 413 -> RequestSizeFilter.PAYLOAD_TOO_LARGE;
+            case 415 -> UNSUPPORTED_MEDIA_TYPE;
+            case 429 -> TOO_MANY_REQUESTS;
+            case 503 -> UNAVAILABLE;
+            default -> status.is5xxServerError() ? INTERNAL : URI.create("urn:flowyard:problem:http-" + status.value());
+        };
     }
 
     /** Points at the offending JSON field without exposing parser or Java type details. */
