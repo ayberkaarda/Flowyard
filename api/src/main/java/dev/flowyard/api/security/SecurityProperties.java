@@ -18,6 +18,14 @@ public record SecurityProperties(String apiToken, @DefaultValue("false") boolean
 
     public static final int MIN_TOKEN_LENGTH = 24;
 
+    /** The token docker-compose.yml uses when FLOWYARD_API_TOKEN is not set: fine for a demo, public knowledge. */
+    public static final String COMPOSE_DEFAULT_TOKEN = "flowyard-local-dev-token-change-me";
+
+    /** Whether the configured token is the publicly known compose default. */
+    public boolean usesDefaultToken() {
+        return COMPOSE_DEFAULT_TOKEN.equals(apiToken);
+    }
+
     /** Whether requests must carry the token (fail closed: true unless anonymous access is explicit). */
     public boolean enforced() {
         return hasToken() || !allowAnonymous;

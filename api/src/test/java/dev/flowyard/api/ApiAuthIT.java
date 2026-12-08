@@ -135,6 +135,19 @@ class ApiAuthIT extends PostgresIT {
             Reply response = send("GET", path, null);
             assertThat(response.statusCode()).as(path).isEqualTo(200);
             assertThat(response.body()).as(path).contains("\"status\":\"UP\"");
+            // HEAD is answered like GET (status and headers, no body), as monitoring tools expect.
+            assertThat(send("HEAD", path, null).statusCode()).as("HEAD " + path).isEqualTo(200);
+        }
+    }
+
+    /** A ticket opens exactly GET /events: no other path that starts with it or normalises to another route. */
+    @Test
+    void ticketsOpenOnlyTheExactEventsPath() throws Exception {
+        for (String path : List.of("/events/", "/events/x", "/events;x=1", "/events/../runs", "/eventsx",
+                "/events/tickets", "/EVENTS")) {
+            String ticket = SseTestClient.ticket(client, port, mapper);
+            String separator = "?ticket=";
+            assertUnauthorized(send("GET", path + separator + ticket, null), path + " with a valid ticket");
         }
     }
 

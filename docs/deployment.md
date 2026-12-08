@@ -12,7 +12,8 @@ are meant for one machine; read this before the stack is reachable by anyone els
 | `FLOWYARD_DB_OWNER_PASSWORD` | Role `flowyard_owner` (schema owner, Flyway migrations) | `flowyard-owner-change-me` |
 | `FLOWYARD_DB_SUPERUSER_PASSWORD` | Bootstrap superuser `postgres` (init script, healthcheck) | `flowyard-superuser-change-me` |
 
-Set them in the environment or in a `.env` file next to `docker-compose.yml`. The database passwords are applied
+The API logs a loud warning at startup while the default token is in use. Set them in the environment or in a
+`.env` file next to `docker-compose.yml`. The database passwords are applied
 when the data volume is first initialised; changing them later means `ALTER ROLE ... PASSWORD` or a fresh volume.
 
 ## Network exposure
@@ -44,8 +45,12 @@ for schema work). Without an override, `docker compose exec postgres psql -U pos
 - `flowyard_owner` owns the database and the `public` schema. The API runs the Flyway migrations with it
   (`SPRING_FLYWAY_USER` / `SPRING_FLYWAY_PASSWORD`). It is not a superuser and cannot create roles or databases.
 - `flowyard_app` is what the API and the worker connect with (`FLOWYARD_DB_USER` / `FLOWYARD_DB_PASSWORD`). Default
-  privileges give it `SELECT, INSERT, UPDATE, DELETE` on the tables the owner creates, `USAGE, SELECT` on their
-  sequences and `EXECUTE` on their functions; it cannot change the schema, truncate tables or read other databases.
+  privileges give it `SELECT, INSERT, UPDATE, DELETE` on the tables the owner creates and `USAGE` on their sequences
+  (for `bigserial` ids); functions keep PostgreSQL's default `EXECUTE` for everyone. It can connect only to the
+  `flowyard` database (`CONNECT` on `postgres` and `template1` is revoked from `PUBLIC`), cannot create temporary
+  tables, change the schema or truncate tables, and has no access to Flyway's `flyway_schema_history`: the Flyway
+  callback `api/src/main/resources/db/migration/afterMigrate.sql` revokes every grant on it to other roles after each
+  migrate (it is not a versioned migration).
 - `postgres`, the image's bootstrap superuser, is used only by that script and the healthcheck.
 
 Outside compose (and in the Testcontainers tests) a single role may do both jobs: without `SPRING_FLYWAY_USER` the

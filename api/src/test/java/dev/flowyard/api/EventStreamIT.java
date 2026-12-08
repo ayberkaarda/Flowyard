@@ -240,7 +240,9 @@ class EventStreamIT {
             assertThat(events.stream().filter(e -> e.name().equals("task.log")))
                     .anySatisfy(e -> assertThat(e.data().path("message").asText())
                             .startsWith("attempt 1 started on worker events-w"));
-            List<SseTestClient.Event> runEvents = events.stream().filter(e -> e.name().startsWith("run.")).toList();
+            // The creation event of the run may arrive after the subscription (asynchronous delivery); skip it.
+            List<SseTestClient.Event> runEvents = events.stream().filter(e -> e.name().startsWith("run."))
+                    .filter(e -> !TaskApiIT.isRunCreation(e)).toList();
             assertThat(runEvents).extracting(SseTestClient.Event::name)
                     .containsExactly("run.state_changed", "run.finished");
             assertThat(runEvents.get(0).data().path("state").asText()).isEqualTo("SUCCEEDED");

@@ -7,7 +7,8 @@ prefix), so `GET /api/runs/{id}` in the browser is `GET /runs/{id}` here. Errors
 `method-not-allowed|not-acceptable|unsupported-media-type|too-many-requests|unavailable|internal}`. Errors raised by
 the framework itself (a path or query parameter of the wrong type, an unknown route, a wrong verb or media type) use
 the same types; a conversion error names the parameter (`parameter 'id' has an invalid value`) without echoing the
-value or Java types. Timestamps are ISO-8601 strings.
+value or Java types. A query parameter containing U+0000 (`%00`) is a `400` bad request (PostgreSQL text cannot
+hold it); in the path Tomcat refuses it with its own `400` page. Timestamps are ISO-8601 strings.
 
 ## Authentication
 
@@ -20,15 +21,18 @@ single token and no user accounts; whoever holds it can do everything the API of
 - A missing, malformed or wrong token is `401` problem+json, `type` `urn:flowyard:problem:unauthorized`, with
   `WWW-Authenticate: Bearer` and no detail about what was wrong. The scheme name is case-insensitive, the token is
   compared in constant time.
-- Open without the token: only `GET /actuator/health`, `GET /actuator/health/liveness` and
-  `GET /actuator/health/readiness` (exact paths). Every other path, verb or spelling (trailing slash, other case,
+- Open without the token: only `GET` and `HEAD` of `/actuator/health`, `/actuator/health/liveness` and
+  `/actuator/health/readiness` (exact paths). Every other path, verb or spelling (trailing slash, other case,
   percent-encoding, `;` parameters, dot segments, other actuator endpoints) needs the token; the check runs before
   any other filter, so an unauthenticated request body is never read.
 - The browser's `EventSource` cannot send headers, so `GET /events` also accepts a ticket, see
   [below](#tickets).
 - Fail closed: the API refuses to start without a token, or with one shorter than 24 characters. Only
   `FLOWYARD_ALLOW_ANONYMOUS=true` (`flowyard.security.allow-anonymous`) without any token starts it with every route
-  open, after a loud warning in the log; when a token is configured as well, the token wins.
+  open, after a loud warning in the log; when a token is configured as well, the token wins. The compose default
+  token is accepted (the one-command demo keeps working) but logged as a loud warning at startup.
+- Rejected requests are logged at `WARN`, at most one line per minute: the number rejected since the last line and
+  the latest method, path and client address. Headers, the query string and presented tokens are never logged.
 - Cross-site requests from a browser cannot add the header, so a page on another origin cannot start or cancel runs
   through a user's browser; CORS stays disabled.
 

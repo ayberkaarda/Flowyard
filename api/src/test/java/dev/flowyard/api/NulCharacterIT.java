@@ -3,9 +3,11 @@ package dev.flowyard.api;
 import static org.assertj.core.api.Assertions.assertThat;
 
 import com.fasterxml.jackson.databind.JsonNode;
+import java.net.URI;
 import org.junit.jupiter.api.Test;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
+import org.springframework.http.RequestEntity;
 import org.springframework.http.ResponseEntity;
 
 /**
@@ -56,5 +58,31 @@ class NulCharacterIT extends PostgresIT {
         assertThat(response.getStatusCode()).as(response.getBody()).isEqualTo(HttpStatus.BAD_REQUEST);
         assertThat(json(response).path("type").asText()).isEqualTo("urn:flowyard:problem:bad-request");
         assertThat(json(response).path("detail").asText()).contains("params.day");
+    }
+
+    /**
+     * Query and path parameters reach SQL as text, which cannot hold U+0000 either. Sent as raw URIs, so the
+     * client does not re-encode {@code %00}.
+     */
+    @Test
+    void nulInQueryOrPathParametersIsABadRequest() {
+        for (String path : java.util.List.of("/runs?workflow=a%00b", "/runs?workflow=%00", "/dlq?page=0&x=%00",
+                "/tasks/00000000-0000-0000-0000-000000000000/logs?afterId=%00")) {
+            ResponseEntity<String> response = http.exchange(
+                    RequestEntity.get(URI.create(http.getRootUri() + path)).build(), String.class);
+            assertThat(response.getStatusCode()).as(path + " " + response.getBody()).isEqualTo(HttpStatus.BAD_REQUEST);
+            assertThat(response.getHeaders().getContentType()).as(path).isEqualTo(MediaType.APPLICATION_PROBLEM_JSON);
+            assertThat(json(response).path("type").asText()).as(path).isEqualTo("urn:flowyard:problem:bad-request");
+        }
+        // In the path, Tomcat itself refuses %00 (its own 400 page) before any filter or controller runs.
+        for (String path : java.util.List.of("/workflows/a%00b", "/workflows/a%00b/versions/1")) {
+            ResponseEntity<String> response = http.exchange(
+                    RequestEntity.get(URI.create(http.getRootUri() + path)).build(), String.class);
+            assertThat(response.getStatusCode()).as(path).isEqualTo(HttpStatus.BAD_REQUEST);
+        }
+        ResponseEntity<String> run = http.exchange(RequestEntity.post(
+                URI.create(http.getRootUri() + "/workflows/a%00b/runs")).contentType(MediaType.APPLICATION_JSON)
+                .body("{}"), String.class);
+        assertThat(run.getStatusCode()).as(run.getBody()).isEqualTo(HttpStatus.BAD_REQUEST);
     }
 }

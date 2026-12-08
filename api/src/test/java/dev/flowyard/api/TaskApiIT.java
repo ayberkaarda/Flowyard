@@ -227,8 +227,12 @@ class TaskApiIT extends PostgresIT {
 
             all.await(Duration.ofSeconds(10), e -> e.name().equals("run.finished")
                     && e.data().path("runId").asText().equals(runId.toString()));
+            // The run's creation event was committed before the streams opened, but its notification may still
+            // reach the hub after they subscribed (delivery is asynchronous); it is ordered before every change
+            // made here, so leaving it out keeps the sequence exact either way.
             var mine = all.events().stream()
-                    .filter(e -> e.data().path("runId").asText().equals(runId.toString())).toList();
+                    .filter(e -> e.data().path("runId").asText().equals(runId.toString()))
+                    .filter(e -> !isRunCreation(e)).toList();
             assertThat(mine).extracting(SseTestClient.Event::name).containsExactly("task.state_changed",
                     "task.lease_renewed", "run.state_changed", "run.finished");
             assertThat(mine.get(2).data().path("state").asText()).isEqualTo("CANCELLED");
@@ -237,6 +241,11 @@ class TaskApiIT extends PostgresIT {
             Thread.sleep(200);
             assertThat(other.events()).isEmpty();
         }
+    }
+
+    /** {@code run.state_changed} of a run being created ({@code previousState} null). */
+    static boolean isRunCreation(SseTestClient.Event e) {
+        return e.name().equals("run.state_changed") && e.data().path("previousState").isNull();
     }
 
     private String iso(String sql, Object... args) {

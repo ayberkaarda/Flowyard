@@ -10,6 +10,9 @@ import java.net.http.HttpResponse;
 import java.util.ArrayList;
 import java.util.List;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.ExtendWith;
+import org.springframework.boot.test.system.CapturedOutput;
+import org.springframework.boot.test.system.OutputCaptureExtension;
 import org.springframework.boot.builder.SpringApplicationBuilder;
 import org.springframework.boot.web.context.WebServerApplicationContext;
 import org.springframework.context.ConfigurableApplicationContext;
@@ -45,6 +48,21 @@ class SecurityStartupIT {
     void refusesToStartWithAShortToken() {
         assertThatThrownBy(() -> start("flowyard.security.api-token=only-twenty-three-chars"))
                 .hasStackTraceContaining("at least 24 characters");
+    }
+
+    @Test
+    @ExtendWith(OutputCaptureExtension.class)
+    void theComposeDefaultTokenIsAcceptedButFlaggedLoudly(CapturedOutput output) throws Exception {
+        try (ConfigurableApplicationContext context = start(
+                "flowyard.security.api-token=flowyard-local-dev-token-change-me")) {
+            int port = ((WebServerApplicationContext) context).getWebServer().getPort();
+            HttpResponse<String> response = HttpClient.newHttpClient().send(HttpRequest.newBuilder(
+                            URI.create("http://localhost:" + port + "/runs"))
+                    .header("Authorization", "Bearer flowyard-local-dev-token-change-me").GET().build(),
+                    HttpResponse.BodyHandlers.ofString());
+            assertThat(response.statusCode()).isEqualTo(200);
+        }
+        assertThat(output.getOut()).contains("WARN").contains("default operator token");
     }
 
     @Test

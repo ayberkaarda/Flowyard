@@ -33,7 +33,16 @@ class SecurityConfig {
                     * Every route, including run creation, cancel and requeue, is open to anyone *
                     * who can reach this port. Set FLOWYARD_API_TOKEN for any shared network.    *
                     ******************************************************************************""");
-        } else if (properties.allowAnonymous()) {
+        } else if (properties.usesDefaultToken()) {
+            log.warn("""
+
+                    ******************************************************************************
+                    * The default operator token from docker-compose.yml is in use. It is public *
+                    * knowledge: anyone who can reach this port can use the API. Set             *
+                    * FLOWYARD_API_TOKEN to a random value before sharing access.                *
+                    ******************************************************************************""");
+        }
+        if (properties.enforced() && properties.allowAnonymous()) {
             log.warn("flowyard.security.allow-anonymous=true is ignored because an operator token is configured");
         }
     }
