@@ -2,7 +2,8 @@ package dev.flowyard.worker.exec;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
-import java.time.Duration;
+import dev.flowyard.common.execution.AttemptFailures;
+import dev.flowyard.common.execution.FailureKind;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
@@ -11,8 +12,6 @@ import org.junit.jupiter.api.Test;
 
 /** Store-level checks of claim, fencing and promotion, driven step by step without claim loops. */
 class FencedCompletionIT extends ExecutionIT {
-
-    private static final Duration LEASE = Duration.ofSeconds(30);
 
     /** Claims READY tasks until those of {@code runId} are found (other test runs may share the table). */
     private List<ClaimedTask> claimOwn(UUID runId, int expected) {
@@ -26,7 +25,7 @@ class FencedCompletionIT extends ExecutionIT {
 
     private static ClaimedTask withToken(ClaimedTask task, UUID token) {
         return new ClaimedTask(task.id(), task.runId(), task.taskKey(), task.handler(), task.attempt(),
-                task.maxAttempts(), token, task.idempotencyKey(), task.input(), task.params());
+                task.maxAttempts(), token, task.idempotencyKey(), task.input(), task.params(), task.timeoutMillis());
     }
 
     @Test
@@ -55,7 +54,10 @@ class FencedCompletionIT extends ExecutionIT {
         ClaimedTask zombie = withToken(task, UUID.randomUUID());
 
         assertThat(store.succeed(zombie, "{\"stale\": true}")).isFalse();
-        assertThat(store.markDead(zombie, "stale failure")).isFalse();
+        assertThat(store.fail(zombie, FailureKind.HANDLER_ERROR, "stale failure").result())
+                .isEqualTo(AttemptFailures.Result.LEASE_LOST);
+        assertThat(store.heartbeat(zombie, LEASE)).isFalse();
+        assertThat(store.log(zombie, "INFO", "stale line")).isFalse();
         assertThat(store.release(zombie)).isFalse();
 
         Map<String, Object> row = jdbc.queryForMap(
@@ -109,7 +111,8 @@ class FencedCompletionIT extends ExecutionIT {
                 Spec.of("grandchild", "echo", "{}", "child")));
         List<ClaimedTask> parents = claimOwn(runId, 2);
 
-        assertThat(store.markDead(parents.get(0), "boom")).isTrue(); // "bad" sorts first
+        assertThat(store.fail(parents.get(0), FailureKind.HANDLER_ERROR, "boom").result()) // "bad" sorts first
+                .isEqualTo(AttemptFailures.Result.DEAD);
         assertThat(store.succeed(parents.get(1), null)).isTrue();
 
         assertThat(taskStates(runId)).containsEntry("bad", "DEAD").containsEntry("ok", "SUCCEEDED")

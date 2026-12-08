@@ -5,6 +5,7 @@ import java.util.List;
 import java.util.UUID;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.scheduling.annotation.Scheduled;
@@ -13,8 +14,12 @@ import org.springframework.transaction.support.TransactionTemplate;
 
 /**
  * Safety net for the worker's completion transaction: re-applies child promotion, upstream-failure propagation
- * and run completion for every run that may still need it. Every statement is idempotent, and each run is swept
- * under the same run lock the workers take, so the sweep never races a completion.
+ * and run completion. Every statement is idempotent, and each run is swept under the same run lock the workers
+ * take, so the sweep never races a completion.
+ *
+ * <p>Work per pass is bounded: one query finds only the runs that actually have something to repair (see
+ * {@link ExecutionSql#SWEEP_CANDIDATE_RUNS}), at most {@code flowyard.scheduler.sweep-batch-size} of them, and only
+ * those are visited, one short transaction each. Runs that are simply in progress cost nothing beyond that query.
  */
 @Component
 @ConditionalOnProperty(prefix = "flowyard.scheduler", name = "enabled", havingValue = "true", matchIfMissing = true)
@@ -28,10 +33,16 @@ public class ExecutionSweeper {
 
     private final JdbcClient jdbc;
     private final TransactionTemplate tx;
+    private final int batchSize;
 
-    public ExecutionSweeper(JdbcClient jdbc, TransactionTemplate tx) {
+    public ExecutionSweeper(JdbcClient jdbc, TransactionTemplate tx,
+            @Value("${flowyard.scheduler.sweep-batch-size:200}") int batchSize) {
+        if (batchSize < 1) {
+            throw new IllegalArgumentException("flowyard.scheduler.sweep-batch-size must be positive");
+        }
         this.jdbc = jdbc;
         this.tx = tx;
+        this.batchSize = batchSize;
     }
 
     @Scheduled(fixedDelayString = "${flowyard.scheduler.sweep-interval:5s}",
@@ -48,9 +59,10 @@ public class ExecutionSweeper {
         }
     }
 
-    /** Sweeps every candidate run once. */
+    /** Sweeps up to {@code batchSize} runs that need a repair. */
     public SweepResult sweep() {
-        List<UUID> runs = jdbc.sql(ExecutionSql.SWEEP_CANDIDATE_RUNS).query(UUID.class).list();
+        List<UUID> runs = jdbc.sql(ExecutionSql.SWEEP_CANDIDATE_RUNS).param("limit", batchSize)
+                .query(UUID.class).list();
         int promoted = 0;
         int upstreamFailed = 0;
         int finished = 0;

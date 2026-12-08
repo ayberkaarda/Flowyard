@@ -1,7 +1,9 @@
 # Execution model
 
 Workers pull work from PostgreSQL; there is no broker. All SQL that changes execution state lives in
-`common` (`ExecutionSql`) and is shared by the worker and the API scheduler.
+`common` (`ExecutionSql`), and the rules built on it are implemented once in `common` as well: the retry
+policy (`AttemptFailures`), the lease reaper (`LeaseReaper`) and the dead-letter requeue (`DeadLetters`).
+Workers and the API use the same classes, so a failure means the same thing wherever it is detected.
 
 ## Claim
 
@@ -25,7 +27,49 @@ virtual thread. When a claim returns nothing the loop waits `poll-interval` (def
 up to `max-poll-interval` (default 2 s) while the queue stays empty; any claimed task resets the wait.
 
 `attempt` counts claims: run creation stores `0` ("never started") and every claim adds one, so a
-handler always sees `attempt >= 1` and log lines are tagged with the execution that wrote them.
+handler always sees `attempt >= 1` and log lines are tagged with the execution that wrote them. A requeue
+from the dead-letter queue resets it to `0`.
+
+## Heartbeats
+
+The handler runs on its own virtual thread; the task's thread supervises it. Every `heartbeat-interval`
+(default 10 s) it renews the lease:
+
+```sql
+UPDATE task_instance SET lease_until = now() + :leaseMillis * interval '1 millisecond'
+WHERE id = :id AND lease_token = :leaseToken AND state = 'RUNNING'
+```
+
+A task can therefore run far longer than `lease-duration` (default 30 s) without being reclaimed. The
+heartbeat interval must be shorter than half the lease (the worker refuses to start otherwise).
+
+- **Renewal updates no row**: someone else owns the task now (the reaper reclaimed it, or it was claimed
+  again). The handler is interrupted and its result discarded.
+- **No renewal succeeded for `lease - heartbeat interval`** (database unreachable, a hung connection): the
+  worker gives the lease up one heartbeat interval before it can expire, interrupting the handler and
+  discarding its result, so the handler is stopped before the reaper can hand the task to another worker.
+  Each renewal runs on its own thread and the supervisor judges this on its own clock (measured from the
+  start of the last successful call), so a call that never returns cannot stall it.
+
+Database calls are bounded as well: the worker's pool uses a 5 s connection timeout and the PostgreSQL
+driver a 5 s connect and 10 s socket timeout (`FLOWYARD_DB_CONNECTION_TIMEOUT`,
+`FLOWYARD_DB_CONNECT_TIMEOUT_SECONDS`, `FLOWYARD_DB_SOCKET_TIMEOUT_SECONDS`), all below the default lease.
+The pool must hold `2 x concurrency + 1` connections (a heartbeat and a handler log write per slot, plus
+the claim) so heartbeats never wait behind log writes; the worker fails at startup with a message naming
+`FLOWYARD_DB_POOL_SIZE` when it is smaller (default pool 20 for the default concurrency 8).
+
+A renewal is allowed while the lease is expired but not yet reaped: the lease belongs to its holder until
+someone else takes it. The reaper re-checks expiry under the row lock, so either the heartbeat or the reaper
+wins, never both.
+
+## Attempt timeout
+
+Each task has `timeoutMillis` (default one hour). When an attempt runs longer, its worker interrupts the
+handler and records a failed attempt with reason `ATTEMPT_TIMEOUT`, which goes through the retry policy like
+any other failure. A handler that ignores interrupts keeps its virtual thread, and its worker slot, until it
+returns, so such handlers can never pile up beyond `concurrency`; the worker logs an error meanwhile. It
+cannot change anything any more: its result is never recorded and its log lines are fenced. Its retry may
+already run elsewhere, so side effects it still has are duplicated (at-least-once).
 
 ## Fencing
 
@@ -35,9 +79,22 @@ Every write after the claim carries the lease:
 ... WHERE id = :id AND lease_token = :leaseToken AND state = 'RUNNING'
 ```
 
-If it updates no row, the worker no longer holds the lease (the task was released or claimed again with a
-new token). The worker then discards its result, rolls back and logs a warning; a stale worker can never
-overwrite the outcome of the current lease holder.
+If it updates no row, the worker no longer holds the lease (the task was reaped, released or claimed again
+with a new token). The worker then discards its result, rolls back and logs a warning; a stale worker can
+never overwrite the outcome of the current lease holder.
+
+Task log lines are fenced too. They are inserted only while the writer's lease token and attempt number are
+still the task's:
+
+```sql
+INSERT INTO task_log (task_instance_id, attempt, level, message)
+SELECT t.id, t.attempt, :level, :message FROM task_instance t
+WHERE t.id = :id AND t.lease_token = :leaseToken AND t.attempt = :attempt
+```
+
+Retrying, dead-lettering, reaping and releasing all clear the token, so a worker that lost its lease cannot
+append lines to the next attempt's log. A success keeps the token, so the worker can still log
+`attempt N succeeded` after it.
 
 ## Completion and promotion
 
@@ -48,15 +105,87 @@ the other as still running and neither would promote their shared child.
 - **Success**: the task becomes `SUCCEEDED` with its output. Its `PENDING` children whose parents have
   all succeeded become `READY` with `available_at = now()`. When every task of the run has succeeded the
   run becomes `SUCCEEDED` with `finished_at`.
-- **Failure** (handler exception, invalid input or unknown handler): the task becomes `DEAD` with the
-  error, every transitive descendant that has not started becomes `UPSTREAM_FAILED` and the run becomes
-  `FAILED`. Tasks in independent branches that are already `READY` or running still finish. Failure
-  handling is a single `FailurePolicy`; retries with backoff and the dead-letter queue replace this
-  terminal policy in a later phase.
+- **Failure**: handled by the retry policy below.
 
 Each attempt writes `attempt N started on worker W` and its outcome to `task_log`; handlers add their own
 lines through the context logger. Log writes are best effort: a line that cannot be written (after retries)
 is dropped with a warning and never fails the task.
+
+## Retry policy
+
+A failed attempt has one of three reasons:
+
+| Reason | Detected by |
+|---|---|
+| `HANDLER_ERROR` | The worker: the handler threw (including invalid input and a handler missing on the worker). |
+| `ATTEMPT_TIMEOUT` | The worker: the attempt ran longer than `timeoutMillis`. |
+| `LEASE_EXPIRED` | The lease reaper: the worker stopped heartbeating (crash, `kill -9`, partition). |
+
+All three go through `AttemptFailures.record`, in one transaction that locks the run row first and the task
+row second (the order every multi-row change of a run uses). It re-checks that the caller still holds the
+lease (and, for the reaper, that the lease is still expired), then:
+
+- **Attempts left** (`attempt < max_attempts`): the task goes straight back to `READY` with
+  `available_at = now() + backoff`, its lease and worker cleared and the error kept as the last error. No
+  `FAILED_RETRYABLE` row state is written: the retry is a single `RUNNING -> READY` change, and the
+  failure is visible in `error` and in a `WARN` task log line
+  (`attempt 1 of 3 failed (HANDLER_ERROR): ...; retry in 1234 ms`).
+- **Last attempt**: the task becomes `DEAD`, a `dead_letter` row records the reason, the last error and the
+  attempt count, every transitive descendant that has not started becomes `UPSTREAM_FAILED` and the run
+  becomes `FAILED`. Tasks in independent branches that are already `READY` or running still finish.
+
+The backoff is exponential with full jitter (`Backoff.fullJitterMillis`):
+
+```
+delay = random(0, min(maxBackoffMillis, backoffMillis * 2^attempt))
+```
+
+where `attempt` is the attempt that just failed (1 for the first execution). With the defaults (1 s base,
+60 s cap) the windows are 0-2 s, 0-4 s, 0-8 s, ... up to 0-60 s. Drawing from the whole window spreads out
+tasks that failed together (for example because a dependency was down) instead of retrying them in
+lockstep. `maxAttempts`, `backoffMillis`, `maxBackoffMillis` and `timeoutMillis` come from the workflow
+definition and are copied to each task instance at run creation.
+
+## Lease reaper
+
+The API runs the reaper every `flowyard.scheduler.reaper-interval` (default 5 s). It reads `RUNNING` tasks
+with `lease_until < now()` (oldest first, `reaper-batch-size` per query, at most `reaper-max-batches` queries
+per pass) and records a `LEASE_EXPIRED` failure for each in its own transaction, re-checked under lock. A
+task that cannot be reaped (an error in its transaction) is logged and skipped, so it never blocks the others.
+An expired lease therefore counts as a failed attempt: the task is retried after backoff, or dead-lettered
+when it was the last attempt. A crashed worker's task is back in the queue at most one lease plus one reaper
+interval after the worker's last heartbeat (plus its backoff).
+
+The reaper runs in the single API instance. Two instances would both reap; that is safe (every reclaim is
+fenced and re-checked) but redundant. It is also the backstop for tasks a live worker could neither
+complete nor release.
+
+## Dead-letter queue
+
+`GET /dlq?page=0&size=20` lists dead-lettered tasks, newest first (`size` at most 100):
+
+```json
+{"items": [{"task": {"id": "...", "key": "load", "handler": "fail.randomly"},
+            "run": {"id": "...", "state": "FAILED"},
+            "workflow": {"name": "nightly", "version": 2},
+            "reason": "HANDLER_ERROR", "lastError": "RandomFailureException: random failure (p=1.0, ...)",
+            "attempts": 3, "maxAttempts": 3, "movedAt": "2026-12-08T10:15:30.123Z"}],
+ "page": 0, "size": 20, "total": 1}
+```
+
+`POST /dlq/{taskId}/requeue` gives the task a fresh start, in one transaction under the run lock:
+
+- the task becomes `READY` with `attempt = 0`, `available_at = now()`, error and lease cleared;
+- its `dead_letter` row is deleted and a task log line records the requeue;
+- its `UPSTREAM_FAILED` descendants become `PENDING` again, except those that also depend on another task
+  that is still `DEAD` (they stay `UPSTREAM_FAILED` until that one is requeued as well);
+- the run is re-opened (`RUNNING`, `finished_at` cleared) unless another task of it is still `DEAD`, in which
+  case it stays `FAILED` until the last dead task is requeued.
+
+The response is `200` with `{taskId, state, attempt, runId, runState}`. Requeueing a task that is not in
+the dead-letter queue (never failed, or already requeued) is `409` problem+json, an unknown task `404`; a
+repeated requeue is therefore harmless. The requeued task runs with its original retry settings. Log lines
+of the new attempts reuse the attempt numbers from 1.
 
 ## When the outcome cannot be recorded
 
@@ -64,7 +193,7 @@ Database writes retry transient errors up to three times; fencing makes a retry 
 harmless. If recording a success or a failure still fails, the worker releases the lease with a fenced
 update (`READY`, no worker, no token), so the task runs again on some worker: execution is at-least-once,
 which is what idempotency keys are for. Only when the release fails too does the task stay `RUNNING`
-until its lease expires.
+until its lease expires and the reaper reclaims it.
 
 Anything a handler throws counts as a failed attempt, including `StackOverflowError` and other errors.
 The exception is `OutOfMemoryError`: the worker releases the task if it can and lets the error propagate.
@@ -72,17 +201,23 @@ The exception is `OutOfMemoryError`: the worker releases the task if it can and 
 ## Safety sweep
 
 The API runs a sweep every `flowyard.scheduler.sweep-interval` (default 5 s,
-`FLOWYARD_SCHEDULER_SWEEP_INTERVAL`). For every `RUNNING` run and every run that still has `PENDING`
-tasks it takes the same run lock and re-applies the rules: propagate `UPSTREAM_FAILED` below `DEAD`
-tasks, promote `PENDING` tasks whose parents have all succeeded, and finish the run (`FAILED` if a task
-is `DEAD`, `SUCCEEDED` if all tasks succeeded). Every statement is idempotent, so the sweep only repairs
-cases a worker missed (for example a crash between two statements of a later, multi-step change) and
-never conflicts with a completion. Disable it with `flowyard.scheduler.enabled=false`.
+`FLOWYARD_SCHEDULER_SWEEP_INTERVAL`). It re-applies, under the same run lock, the rules a completion applies:
+propagate `UPSTREAM_FAILED` below `DEAD` tasks, promote `PENDING` tasks whose parents have all succeeded,
+and finish the run (`FAILED` if a task is `DEAD`, `SUCCEEDED` if all tasks succeeded). Every statement is
+idempotent, so the sweep only repairs cases a worker missed (for example a crash between two statements of
+a later, multi-step change) and never conflicts with a completion.
+
+The work per pass is bounded. One query selects only runs that have something to repair: a `PENDING` task
+whose parents all succeeded or one of whose parents failed, or a `RUNNING` run that is complete or has a
+`DEAD` task. At most `sweep-batch-size` (default 200) such runs are visited, one short transaction each.
+Runs that are simply in progress cost nothing beyond that query, and finished runs with leftover `PENDING`
+tasks stop being candidates once those are marked. Disable the sweep and the reaper with
+`flowyard.scheduler.enabled=false`.
 
 ## Shutdown
 
 On shutdown a worker stops claiming and gives in-flight tasks `shutdown-grace` (default 20 s) to finish
-and record their results. Tasks still running after that are interrupted and released: a fenced update
+and record their results; their heartbeats continue meanwhile. Tasks still running after that are interrupted and released: a fenced update
 puts them back to `READY` without a worker or lease so another worker picks them up. Their `attempt`
 stays incremented.
 
@@ -95,18 +230,30 @@ stays incremented.
 | `poll-interval` | `FLOWYARD_WORKER_POLL_INTERVAL` | 200ms |
 | `max-poll-interval` | `FLOWYARD_WORKER_MAX_POLL_INTERVAL` | 2s |
 | `lease-duration` | `FLOWYARD_WORKER_LEASE_DURATION` | 30s |
+| `heartbeat-interval` | `FLOWYARD_WORKER_HEARTBEAT_INTERVAL` | 10s (must be shorter than half the lease) |
 | `shutdown-grace` | `FLOWYARD_WORKER_SHUTDOWN_GRACE` | 20s |
 | `random-seed` | `FLOWYARD_WORKER_RANDOM_SEED` | unseeded |
 | `enabled` | `FLOWYARD_WORKER_ENABLED` | true |
 
 `flowyard.worker.http-max-response-bytes` (default 1048576) caps how much of an `http.call` response is read.
 
-## Planned with retries (P3)
+## Scheduler settings (API)
 
-- Heartbeats that renew `lease_until` while a task runs. Leases are written on claim but not renewed yet,
-  so tasks longer than `lease-duration` must not be reclaimed before heartbeats exist.
-- The lease reaper that returns tasks with an expired lease to the queue (including tasks a worker could
-  neither complete nor release).
-- Fencing of task log lines (today they are tagged with the attempt only, so a stale worker can still
-  append lines).
-- Scaling the safety sweep (today it visits every unfinished run on each pass, one transaction per run).
+| Property (`flowyard.scheduler.*`) | Environment | Default |
+|---|---|---|
+| `enabled` | - | true (sweep and reaper) |
+| `sweep-interval` | `FLOWYARD_SCHEDULER_SWEEP_INTERVAL` | 5s |
+| `sweep-batch-size` | `FLOWYARD_SCHEDULER_SWEEP_BATCH_SIZE` | 200 |
+| `reaper-interval` | `FLOWYARD_SCHEDULER_REAPER_INTERVAL` | 5s |
+| `reaper-batch-size` | `FLOWYARD_SCHEDULER_REAPER_BATCH_SIZE` | 100 |
+| `reaper-max-batches` | `FLOWYARD_SCHEDULER_REAPER_MAX_BATCHES` | 10 |
+
+## Tests
+
+Execution behaviour is covered by Testcontainers integration tests in `worker` (claim, fencing, retries,
+dead letters, heartbeats, reaper) and `api` (endpoints). `KillWorkerContainerIT` in `api` runs the API in
+process and two real worker processes in containers (`eclipse-temurin:21-jre` with the worker boot jar),
+kills the worker that runs a long task with `SIGKILL` and asserts that the other worker takes it over within
+lease + reaper interval and that the run succeeds. It is tagged `container` and runs in the `containerTest`
+Gradle task, which `check` and `build` include (CI runs it); skip it locally with
+`./gradlew build -x containerTest`.

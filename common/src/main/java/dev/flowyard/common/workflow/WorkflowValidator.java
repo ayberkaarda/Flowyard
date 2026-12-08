@@ -177,6 +177,12 @@ public final class WorkflowValidator {
             violations.add(new Violation(Code.INVALID_FIELD, path + ".maxAttempts",
                     "maxAttempts must be between 1 and " + TaskDefinition.MAX_ATTEMPTS_LIMIT));
         }
+        checkRange(task.backoffMillis(), 0, TaskDefinition.BACKOFF_LIMIT_MILLIS, path + ".backoffMillis",
+                "backoffMillis", violations);
+        checkRange(task.maxBackoffMillis(), 0, TaskDefinition.BACKOFF_LIMIT_MILLIS, path + ".maxBackoffMillis",
+                "maxBackoffMillis", violations);
+        checkRange(task.timeoutMillis(), 1, TaskDefinition.TIMEOUT_LIMIT_MILLIS, path + ".timeoutMillis",
+                "timeoutMillis", violations);
         String template = task.idempotencyKey();
         if (template != null) {
             if (template.isBlank()) {
@@ -188,6 +194,14 @@ public final class WorkflowValidator {
                 violations.add(new Violation(Code.INVALID_FIELD, path + ".idempotencyKey",
                         "unknown placeholder(s) " + unknown + "; supported: " + sorted(IdempotencyKeys.PLACEHOLDERS)));
             }
+        }
+    }
+
+    private static void checkRange(Integer value, int min, int max, String path, String field,
+            List<Violation> violations) {
+        if (value != null && (value < min || value > max)) {
+            violations.add(new Violation(Code.INVALID_FIELD, path,
+                    field + " must be between " + min + " and " + max));
         }
     }
 

@@ -1,0 +1,146 @@
+package dev.flowyard.common.execution;
+
+import java.util.Map;
+import java.util.Optional;
+import java.util.UUID;
+import java.util.random.RandomGenerator;
+import org.springframework.jdbc.core.simple.JdbcClient;
+
+/**
+ * The retry policy, applied identically by workers (handler failures, attempt timeouts) and by the lease reaper
+ * (expired leases). The single place that decides what a failed attempt means:
+ *
+ * <ul>
+ *   <li>attempts left ({@code attempt < max_attempts}): the task goes back to {@code READY} with
+ *       {@code available_at = now() + Backoff.fullJitterMillis(attempt, base, cap)}, its lease cleared and the
+ *       error kept as the last error;</li>
+ *   <li>last attempt: the task becomes {@code DEAD}, a {@code dead_letter} row records the reason and the last
+ *       error, every not-started descendant becomes {@code UPSTREAM_FAILED} and the run {@code FAILED}.</li>
+ * </ul>
+ *
+ * <p>No {@code FAILED_RETRYABLE} row state is written: the task moves from {@code RUNNING} to {@code READY} in one
+ * statement, and the failure is visible in {@code error} and in the task log line written by this class.
+ *
+ * <p>{@link #record} must run inside a transaction. It takes the run lock first and the task row lock second,
+ * the same order as every other multi-row change of a run.
+ */
+public final class AttemptFailures {
+
+    /** Maximum stored length of an error message. */
+    public static final int MAX_ERROR_CHARS = 4000;
+
+    /** What happened to the failed attempt. */
+    public enum Result {
+        /** Another attempt was scheduled after a backoff delay. */
+        RETRY_SCHEDULED,
+        /** The attempts are exhausted: the task is DEAD and in the dead-letter queue. */
+        DEAD,
+        /** The caller no longer held the lease (or, for the reaper, the lease was renewed); nothing was written. */
+        LEASE_LOST
+    }
+
+    /** Outcome of {@link #record}; {@code delayMillis} is the backoff of a scheduled retry, otherwise 0. */
+    public record Outcome(Result result, int attempt, int maxAttempts, long delayMillis) {
+
+        static final Outcome LOST = new Outcome(Result.LEASE_LOST, 0, 0, 0);
+    }
+
+    /** The failed attempt as known to the caller. */
+    public record FailedAttempt(UUID runId, UUID taskId, UUID leaseToken) {
+    }
+
+    private final JdbcClient jdbc;
+    private final RandomGenerator random;
+
+    /**
+     * @param random source of the backoff jitter; accessed under its own monitor, so a plain {@link java.util.Random}
+     *               may be shared
+     */
+    public AttemptFailures(JdbcClient jdbc, RandomGenerator random) {
+        this.jdbc = jdbc;
+        this.random = random;
+    }
+
+    /**
+     * Records a failed attempt held with {@code attempt.leaseToken()}. With {@code onlyIfLeaseExpired} (the
+     * reaper) nothing happens unless the lease is still expired under the lock, so a heartbeat that won the race
+     * keeps its task.
+     */
+    public Outcome record(FailedAttempt attempt, FailureKind kind, String error, boolean onlyIfLeaseExpired) {
+        jdbc.sql(ExecutionSql.LOCK_RUN).param("runId", attempt.runId()).query().listOfRows();
+        Optional<Map<String, Object>> row = jdbc.sql(ExecutionSql.LOCK_FAILED_ATTEMPT)
+                .param("id", attempt.taskId())
+                .param("leaseToken", attempt.leaseToken())
+                .param("onlyExpired", onlyIfLeaseExpired)
+                .query().listOfRows().stream().findFirst();
+        if (row.isEmpty()) {
+            return Outcome.LOST;
+        }
+        int number = ((Number) row.get().get("attempt")).intValue();
+        int maxAttempts = ((Number) row.get().get("max_attempts")).intValue();
+        long base = ((Number) row.get().get("backoff_base_ms")).longValue();
+        long cap = ((Number) row.get().get("backoff_cap_ms")).longValue();
+        String message = truncate(error == null || error.isBlank() ? kind.name() : error);
+
+        if (number < maxAttempts) {
+            long delay;
+            synchronized (random) {
+                delay = Backoff.fullJitterMillis(number, base, cap, random);
+            }
+            jdbc.sql(ExecutionSql.SCHEDULE_RETRY)
+                    .param("id", attempt.taskId())
+                    .param("leaseToken", attempt.leaseToken())
+                    .param("delayMillis", delay)
+                    .param("error", message)
+                    .update();
+            log(attempt.taskId(), number, "WARN", "attempt " + number + " of " + maxAttempts + " failed ("
+                    + kind + "): " + message + "; retry in " + delay + " ms");
+            return new Outcome(Result.RETRY_SCHEDULED, number, maxAttempts, delay);
+        }
+
+        jdbc.sql(ExecutionSql.MARK_DEAD)
+                .param("id", attempt.taskId())
+                .param("leaseToken", attempt.leaseToken())
+                .param("error", message)
+                .update();
+        jdbc.sql(ExecutionSql.INSERT_DEAD_LETTER)
+                .param("taskId", attempt.taskId())
+                .param("reason", kind.name())
+                .param("lastError", message)
+                .param("attempts", number)
+                .update();
+        String taskKey = jdbc.sql("SELECT task_key FROM task_instance WHERE id = :id")
+                .param("id", attempt.taskId()).query(String.class).single();
+        jdbc.sql(ExecutionSql.MARK_DESCENDANTS_UPSTREAM_FAILED)
+                .param("runId", attempt.runId())
+                .param("taskKey", taskKey)
+                .update();
+        jdbc.sql(ExecutionSql.FAIL_RUN).param("runId", attempt.runId()).update();
+        log(attempt.taskId(), number, "ERROR", "attempt " + number + " of " + maxAttempts + " failed (" + kind
+                + "): " + message + "; no attempts left, moved to the dead-letter queue");
+        return new Outcome(Result.DEAD, number, maxAttempts, 0);
+    }
+
+    private void log(UUID taskId, int attempt, String level, String message) {
+        jdbc.sql(ExecutionSql.INSERT_LOG_LOCKED)
+                .param("taskId", taskId)
+                .param("attempt", attempt)
+                .param("level", level)
+                .param("message", truncate(message))
+                .update();
+    }
+
+    public static String truncate(String text) {
+        if (text == null) {
+            return null;
+        }
+        return text.length() <= MAX_ERROR_CHARS ? text : text.substring(0, MAX_ERROR_CHARS);
+    }
+
+    /** {@code Type: message}, or just the type when there is no message. */
+    public static String describe(Throwable error) {
+        String message = error.getMessage();
+        String type = error.getClass().getSimpleName();
+        return message == null || message.isBlank() ? type : type + ": " + message;
+    }
+}

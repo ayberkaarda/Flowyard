@@ -76,9 +76,15 @@ abstract class ExecutionIT {
         };
     }
 
+    static final Duration LEASE = Duration.ofSeconds(30);
+    static final Duration HEARTBEAT = Duration.ofSeconds(10);
+
     static ClaimLoop.Settings settings(int concurrency, Duration grace) {
-        return new ClaimLoop.Settings(concurrency, Duration.ofMillis(20), Duration.ofMillis(100),
-                Duration.ofSeconds(30), grace);
+        return settings(concurrency, grace, LEASE);
+    }
+
+    static ClaimLoop.Settings settings(int concurrency, Duration grace, Duration lease) {
+        return new ClaimLoop.Settings(concurrency, Duration.ofMillis(20), Duration.ofMillis(100), lease, grace);
     }
 
     /** Starts {@code count} claim loops named {@code worker-1..n}. */
@@ -91,7 +97,17 @@ abstract class ExecutionIT {
     }
 
     ClaimLoop startWorker(String workerId, ClaimLoop.Settings settings, HandlerRegistry registry) {
-        TaskRunner runner = new TaskRunner(store, registry, FailurePolicy.terminal(store), mapper, workerId);
+        return startWorker(workerId, settings, HEARTBEAT, registry);
+    }
+
+    ClaimLoop startWorker(String workerId, ClaimLoop.Settings settings, Duration heartbeat,
+            HandlerRegistry registry) {
+        return startWorker(workerId, settings, heartbeat, registry, store);
+    }
+
+    ClaimLoop startWorker(String workerId, ClaimLoop.Settings settings, Duration heartbeat,
+            HandlerRegistry registry, TaskStore store) {
+        TaskRunner runner = new TaskRunner(store, registry, mapper, workerId, settings.leaseDuration(), heartbeat);
         ClaimLoop loop = new ClaimLoop(store, runner, workerId, settings);
         loops.add(loop);
         loop.start();
@@ -105,16 +121,28 @@ abstract class ExecutionIT {
         }
     }
 
-    /** Inserts a RUNNING run the way the API does: roots READY, others PENDING, attempt 0. */
+    /** Retry settings of every task of a run created by {@link #createRun(List, Retry)}. */
+    record Retry(int maxAttempts, int backoffMillis, int maxBackoffMillis, int timeoutMillis) {
+        /** One attempt, no backoff: the first failure is final (the P2 behaviour most tests rely on). */
+        static final Retry NONE = new Retry(1, 0, 0, 3_600_000);
+    }
+
+    /** Inserts a RUNNING run whose tasks have a single attempt. */
     UUID createRun(List<Spec> specs) {
+        return createRun(specs, Retry.NONE);
+    }
+
+    /** Inserts a RUNNING run the way the API does: roots READY, others PENDING, attempt 0. */
+    UUID createRun(List<Spec> specs, Retry retry) {
         UUID defId = UUID.randomUUID();
         jdbc.update("INSERT INTO workflow_def (id, name, version, definition) VALUES (?, ?, 1, '{}'::jsonb)",
                 defId, "wf-" + defId);
         UUID runId = UUID.randomUUID();
         jdbc.update("INSERT INTO run (id, workflow_def_id, state) VALUES (?, ?, 'RUNNING')", runId, defId);
         jdbc.batchUpdate("""
-                        INSERT INTO task_instance (run_id, task_key, handler, state, attempt, idempotency_key, input)
-                        VALUES (?, ?, ?, ?, 0, ?, CAST(? AS jsonb))""",
+                        INSERT INTO task_instance (run_id, task_key, handler, state, attempt, idempotency_key, input,
+                                                   max_attempts, backoff_base_ms, backoff_cap_ms, timeout_ms)
+                        VALUES (?, ?, ?, ?, 0, ?, CAST(? AS jsonb), ?, ?, ?, ?)""",
                 specs, 500, (ps, s) -> {
                     ps.setObject(1, runId);
                     ps.setString(2, s.key());
@@ -122,6 +150,10 @@ abstract class ExecutionIT {
                     ps.setString(4, s.parents().isEmpty() ? "READY" : "PENDING");
                     ps.setString(5, runId + ":" + s.key());
                     ps.setString(6, s.input());
+                    ps.setInt(7, retry.maxAttempts());
+                    ps.setInt(8, retry.backoffMillis());
+                    ps.setInt(9, retry.maxBackoffMillis());
+                    ps.setInt(10, retry.timeoutMillis());
                 });
         List<String[]> edges = new ArrayList<>();
         specs.forEach(s -> s.parents().forEach(p -> edges.add(new String[] {p, s.key()})));

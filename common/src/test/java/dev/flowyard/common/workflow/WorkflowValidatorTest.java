@@ -147,6 +147,20 @@ class WorkflowValidatorTest {
         var normalized = workflow(new TaskDefinition("a", "echo", null, null, null, null)).normalized();
         assertEquals(List.of(), normalized.tasks().get(0).dependsOn());
         assertEquals(TaskDefinition.DEFAULT_MAX_ATTEMPTS, normalized.tasks().get(0).maxAttempts());
+        assertEquals(TaskDefinition.DEFAULT_BACKOFF_MILLIS, normalized.tasks().get(0).backoffMillis());
+        assertEquals(TaskDefinition.DEFAULT_MAX_BACKOFF_MILLIS, normalized.tasks().get(0).maxBackoffMillis());
+        assertEquals(TaskDefinition.DEFAULT_TIMEOUT_MILLIS, normalized.tasks().get(0).timeoutMillis());
+    }
+
+    @Test
+    void retrySettingsAreRangeChecked() {
+        var ok = workflow(new TaskDefinition("a", "echo", null, null, 5, null, 0, 3_600_000, 1));
+        assertEquals(List.of(), validator.validate(ok));
+
+        var bad = workflow(new TaskDefinition("a", "echo", null, null, null, null, -1, 3_600_001, 0));
+        assertEquals(List.of("tasks[0].backoffMillis", "tasks[0].maxBackoffMillis", "tasks[0].timeoutMillis"),
+                validator.validate(bad).stream().map(Violation::path).toList());
+        assertEquals("timeoutMillis must be between 1 and 86400000", validator.validate(bad).get(2).message());
     }
 
     @Test

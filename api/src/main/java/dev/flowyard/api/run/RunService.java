@@ -68,7 +68,7 @@ public class RunService {
             TaskState state = task.dependencies().isEmpty() ? TaskState.READY : TaskState.PENDING;
             String key = IdempotencyKeys.render(task.idempotencyKey(), runId.toString(), stored.name(), task.key());
             tasks.add(new NewTask(task.key(), task.handler(), state.name(), task.maxAttempts(), key,
-                    json.write(task.input())));
+                    json.write(task.input()), task.backoffMillis(), task.maxBackoffMillis(), task.timeoutMillis()));
             task.dependencies().forEach(parent -> edges.add(new EdgeRow(parent, task.key())));
         }
         runs.insertTasks(runId, tasks);

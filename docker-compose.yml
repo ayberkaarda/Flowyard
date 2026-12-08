@@ -25,6 +25,9 @@ services:
       FLOWYARD_DB_URL: jdbc:postgresql://postgres:5432/flowyard
       FLOWYARD_DB_USER: flowyard
       FLOWYARD_DB_PASSWORD: flowyard
+      # Lease reaper and safety sweep (see docs/execution-model.md).
+      FLOWYARD_SCHEDULER_REAPER_INTERVAL: "5s"
+      FLOWYARD_SCHEDULER_SWEEP_INTERVAL: "5s"
     ports:
       - "8080:8080"
     depends_on:
@@ -46,6 +49,9 @@ services:
       FLOWYARD_DB_USER: flowyard
       FLOWYARD_DB_PASSWORD: flowyard
       FLOWYARD_WORKER_CONCURRENCY: "8"
+      # A running task renews its lease every heartbeat; a worker that dies loses it after the lease.
+      FLOWYARD_WORKER_LEASE_DURATION: "30s"
+      FLOWYARD_WORKER_HEARTBEAT_INTERVAL: "10s"
     # Room for the in-flight grace period (FLOWYARD_WORKER_SHUTDOWN_GRACE, default 20s) on docker stop.
     stop_grace_period: 35s
     expose:

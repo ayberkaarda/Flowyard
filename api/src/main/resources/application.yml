@@ -34,8 +34,13 @@ management:
 # when set; flowyard.handlers.additional extends the effective set. Environment variables:
 # FLOWYARD_HANDLERS_KNOWN / FLOWYARD_HANDLERS_ADDITIONAL (comma-separated).
 
-# Safety sweep re-applying child promotion and run completion (FLOWYARD_SCHEDULER_SWEEP_INTERVAL).
+# Safety sweep re-applying child promotion and run completion, and the lease reaper that reclaims tasks of
+# workers that stopped heartbeating. Both run in this (single) API instance.
 flowyard:
   scheduler:
     enabled: true
     sweep-interval: ${FLOWYARD_SCHEDULER_SWEEP_INTERVAL:5s}
+    sweep-batch-size: ${FLOWYARD_SCHEDULER_SWEEP_BATCH_SIZE:200}
+    reaper-interval: ${FLOWYARD_SCHEDULER_REAPER_INTERVAL:5s}
+    reaper-batch-size: ${FLOWYARD_SCHEDULER_REAPER_BATCH_SIZE:100}
+    reaper-max-batches: ${FLOWYARD_SCHEDULER_REAPER_MAX_BATCHES:10}
