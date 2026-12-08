@@ -1,92 +1,88 @@
 import type { EdgeLabel, GraphLabel, NodeLabel } from '@dagrejs/dagre';
 import dagre from '@dagrejs/dagre';
-import type { Edge, Node } from '@xyflow/react';
-import { Position } from '@xyflow/react';
-import type { DagGraph, DagTask } from './types';
+import type { TaskState } from '../../domain/taskState';
 
-export const NODE_WIDTH = 228;
-export const NODE_HEIGHT = 64;
+/** Metro-map geometry from the design: discs on a 145 x 124 grid, labels hanging below. */
+export const DISC = 46;
+export const DISC_SELECTED = 60;
+export const COLUMN_STEP = 145;
+export const ROW_STEP = 124;
+export const LABEL_WIDTH = 136;
+/** Room left of the first disc centre and above the first row, so labels and halos fit. */
+export const PAD_X = LABEL_WIDTH / 2;
+export const PAD_TOP = DISC / 2;
+/** Room below the lowest disc centre for a two-line label. */
+export const PAD_BOTTOM = 78;
 
 const LAYOUT_ROOT = '__layout_root__';
 
-export type TaskNodeData = DagTask & Record<string, unknown>;
-export type TaskFlowNode = Node<TaskNodeData, 'task'>;
+export interface Point {
+  x: number;
+  y: number;
+}
 
-export interface LayoutOptions {
-  direction?: 'LR' | 'TB';
-  rankSep?: number;
-  nodeSep?: number;
+export interface MetroLayout {
+  /** Disc centres by task key, in canvas pixels. */
+  centers: Map<string, Point>;
+  width: number;
+  height: number;
 }
 
 /**
- * Lays a DAG out with dagre and converts it to React Flow nodes and edges.
- * Positions are top-left corners, as React Flow expects, normalised to start at the origin.
+ * Left-to-right layout in execution order. Dagre ranks the tasks; a hidden source tied to every
+ * root keeps roots in the first column (otherwise short branches drift towards their sink).
  */
-export function layoutDag(
-  graph: DagGraph,
-  { direction = 'LR', rankSep = 72, nodeSep = 20 }: LayoutOptions = {},
-): { nodes: TaskFlowNode[]; edges: Edge[] } {
+export function layoutMetro(taskKeys: readonly string[], edges: readonly { parent: string; child: string }[]): MetroLayout {
+  const centers = new Map<string, Point>();
+  if (taskKeys.length === 0) return { centers, width: 0, height: 0 };
+
   const g = new dagre.graphlib.Graph<GraphLabel, NodeLabel, EdgeLabel>();
-  g.setGraph({ rankdir: direction, ranksep: rankSep, nodesep: nodeSep, marginx: 0, marginy: 0 });
+  g.setGraph({ rankdir: 'LR', ranksep: COLUMN_STEP - DISC, nodesep: ROW_STEP - DISC, marginx: 0, marginy: 0 });
   g.setDefaultEdgeLabel(() => ({}));
-
-  for (const task of graph.tasks) {
-    g.setNode(task.key, { width: NODE_WIDTH, height: NODE_HEIGHT });
-  }
-  for (const edge of graph.edges) {
+  const known = new Set(taskKeys);
+  for (const key of taskKeys) g.setNode(key, { width: DISC, height: DISC });
+  const children = new Set<string>();
+  for (const edge of edges) {
+    if (!known.has(edge.parent) || !known.has(edge.child)) continue;
     g.setEdge(edge.parent, edge.child);
+    children.add(edge.child);
   }
-
-  // Anchor every root task to the first column. Without this, dagre's ranker pulls short
-  // branches towards their sink, so a root can land mid-graph. A hidden source with heavy
-  // edges to each root makes "start as early as possible" the cheapest ranking.
-  const children = new Set(graph.edges.map((e) => e.child));
   g.setNode(LAYOUT_ROOT, { width: 0, height: 0 });
-  for (const task of graph.tasks) {
-    if (!children.has(task.key)) g.setEdge(LAYOUT_ROOT, task.key, { weight: 100, minlen: 1 });
+  for (const key of taskKeys) {
+    if (!children.has(key)) g.setEdge(LAYOUT_ROOT, key, { weight: 100, minlen: 1 });
   }
 
   dagre.layout(g);
 
-  const corners = graph.tasks.map((task) => {
-    const { x = 0, y = 0 } = g.node(task.key);
-    return { x: x - NODE_WIDTH / 2, y: y - NODE_HEIGHT / 2 };
+  const raw = taskKeys.map((key) => {
+    const { x = 0, y = 0 } = g.node(key);
+    return { key, x, y };
   });
-  // Remove the space the hidden root occupied.
-  const minX = Math.min(...corners.map((c) => c.x));
-  const minY = Math.min(...corners.map((c) => c.y));
+  const minX = Math.min(...raw.map((p) => p.x));
+  const minY = Math.min(...raw.map((p) => p.y));
+  let maxX = 0;
+  let maxY = 0;
+  for (const p of raw) {
+    // Snap columns to the grid; rows keep dagre's centring between lanes.
+    const column = Math.round((p.x - minX) / COLUMN_STEP);
+    const point = { x: PAD_X + column * COLUMN_STEP, y: PAD_TOP + Math.round(p.y - minY) };
+    centers.set(p.key, point);
+    maxX = Math.max(maxX, point.x);
+    maxY = Math.max(maxY, point.y);
+  }
+  return { centers, width: maxX + PAD_X, height: maxY + PAD_BOTTOM };
+}
 
-  const horizontal = direction === 'LR';
-  const byKey = new Map(graph.tasks.map((t) => [t.key, t]));
+export type EdgeKind = 'done' | 'active' | 'waiting';
 
-  const nodes: TaskFlowNode[] = graph.tasks.map((task, i) => {
-    const corner = corners[i] ?? { x: 0, y: 0 };
-    return {
-      id: task.key,
-      type: 'task',
-      position: { x: corner.x - minX, y: corner.y - minY },
-      data: { ...task },
-      width: NODE_WIDTH,
-      height: NODE_HEIGHT,
-      sourcePosition: horizontal ? Position.Right : Position.Bottom,
-      targetPosition: horizontal ? Position.Left : Position.Top,
-      draggable: false,
-    };
-  });
+/** Done once the parent succeeded; active when that hands straight into a running child. */
+export function edgeKind(parent: TaskState | undefined, child: TaskState | undefined): EdgeKind {
+  if (parent !== 'SUCCEEDED') return 'waiting';
+  return child === 'RUNNING' ? 'active' : 'done';
+}
 
-  const edges: Edge[] = graph.edges.map((edge) => {
-    const parentState = byKey.get(edge.parent)?.state;
-    const childState = byKey.get(edge.child)?.state;
-    const satisfied = parentState === 'SUCCEEDED';
-    return {
-      id: `${edge.parent}->${edge.child}`,
-      source: edge.parent,
-      target: edge.child,
-      type: 'smoothstep',
-      animated: satisfied && childState === 'RUNNING',
-      className: satisfied ? 'dag-edge dag-edge--satisfied' : 'dag-edge',
-    };
-  });
-
-  return { nodes, edges };
+/** Horizontal S-curve between two disc centres, control points at the midpoint column. */
+export function edgePath(sx: number, sy: number, tx: number, ty: number): string {
+  const mx = (sx + tx) / 2;
+  return `M ${sx} ${sy} C ${mx} ${sy}, ${mx} ${ty}, ${tx} ${ty}`;
 }
