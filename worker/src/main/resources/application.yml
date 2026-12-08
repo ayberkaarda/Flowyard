@@ -1,0 +1,28 @@
+spring:
+  application:
+    name: flowyard-worker
+  threads:
+    virtual:
+      enabled: true
+  datasource:
+    url: ${FLOWYARD_DB_URL:jdbc:postgresql://localhost:5432/flowyard}
+    username: ${FLOWYARD_DB_USER:flowyard}
+    password: ${FLOWYARD_DB_PASSWORD:flowyard}
+
+flowyard:
+  worker:
+    id: ${FLOWYARD_WORKER_ID:}
+
+server:
+  port: ${PORT:8081}
+  shutdown: graceful
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info
+  endpoint:
+    health:
+      probes:
+        enabled: true
