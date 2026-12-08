@@ -118,7 +118,7 @@ scripts/smoke.sh
 - [x] P1 - Definitions and runs: DAG validation, versioned definitions, run creation, root tasks ready
 - [x] P2 - Claiming and execution: worker claim loop, handler registry, completion, child promotion
 - [x] P3 - Leases, heartbeat, retries, DLQ: reaper, jittered backoff, fencing tokens, DLQ endpoints
-- [ ] P4 - Event stream and dashboard: LISTEN/NOTIFY to SSE, React Flow graph, task drawer, DLQ page
+- [x] P4 - Event stream and dashboard: LISTEN/NOTIFY to SSE, React Flow graph, task drawer, DLQ page
 - [ ] P5 - Observability and hardening: OpenTelemetry traces, metrics, Grafana dashboard, graceful shutdown, benchmark
 
 ## License
