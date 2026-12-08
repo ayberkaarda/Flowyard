@@ -19,7 +19,7 @@ class WorkerIdentityTest {
 
     @Test
     void identityIsStableForTheProcess() {
-        WorkerIdentity identity = new WorkerIdentity(new WorkerProperties(null));
+        WorkerIdentity identity = new WorkerIdentity(WorkerProperties.withId(null));
         assertThat(identity.id()).isEqualTo(identity.id()).endsWith("-" + ProcessHandle.current().pid());
     }
 }

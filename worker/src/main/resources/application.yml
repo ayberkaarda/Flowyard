@@ -8,10 +8,19 @@ spring:
     url: ${FLOWYARD_DB_URL:jdbc:postgresql://localhost:5432/flowyard}
     username: ${FLOWYARD_DB_USER:flowyard}
     password: ${FLOWYARD_DB_PASSWORD:flowyard}
+    hikari:
+      maximum-pool-size: ${FLOWYARD_DB_POOL_SIZE:12}
+  lifecycle:
+    timeout-per-shutdown-phase: 45s
 
 flowyard:
   worker:
     id: ${FLOWYARD_WORKER_ID:}
+    concurrency: ${FLOWYARD_WORKER_CONCURRENCY:8}
+    poll-interval: ${FLOWYARD_WORKER_POLL_INTERVAL:200ms}
+    max-poll-interval: ${FLOWYARD_WORKER_MAX_POLL_INTERVAL:2s}
+    lease-duration: ${FLOWYARD_WORKER_LEASE_DURATION:30s}
+    shutdown-grace: ${FLOWYARD_WORKER_SHUTDOWN_GRACE:20s}
 
 server:
   port: ${PORT:8081}
