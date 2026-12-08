@@ -55,6 +55,11 @@ public class ProblemHandler extends ResponseEntityExceptionHandler {
         return problem(HttpStatus.BAD_REQUEST, BAD_REQUEST, "Bad request", ex.getMessage());
     }
 
+    @ExceptionHandler(ConflictException.class)
+    ProblemDetail stateConflict(ConflictException ex) {
+        return problem(HttpStatus.CONFLICT, CONFLICT, "Conflict", ex.getMessage());
+    }
+
     /** A concurrent write won a unique constraint even after retries; the client may simply retry. */
     @ExceptionHandler(DuplicateKeyException.class)
     ProblemDetail conflict(DuplicateKeyException ex) {
