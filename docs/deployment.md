@@ -11,6 +11,7 @@ are meant for one machine; read this before the stack is reachable by anyone els
 | `FLOWYARD_DB_APP_PASSWORD` | Role `flowyard_app` (API and worker at runtime) | `flowyard-app-change-me` |
 | `FLOWYARD_DB_OWNER_PASSWORD` | Role `flowyard_owner` (schema owner, Flyway migrations) | `flowyard-owner-change-me` |
 | `FLOWYARD_DB_SUPERUSER_PASSWORD` | Bootstrap superuser `postgres` (init script, healthcheck) | `flowyard-superuser-change-me` |
+| `GRAFANA_ADMIN_PASSWORD` | Grafana `admin` login (`observability` profile only) | `flowyard-grafana-change-me` |
 
 The API logs a loud warning at startup while the default token is in use. Set them in the environment or in a
 `.env` file next to `docker-compose.yml`. The database passwords are applied
@@ -22,6 +23,12 @@ when the data volume is first initialised; changing them later means `ALTER ROLE
   reverse proxy with TLS in front of them; the token travels in a header and must not cross a network in clear text.
 - PostgreSQL is not published at all; only the services on the compose network reach it.
 - The worker's actuator (`8081`) is not published either.
+- The management ports (API `9464`, worker `9465`) serve the Prometheus scrape (`/actuator/prometheus`) **without
+  authentication**. They are only reachable inside the compose network and must never be published; scrape them
+  from a Prometheus on the same private network ([observability.md](observability.md)). A negative
+  `FLOWYARD_MANAGEMENT_PORT` turns them off.
+- With the `observability` profile, Grafana (`3001`) and Prometheus (`9090`) are published on `127.0.0.1` only.
+  Grafana lets anonymous visitors view dashboards; set `GRAFANA_ADMIN_PASSWORD` before anyone else can reach it.
 
 ### Database access
 
@@ -64,3 +71,24 @@ statements and transfer ownership (`REASSIGN OWNED BY flowyard TO flowyard_owner
 
 API, worker and web restart automatically (`restart: unless-stopped`) after a crash, for example an out-of-memory
 exit. Tasks of a worker that died are reclaimed by the lease reaper ([execution-model.md](execution-model.md#lease-reaper)).
+
+## Graceful shutdown
+
+`docker compose stop` (or `down`, or a redeploy) sends SIGTERM. The worker then:
+
+1. stops claiming new tasks;
+2. waits up to `FLOWYARD_WORKER_SHUTDOWN_GRACE` (default 20 s) for in-flight tasks to finish and record their
+   outcome;
+3. interrupts the tasks still running and hands them back as `READY` with a fenced release, without spending an
+   attempt (about 1 s per handler to stop, 10 s at most in total), so another worker picks them up at once instead
+   of waiting for the lease to expire;
+4. exits.
+
+The worker's `stop_grace_period` is 35 s, longer than steps 2 and 3 together, so Docker never has to SIGKILL it. Keep
+it above `FLOWYARD_WORKER_SHUTDOWN_GRACE` + 11 s when changing either. Should a worker be killed anyway (SIGKILL, a
+crash, a lost host), its tasks come back through the lease reaper after their lease expires. The container test
+`StopWorkerContainerIT` checks this path against a real worker process: `docker stop` with the 35 s period, the task
+back in `READY` with its attempt not counted, and the process gone well before the period ends.
+
+The API stops its event streams first, then lets running requests finish (Spring's graceful shutdown).
+

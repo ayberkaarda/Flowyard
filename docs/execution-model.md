@@ -137,14 +137,38 @@ append lines to the next attempt's log. A success keeps the token, so the worker
 
 ## Completion and promotion
 
-A completion is one transaction that first locks the run row (`SELECT ... FOR NO KEY UPDATE`). The lock
-serializes completions within one run: without it, two parents finishing at the same time could each see
-the other as still running and neither would promote their shared child.
+A successful completion takes no run lock ([ADR 0004](adr/0004-completion-without-run-lock.md)), so
+completions of independent tasks of one run do not wait for each other. It is one transaction of three
+statements:
 
-- **Success**: the task becomes `SUCCEEDED` with its output. Its `PENDING` children whose parents have
-  all succeeded become `READY` with `available_at = now()`. When every task of the run has succeeded the
-  run becomes `SUCCEEDED` with `finished_at`.
-- **Failure**: handled by the retry policy below.
+1. lock the task's own row and all of its direct children, in ascending `id`, in one statement
+   (`SELECT ... ORDER BY id FOR NO KEY UPDATE`);
+2. the fenced update to `SUCCEEDED` with the output (no row: the lease was lost, roll back);
+3. promote the `PENDING` children whose parents have all succeeded (`READY`, `available_at = now()`).
+
+Co-parents of one child serialize on the child's row: whichever obtains it last runs its promotion with a
+snapshot taken after the others committed (READ COMMITTED takes a new snapshot per statement), sees every
+parent `SUCCEEDED` and promotes. That is why the promotion is a separate statement after the lock.
+
+After the commit the worker checks, in its own statement, whether every task of the run has succeeded and if
+so marks the run `SUCCEEDED` with `finished_at`. Inside the transaction two last finishers would each still
+see the other running; after the commit the later one sees both. The check is skipped when the task has
+children (they cannot have succeeded yet). A worker that dies between the commit and the check leaves the
+run `RUNNING` with all tasks done; the safety sweep finishes it within one sweep interval. A failure is
+handled by the retry policy below.
+
+Lock order, for every writer: the run row first (only last-attempt failure, cancel, requeue and the sweep take
+it), then task rows of the run in ascending `id` in one locking statement, and single-row writers (heartbeat,
+release, retry, log line, finish check) hold nothing else while they wait. The claim uses `SKIP LOCKED` and
+never waits. No transaction asks for the run row while holding a task row, or for a lower `id` than one it
+holds, so no wait cycle can form. Both the worker and the API check at startup that their transactions run at
+READ COMMITTED, which the promotion argument needs: a wrong level stops startup. A database that cannot be
+reached yet is retried with backoff (1, 2, 4, 8 s); if it is still unreachable the process starts and checks again
+in the background every 10 s until the database answers, and exits with status 1 if the level is wrong then. The
+check reads the datasource default (`transaction_isolation` of a new transaction), which is what every execution
+transaction runs at: no code overrides the level per transaction (no `TransactionTemplate#setIsolationLevel`,
+`@Transactional(isolation = ...)` or `SET TRANSACTION` with another level; the only explicit level, on workflow
+registration, is READ COMMITTED itself).
 
 Each attempt writes `attempt N started on worker W` and its outcome to `task_log`; handlers add their own
 lines through the context logger. Log writes are best effort: a line that cannot be written (after retries)
@@ -160,9 +184,11 @@ A failed attempt has one of three reasons:
 | `ATTEMPT_TIMEOUT` | The worker: the attempt ran longer than `timeoutMillis`. |
 | `LEASE_EXPIRED` | The lease reaper: the worker stopped heartbeating (crash, `kill -9`, partition). |
 
-All three go through `AttemptFailures.record`, in one transaction that locks the run row first and the task
-row second (the order every multi-row change of a run uses). It re-checks that the caller still holds the
-lease (and, for the reaper, that the lease is still expired), then:
+All three go through `AttemptFailures.record`, in one transaction. An unlocked read of the attempt number
+fenced by the lease token (for one token it never changes) picks the path. A retry locks only the task row;
+the last attempt locks the run row first, then the task and all of its transitive descendants in ascending
+`id`. Either path re-checks under its locks that the caller still holds the lease (and, for the reaper, that
+the lease is still expired), then:
 
 - **Attempts left** (`attempt < max_attempts`): the task goes straight back to `READY` with
   `available_at = now() + backoff`, its lease and worker cleared and the error kept as the last error. No
@@ -212,7 +238,8 @@ complete nor release.
  "page": 0, "size": 20, "total": 1}
 ```
 
-`POST /dlq/{taskId}/requeue` gives the task a fresh start, in one transaction under the run lock:
+`POST /dlq/{taskId}/requeue` gives the task a fresh start, in one transaction under the run lock, which then
+locks every task of the run that has not succeeded in ascending `id`:
 
 - the task becomes `READY` with `attempt = 0`, `available_at = now()`, error and lease cleared;
 - its `dead_letter` row is deleted and a task log line records the requeue;
@@ -232,6 +259,8 @@ of the new attempts reuse the attempt numbers from 1.
 first and task rows second like every other multi-row change of a run:
 
 - a run that is `SUCCEEDED`, `FAILED` or `CANCELLED` is left alone (`409`);
+- a run whose tasks have all succeeded, but whose worker has not run its post-commit finish check yet, is
+  finished as `SUCCEEDED` instead (`409` as well): a cancelled run always has a task that did not succeed;
 - every `PENDING`, `READY` or `RUNNING` task of the run is locked and becomes `CANCELLED` with its lease token and
   `lease_until` cleared (its `worker_id` stays, to show where it was running); finished tasks keep their state;
 - a task that was `RUNNING` gets a `WARN` log line on its current attempt saying it was cancelled while running;
@@ -246,7 +275,9 @@ does) may complete: cancel stops the workflow, it does not undo work.
 
 Races are closed by the locks. A claim that locks a `READY` task first wins the row, the cancel waits for it,
 re-reads the row (now `RUNNING`) and cancels it, fencing out the new attempt. A completion, failure or reaper pass
-takes the run lock and finds the task no longer `RUNNING` with its token (`LEASE_LOST`, nothing written). The safety
+that comes second waits for the task row and finds the task no longer `RUNNING` with its token (`LEASE_LOST`,
+nothing written). A completion that comes first has already promoted its children; the cancel re-reads them and
+cancels them too. The safety
 sweep only touches `RUNNING` runs and `PENDING` tasks, so it never re-opens a cancelled run, and a dead-letter requeue
 refuses tasks of a cancelled run.
 
@@ -286,11 +317,12 @@ surrogates) as `\uXXXX` (`LogText` in `common`), so they cannot forge log lines.
 ## Safety sweep
 
 The API runs a sweep every `flowyard.scheduler.sweep-interval` (default 5 s,
-`FLOWYARD_SCHEDULER_SWEEP_INTERVAL`). It re-applies, under the same run lock, the rules a completion applies:
+`FLOWYARD_SCHEDULER_SWEEP_INTERVAL`). It re-applies, under the run lock and the locks of the run's open tasks
+(ascending `id`), the rules a completion applies:
 propagate `UPSTREAM_FAILED` below `DEAD` tasks, promote `PENDING` tasks whose parents have all succeeded,
 and finish the run (`FAILED` if a task is `DEAD`, `SUCCEEDED` if all tasks succeeded). Every statement is
-idempotent, so the sweep only repairs cases a worker missed (for example a crash between two statements of
-a later, multi-step change) and never conflicts with a completion.
+idempotent, so the sweep only repairs cases a worker missed (for example a worker that died between its
+completion commit and the run finish check) and a run finished by either side changes state once.
 
 The work per pass is bounded. One query selects only runs that have something to repair: a `PENDING` task
 whose parents all succeeded or one of whose parents failed, or a `RUNNING` run that is complete or has a
