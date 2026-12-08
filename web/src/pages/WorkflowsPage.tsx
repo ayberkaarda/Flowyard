@@ -10,12 +10,15 @@ import { Icon } from '../components/icons';
 import { useToast } from '../components/toastContext';
 import { Skeleton, StateChip } from '../components/ui';
 import { dayMonth, dayMonthTime, plural } from '../domain/format';
+import { FanOutTemplates } from '../features/workflows/FanOutTemplates';
 
 function summarize(definition: WorkflowDefinition | undefined): string {
   const tasks = Array.isArray(definition?.tasks) ? definition.tasks : [];
   const deps = tasks.reduce((n, t) => n + (Array.isArray(t.dependsOn) ? t.dependsOn.length : 0), 0);
   const handlers = new Set(tasks.map((t) => t.handler)).size;
-  return `${plural(tasks.length, 'task')} · ${plural(deps, 'dependency', 'dependencies')} · ${plural(handlers, 'handler')}`;
+  const fanOuts = tasks.filter((t) => t.fanOut).length;
+  const fan = fanOuts > 0 ? ` · ${plural(fanOuts, 'fan-out')}` : '';
+  return `${plural(tasks.length, 'task')} · ${plural(deps, 'dependency', 'dependencies')} · ${plural(handlers, 'handler')}${fan}`;
 }
 
 function WorkflowDetailCard({ name }: { name: string }) {
@@ -127,6 +130,7 @@ function WorkflowDetailCard({ name }: { name: string }) {
               defaults filled in on save
             </span>
           </div>
+          {definition && <FanOutTemplates definition={definition} />}
           {text ? <CodeView text={text} label={`Definition of ${name} version ${version ?? ''}`} /> : <Skeleton width="100%" height={320} radius={12} />}
         </div>
       </div>
