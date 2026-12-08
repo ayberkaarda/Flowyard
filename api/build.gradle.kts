@@ -5,6 +5,9 @@ plugins {
 
 extra["testcontainers.version"] = libs.versions.testcontainers.get()
 
+// The container tests run the worker's boot jar in a container.
+evaluationDependsOn(":worker")
+
 dependencies {
     implementation(project(":common"))
     implementation("org.springframework.boot:spring-boot-starter-web")
@@ -23,4 +26,33 @@ dependencies {
 
 tasks.named<Jar>("jar") {
     enabled = false
+}
+
+// Tests tagged "container" start real worker containers and are slower; they run in their own task, which
+// `check` (and so `build`) includes. Skip them locally with `./gradlew build -x containerTest`.
+tasks.named<Test>("test") {
+    useJUnitPlatform {
+        excludeTags("container")
+    }
+}
+
+val workerJar = project(":worker").tasks.named<Jar>("bootJar").flatMap { it.archiveFile }
+
+val containerTest by tasks.registering(Test::class) {
+    description = "Runs the integration tests that start worker containers (needs Docker)."
+    group = LifecycleBasePlugin.VERIFICATION_GROUP
+    testClassesDirs = sourceSets.test.get().output.classesDirs
+    classpath = sourceSets.test.get().runtimeClasspath
+    useJUnitPlatform {
+        includeTags("container")
+    }
+    shouldRunAfter(tasks.named("test"))
+    inputs.file(workerJar).withPropertyName("workerJar").withPathSensitivity(PathSensitivity.NONE)
+    jvmArgumentProviders.add(CommandLineArgumentProvider {
+        listOf("-Dflowyard.worker-jar=" + workerJar.get().asFile.absolutePath)
+    })
+}
+
+tasks.named("check") {
+    dependsOn(containerTest)
 }
