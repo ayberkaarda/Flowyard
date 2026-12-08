@@ -1,128 +1,131 @@
-/*
- * Flowyard design tokens.
- *
- * Principle: the chrome is monochrome; colour is reserved for task state.
- * Every state colour is paired with a glyph so state never relies on hue alone.
- * Foreground state colours meet WCAG AA (>= 4.5:1) on --surface-1 and --surface-2.
- */
-
-:root,
-[data-theme='dark'] {
-  color-scheme: dark;
-
-  /* Surfaces: graphite with a faint cool cast, stepped by elevation. */
-  --surface-0: #0c0f13; /* app background */
-  --surface-1: #12161c; /* panels, sidebar */
-  --surface-2: #181d24; /* nodes, raised rows */
-  --surface-3: #1f252e; /* hover, inputs */
-  --surface-inset: #0a0c10; /* canvas wells */
-
-  --line-subtle: #1c2129;
-  --line: #262d37;
-  --line-strong: #353e4a;
-
-  --text-1: #e7eaee; /* primary */
-  --text-2: #a3acb8; /* secondary */
-  --text-3: #7a8491; /* tertiary, labels (4.6:1 on surface-1) */
-  --text-inverse: #0c0f13;
-
-  /* Interactive chrome stays neutral; focus uses a high-contrast ring. */
-  --focus-ring: #e7eaee;
-  --nav-active-bg: #1d232b;
-  --nav-active-bar: #e7eaee;
-
-  /* Task state palette. fg = text/glyph/stroke, bg = tinted fill, line = border. */
-  --state-pending: #8e99a8;
-  --state-pending-bg: rgb(142 153 168 / 0.08);
-  --state-pending-line: rgb(142 153 168 / 0.38);
-
-  --state-ready: #b4a6ff;
-  --state-ready-bg: rgb(180 166 255 / 0.07);
-  --state-ready-line: rgb(180 166 255 / 0.45);
-
-  --state-running: #5ea8ff;
-  --state-running-bg: rgb(94 168 255 / 0.13);
-  --state-running-line: rgb(94 168 255 / 0.6);
-
-  --state-succeeded: #46c983;
-  --state-succeeded-bg: rgb(70 201 131 / 0.05);
-  --state-succeeded-line: rgb(70 201 131 / 0.3);
-
-  --state-failed-retryable: #f0b03f;
-  --state-failed-retryable-bg: rgb(240 176 63 / 0.1);
-  --state-failed-retryable-line: rgb(240 176 63 / 0.5);
-
-  --state-dead: #ff6b66;
-  --state-dead-bg: rgb(255 107 102 / 0.13);
-  --state-dead-line: rgb(255 107 102 / 0.6);
-
-  --state-cancelled: #b9ae9f;
-  --state-cancelled-bg: rgb(185 174 159 / 0.04);
-  --state-cancelled-line: rgb(185 174 159 / 0.3);
-
-  --state-upstream-failed: #ec7fc0;
-  --state-upstream-failed-bg: rgb(236 127 192 / 0.06);
-  --state-upstream-failed-line: rgb(236 127 192 / 0.34);
-
-  /* Health indicator reuses the state language. */
-  --health-up: var(--state-succeeded);
-  --health-down: var(--state-dead);
-  --health-unknown: var(--state-pending);
-
-  /* Canvas */
-  --canvas-dot: #222833;
-  --edge: #3a4350;
-  --edge-active: var(--state-running);
-
-  /* Elevation */
-  --shadow-1: 0 1px 0 rgb(255 255 255 / 0.02) inset, 0 1px 2px rgb(0 0 0 / 0.4);
-  --shadow-2: 0 1px 0 rgb(255 255 255 / 0.03) inset, 0 6px 20px rgb(0 0 0 / 0.45);
+/* Flowyard design tokens: Matinee. Light is the default; [data-theme='dark'] overrides colour only.
+   Font stacks name the self-hosted variable families first. */
+:root {
+  --fy-font-display: "Bricolage Grotesque Variable", "Bricolage Grotesque", system-ui, sans-serif;
+  --fy-font-ui: "Figtree Variable", Figtree, system-ui, sans-serif;
+  --fy-font-mono: "DM Mono", ui-monospace, monospace;
+  --fy-text-display-xl: 96px;
+  --fy-text-display-l: 72px;
+  --fy-text-numeral: 56px;
+  --fy-text-headline: 36px;
+  --fy-text-title: 24px;
+  --fy-text-body: 14px;
+  --fy-text-label: 12.5px;
+  --fy-text-mono: 12px;
+  --fy-leading-body: 1.45;
+  --fy-tracking-display: -0.03em;
+  --fy-space: 8px;
+  --fy-radius-control: 10px;
+  --fy-radius-card: 16px;
+  --fy-radius-stage: 20px;
+  --fy-radius-pill: 999px;
+  --fy-card-pad: 28px;
+  --fy-row-list: 68px;
+  --fy-control-h: 40px;
+  --fy-node-d: 46px;
+  --fy-node-d-selected: 60px;
+  --fy-node-ring: 3px;
+  --fy-edge-done: 3px;
+  --fy-edge-active: 4px;
+  --fy-edge-waiting: 2.5px;
+  --fy-dur-fast: 120ms;
+  --fy-dur-base: 180ms;
+  --fy-dur-state: 200ms;
+  --fy-dur-pulse: 2s;
+  --fy-ease-out: cubic-bezier(.2, .8, .2, 1);
+  --fy-ease-in: cubic-bezier(.4, 0, 1, 1);
 }
 
 :root {
-  /* Typography: IBM Plex, a typeface drawn for engineering contexts. */
-  --font-sans: 'IBM Plex Sans', ui-sans-serif, system-ui, -apple-system, 'Segoe UI', sans-serif;
-  --font-mono: 'IBM Plex Mono', ui-monospace, 'SFMono-Regular', Consolas, monospace;
+  --fy-bg: #F6F7F9;
+  --fy-surface: #FFFFFF;
+  --fy-sunken: #F1F3F6;
+  --fy-line: #E3E6EB;
+  --fy-ink: #16181D;
+  --fy-ink-2: #4E5562;
+  --fy-accent: #B4246F;
+  --fy-accent-soft: #FBE7F1;
+  --fy-stage: #FDF1F7;
+  --fy-line-strong: #CDD2DA;
+  --fy-ink-3: #646B78;
+  --fy-numeral-mute: #A3AAB5;
+  --fy-on-disc: #FFFFFF;
+  --fy-st-pending-ring: #8A919C;
+  --fy-row-hover: #FAFBFC;
+  --fy-error-text: #8F1D22;
+  --fy-shadow-card: 0 1px 2px rgba(22, 24, 29, .04), 0 4px 16px rgba(22, 24, 29, .04);
+  color-scheme: light;
+  --fy-st-succeeded: #17784A;
+  --fy-st-succeeded-soft: #E6F4EC;
+  --fy-st-succeeded-ink: #17784A;
+  --fy-st-running: #2459D6;
+  --fy-st-running-soft: #E8EEFC;
+  --fy-st-running-ink: #2459D6;
+  --fy-st-ready: #0A6C94;
+  --fy-st-ready-soft: #E3F2F9;
+  --fy-st-ready-ink: #0A6C94;
+  --fy-st-retry: #A35400;
+  --fy-st-retry-soft: #FDF1E0;
+  --fy-st-retry-ink: #A35400;
+  --fy-st-pending: #FFFFFF;
+  --fy-st-pending-soft: #F2F3F5;
+  --fy-st-pending-ink: #5F6673;
+  --fy-st-dead: #C1272D;
+  --fy-st-dead-soft: #FDEBEC;
+  --fy-st-dead-ink: #C1272D;
+  --fy-st-upstream: #7B3FB8;
+  --fy-st-upstream-soft: #F3ECFB;
+  --fy-st-upstream-ink: #7B3FB8;
+  --fy-st-cancelled: #3F4651;
+  --fy-st-cancelled-soft: #E8EAEE;
+  --fy-st-cancelled-ink: #3F4651;
+}
 
-  --text-xs: 0.6875rem; /* 11px: overlines, meta */
-  --text-sm: 0.75rem; /* 12px: secondary, table meta */
-  --text-md: 0.8125rem; /* 13px: body, tables */
-  --text-base: 0.875rem; /* 14px: nav, emphasis */
-  --text-lg: 1rem; /* 16px: section titles */
-  --text-xl: 1.25rem; /* 20px: page titles */
+[data-theme='dark'] {
+  --fy-bg: #0F1115;
+  --fy-surface: #171A20;
+  --fy-sunken: #1E222A;
+  --fy-line: #2A2F38;
+  --fy-ink: #F1F2F4;
+  --fy-ink-2: #B3B9C4;
+  --fy-accent: #F08DC0;
+  --fy-accent-soft: #3A1F2E;
+  --fy-stage: #1B171E;
+  --fy-line-strong: #3A404B;
+  --fy-ink-3: #9299A5;
+  --fy-numeral-mute: #6B7280;
+  --fy-on-disc: #171A20;
+  --fy-st-pending-ring: #8E95A1;
+  --fy-row-hover: #1B1F26;
+  --fy-error-text: #F7B4B1;
+  --fy-shadow-card: 0 1px 2px rgba(0, 0, 0, .25), 0 4px 16px rgba(0, 0, 0, .25);
+  color-scheme: dark;
+  --fy-st-succeeded: #3FB97A;
+  --fy-st-succeeded-soft: #15301F;
+  --fy-st-succeeded-ink: #3FB97A;
+  --fy-st-running: #6C9BF5;
+  --fy-st-running-soft: #1A2542;
+  --fy-st-running-ink: #6C9BF5;
+  --fy-st-ready: #3FB0D6;
+  --fy-st-ready-soft: #11303B;
+  --fy-st-ready-ink: #3FB0D6;
+  --fy-st-retry: #E5A04A;
+  --fy-st-retry-soft: #3A2A14;
+  --fy-st-retry-ink: #E5A04A;
+  --fy-st-pending: transparent;
+  --fy-st-pending-soft: #22262E;
+  --fy-st-pending-ink: #B3B9C4;
+  --fy-st-dead: #F2706B;
+  --fy-st-dead-soft: #3D1A1C;
+  --fy-st-dead-ink: #F2706B;
+  --fy-st-upstream: #B086E8;
+  --fy-st-upstream-soft: #2C2040;
+  --fy-st-upstream-ink: #B086E8;
+  --fy-st-cancelled: #9AA1AD;
+  --fy-st-cancelled-soft: #262A31;
+  --fy-st-cancelled-ink: #9AA1AD;
+}
 
-  --leading-tight: 1.25;
-  --leading-normal: 1.5;
-
-  --weight-regular: 400;
-  --weight-medium: 500;
-  --weight-semibold: 600;
-
-  --tracking-overline: 0.08em;
-
-  /* Spacing: 4px grid. */
-  --space-0-5: 2px;
-  --space-1: 4px;
-  --space-1-5: 6px;
-  --space-2: 8px;
-  --space-2-5: 10px;
-  --space-3: 12px;
-  --space-4: 16px;
-  --space-5: 20px;
-  --space-6: 24px;
-  --space-8: 32px;
-  --space-10: 40px;
-  --space-12: 48px;
-
-  --radius-sm: 4px;
-  --radius-md: 6px;
-  --radius-lg: 10px;
-  --radius-pill: 999px;
-
-  --sidebar-width: 232px;
-  --content-max: 1280px;
-
-  --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
-  --duration-fast: 120ms;
-  --duration-base: 200ms;
+@media (prefers-reduced-motion: reduce) {
+  :root { --fy-dur-pulse: 0s; --fy-dur-base: 0ms; --fy-dur-state: 0ms; }
 }
