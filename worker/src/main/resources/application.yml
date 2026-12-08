@@ -29,6 +29,12 @@ flowyard:
     lease-duration: ${FLOWYARD_WORKER_LEASE_DURATION:30s}
     heartbeat-interval: ${FLOWYARD_WORKER_HEARTBEAT_INTERVAL:10s}
     shutdown-grace: ${FLOWYARD_WORKER_SHUTDOWN_GRACE:20s}
+    # http.call reaches public addresses only. Comma-separated host names (matched exactly) and CIDR ranges that
+    # may be called although they are loopback, private, link-local or otherwise internal. Empty by default.
+    http:
+      allow-hosts: ${FLOWYARD_WORKER_HTTP_ALLOW_HOSTS:}
+      allow-cidrs: ${FLOWYARD_WORKER_HTTP_ALLOW_CIDRS:}
+      max-redirects: ${FLOWYARD_WORKER_HTTP_MAX_REDIRECTS:5}
 
 server:
   port: ${PORT:8081}

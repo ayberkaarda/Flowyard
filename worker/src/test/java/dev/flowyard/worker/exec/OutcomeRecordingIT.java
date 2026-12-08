@@ -132,15 +132,19 @@ class OutcomeRecordingIT extends ExecutionIT {
     }
 
     @Test
-    void outOfMemoryReleasesTheTaskAndPropagates() {
-        UUID runId = createRun(List.of(Spec.of("a", "h", "{}")));
+    void outOfMemoryInAHandlerCountsAsAFailedAttemptAndPropagates() {
+        UUID runId = createRun(List.of(Spec.of("a", "h", "{}")), new Retry(2, 0, 0, 60_000));
         ClaimedTask task = claim(runId);
 
         assertThatThrownBy(() -> run(task, context -> {
             throw new OutOfMemoryError("simulated");
         })).isInstanceOf(OutOfMemoryError.class);
 
-        assertThat(row(task)).containsEntry("state", "READY").containsEntry("lease_token", null);
+        // Counted, so a handler that always exhausts the heap ends in the dead-letter queue instead of looping.
+        assertThat(row(task)).containsEntry("state", "READY").containsEntry("lease_token", null)
+                .containsEntry("error", "OutOfMemoryError: simulated");
+        assertThat(jdbc.queryForObject("SELECT attempt FROM task_instance WHERE id = ?", Integer.class, task.id()))
+                .isEqualTo(1);
     }
 
     private static com.fasterxml.jackson.databind.JsonNode recurse(int depth) {

@@ -10,10 +10,10 @@ import dev.flowyard.common.workflow.BuiltInHandlers;
 import dev.flowyard.worker.handler.builtin.EchoHandler;
 import dev.flowyard.worker.handler.builtin.FailRandomlyHandler;
 import dev.flowyard.worker.handler.builtin.HttpCallHandler;
+import dev.flowyard.worker.handler.builtin.HttpCallProperties;
 import dev.flowyard.worker.handler.builtin.SleepHandler;
 import java.io.IOException;
 import java.net.InetSocketAddress;
-import java.net.http.HttpClient;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
@@ -29,6 +29,10 @@ import org.springframework.context.annotation.ComponentScan;
 import org.springframework.context.annotation.Configuration;
 
 class BuiltInHandlersTest {
+
+    /** The test servers listen on loopback, which http.call refuses unless allowed. */
+    private static final HttpCallProperties LOOPBACK_ALLOWED =
+            new HttpCallProperties(List.of(), List.of("127.0.0.1/32"), 5);
 
     private final ObjectMapper mapper = new ObjectMapper();
     private final List<String> logLines = new ArrayList<>();
@@ -111,7 +115,7 @@ class BuiltInHandlersTest {
         server.start();
         try {
             String base = "http://127.0.0.1:" + server.getAddress().getPort();
-            HttpCallHandler handler = new HttpCallHandler(HttpClient.newHttpClient(), mapper, 1024 * 1024);
+            HttpCallHandler handler = new HttpCallHandler(LOOPBACK_ALLOWED, mapper, 1024 * 1024);
 
             JsonNode out = handler.handle(context("""
                     {"method": "post", "url": "%s/ok", "body": {"n": 1}, "headers": {"X-Trace": "t1"},
@@ -157,7 +161,7 @@ class BuiltInHandlersTest {
         server.start();
         try {
             String base = "http://127.0.0.1:" + server.getAddress().getPort();
-            HttpCallHandler capped = new HttpCallHandler(HttpClient.newHttpClient(), mapper, 1000);
+            HttpCallHandler capped = new HttpCallHandler(LOOPBACK_ALLOWED, mapper, 1000);
 
             JsonNode out = capped.handle(context("{\"url\": \"%s/big\"}".formatted(base)));
             assertThat(out.path("truncated").asBoolean()).isTrue();
@@ -185,8 +189,8 @@ class BuiltInHandlersTest {
         }
 
         @Bean
-        HttpClient httpClient() {
-            return HttpClient.newHttpClient();
+        HttpCallProperties httpCallProperties() {
+            return HttpCallProperties.defaults();
         }
 
         @Bean
