@@ -1,12 +1,18 @@
 package dev.flowyard.common.execution;
 
 /**
- * SQL shared by the worker (claim, fenced completion) and the API scheduler (safety sweep). Statements use named
+ * SQL shared by the worker (claim, heartbeat, fenced completion) and the API (lease reaper, safety sweep,
+ * dead-letter requeue). Statements use named
  * parameters ({@code :name}) so both sides can run them through Spring's {@code JdbcClient}.
  *
  * <p>Meaning of {@code task_instance.attempt}: the number of times the task has been claimed. Run creation stores
  * {@code 0} ("never started"); every claim increments it, so a handler always sees {@code attempt >= 1} and the
- * value identifies the execution that wrote a log line or a result.
+ * value identifies the execution that wrote a log line or a result. A manual requeue from the dead-letter queue
+ * resets it to {@code 0}.
+ *
+ * <p>Lock order: every transaction that changes more than one row of a run first locks the run row
+ * ({@link #LOCK_RUN}) and only then task rows. The claim and the lease renewal touch a single task row and never
+ * take the run lock, so no cycle can form.
  */
 public final class ExecutionSql {
 
@@ -33,7 +39,7 @@ public final class ExecutionSql {
                 FOR UPDATE SKIP LOCKED
                 LIMIT :limit)
             RETURNING t.id, t.run_id, t.task_key, t.handler, t.attempt, t.max_attempts, t.lease_token,
-                      t.idempotency_key, t.input::text AS input,
+                      t.idempotency_key, t.input::text AS input, t.timeout_ms AS timeout_millis,
                       (SELECT r.params::text FROM run r WHERE r.id = t.run_id) AS params""";
 
     /**
@@ -49,10 +55,13 @@ public final class ExecutionSql {
                 updated_at = now()
             WHERE id = :id AND lease_token = :leaseToken AND state = 'RUNNING'""";
 
-    /** Fenced terminal failure. Parameters: {@code id}, {@code leaseToken}, {@code error}. */
-    public static final String COMPLETE_DEAD = """
+    /**
+     * Renews the lease of a running task (heartbeat). Fenced like every other write: zero rows means the lease was
+     * lost. Parameters: {@code id}, {@code leaseToken}, {@code leaseMillis}.
+     */
+    public static final String RENEW_LEASE = """
             UPDATE task_instance
-            SET state = 'DEAD', error = :error, lease_until = NULL, updated_at = now()
+            SET lease_until = now() + :leaseMillis * interval '1 millisecond'
             WHERE id = :id AND lease_token = :leaseToken AND state = 'RUNNING'""";
 
     /**
@@ -107,18 +116,154 @@ public final class ExecutionSql {
             UPDATE run SET state = 'FAILED', finished_at = now()
             WHERE id = :runId AND state = 'RUNNING'""";
 
-    /** Appends a task log line. Parameters: {@code taskId}, {@code attempt}, {@code level}, {@code message}. */
+    /**
+     * Appends a task log line, fenced by lease token and attempt: a worker that lost its lease (the reaper, a
+     * release or a new claim replaced or cleared the token) cannot append lines any more. Parameters:
+     * {@code taskId}, {@code leaseToken}, {@code attempt}, {@code level}, {@code message}.
+     */
     public static final String INSERT_LOG = """
+            INSERT INTO task_log (task_instance_id, attempt, level, message)
+            SELECT t.id, t.attempt, :level, :message FROM task_instance t
+            WHERE t.id = :taskId AND t.lease_token = :leaseToken AND t.attempt = :attempt""";
+
+    /**
+     * Appends a task log line without fencing; only for writers that hold the task row lock (failure recording,
+     * requeue). Parameters: {@code taskId}, {@code attempt}, {@code level}, {@code message}.
+     */
+    public static final String INSERT_LOG_LOCKED = """
             INSERT INTO task_log (task_instance_id, attempt, level, message)
             VALUES (:taskId, :attempt, :level, :message)""";
 
+    // ---- Failed attempts: retry with backoff or dead-letter (AttemptFailures), run under LOCK_RUN. ----
+
+    /**
+     * Locks the running task whose attempt failed and reads its retry policy. Returns no row when the lease is
+     * no longer held with {@code :leaseToken}, or, with {@code onlyExpired}, when the lease has not expired (it
+     * was renewed in the meantime). Parameters: {@code id}, {@code leaseToken}, {@code onlyExpired}.
+     */
+    public static final String LOCK_FAILED_ATTEMPT = """
+            SELECT attempt, max_attempts, backoff_base_ms, backoff_cap_ms
+            FROM task_instance
+            WHERE id = :id AND lease_token = :leaseToken AND state = 'RUNNING'
+              AND (NOT CAST(:onlyExpired AS boolean) OR lease_until < now())
+            FOR UPDATE""";
+
+    /**
+     * Puts a failed task back in the queue after a backoff delay; the lease is cleared so the failed attempt can
+     * no longer write anything. Parameters: {@code id}, {@code leaseToken}, {@code delayMillis}, {@code error}.
+     */
+    public static final String SCHEDULE_RETRY = """
+            UPDATE task_instance
+            SET state = 'READY', available_at = now() + :delayMillis * interval '1 millisecond', error = :error,
+                lease_until = NULL, lease_token = NULL, worker_id = NULL, updated_at = now()
+            WHERE id = :id AND lease_token = :leaseToken AND state = 'RUNNING'""";
+
+    /** Terminal failure after the last attempt. Parameters: {@code id}, {@code leaseToken}, {@code error}. */
+    public static final String MARK_DEAD = """
+            UPDATE task_instance
+            SET state = 'DEAD', error = :error, lease_until = NULL, lease_token = NULL, updated_at = now()
+            WHERE id = :id AND lease_token = :leaseToken AND state = 'RUNNING'""";
+
+    /**
+     * Records a dead task in the dead-letter queue. Parameters: {@code taskId}, {@code reason}, {@code lastError},
+     * {@code attempts}.
+     */
+    public static final String INSERT_DEAD_LETTER = """
+            INSERT INTO dead_letter (task_instance_id, reason, last_error, attempts, moved_at)
+            VALUES (:taskId, :reason, :lastError, :attempts, now())
+            ON CONFLICT (task_instance_id) DO UPDATE
+            SET reason = EXCLUDED.reason, last_error = EXCLUDED.last_error, attempts = EXCLUDED.attempts,
+                moved_at = EXCLUDED.moved_at""";
+
+    // ---- Lease reaper. ----
+
+    /**
+     * Running tasks whose lease has expired, oldest first. Read without locks: each one is then re-checked under
+     * the run lock by {@link #LOCK_FAILED_ATTEMPT} with {@code onlyExpired}. Parameter: {@code limit}.
+     */
+    public static final String EXPIRED_LEASES = """
+            SELECT id, run_id, lease_token, worker_id, attempt
+            FROM task_instance
+            WHERE state = 'RUNNING' AND lease_until < now()
+            ORDER BY lease_until
+            LIMIT :limit""";
+
+    // ---- Dead-letter requeue (DeadLetters), run under LOCK_RUN. ----
+
+    /** Run of a task. Parameter: {@code taskId}. */
+    public static final String TASK_RUN = """
+            SELECT t.run_id, r.state AS run_state
+            FROM task_instance t JOIN run r ON r.id = t.run_id
+            WHERE t.id = :taskId""";
+
+    /** Locks a dead-lettered task; no row when it is not in the dead-letter queue. Parameter: {@code taskId}. */
+    public static final String LOCK_DEAD_LETTERED = """
+            SELECT t.task_key, t.attempt FROM task_instance t
+            WHERE t.id = :taskId AND t.state = 'DEAD'
+              AND EXISTS (SELECT 1 FROM dead_letter d WHERE d.task_instance_id = t.id)
+            FOR UPDATE""";
+
+    /** Gives a dead task a fresh start: attempt 0, READY now. Parameter: {@code taskId}. */
+    public static final String REQUEUE_TASK = """
+            UPDATE task_instance
+            SET state = 'READY', attempt = 0, available_at = now(), error = NULL, output = NULL,
+                lease_until = NULL, lease_token = NULL, worker_id = NULL, updated_at = now()
+            WHERE id = :taskId AND state = 'DEAD'""";
+
+    /** Parameter: {@code taskId}. */
+    public static final String DELETE_DEAD_LETTER = "DELETE FROM dead_letter WHERE task_instance_id = :taskId";
+
+    /**
+     * Turns the UPSTREAM_FAILED descendants of a requeued task back into PENDING. Descendants that also depend on
+     * another failed task are marked UPSTREAM_FAILED again by {@link #UPSTREAM_FAILED_RUN} afterwards.
+     * Parameters: {@code runId}, {@code taskKey}.
+     */
+    public static final String RESET_UPSTREAM_FAILED_DESCENDANTS = """
+            WITH RECURSIVE descendants(task_key) AS (
+                SELECT e.child_key FROM task_edge e WHERE e.run_id = :runId AND e.parent_key = :taskKey
+                UNION
+                SELECT e.child_key FROM task_edge e JOIN descendants d ON e.parent_key = d.task_key
+                WHERE e.run_id = :runId)
+            UPDATE task_instance t
+            SET state = 'PENDING', updated_at = now()
+            WHERE t.run_id = :runId AND t.state = 'UPSTREAM_FAILED'
+              AND t.task_key IN (SELECT task_key FROM descendants)""";
+
+    /**
+     * Re-opens a FAILED run once no task of it is DEAD any more. Parameter: {@code runId}.
+     */
+    public static final String REOPEN_RUN = """
+            UPDATE run r
+            SET state = 'RUNNING', finished_at = NULL
+            WHERE r.id = :runId AND r.state = 'FAILED'
+              AND NOT EXISTS (SELECT 1 FROM task_instance t WHERE t.run_id = r.id AND t.state = 'DEAD')""";
+
     // ---- Safety sweep: idempotent per-run versions of the rules above, run under LOCK_RUN. ----
 
-    /** Runs the sweep must look at: RUNNING runs and runs that still have PENDING tasks. */
+    /**
+     * Runs the sweep has something to repair in, at most {@code :limit}: runs with a PENDING task that can be
+     * promoted (every parent SUCCEEDED) or must be marked UPSTREAM_FAILED (a parent DEAD or UPSTREAM_FAILED), and
+     * RUNNING runs that should be finished (every task SUCCEEDED, or a task DEAD). Runs that are merely in
+     * progress are not returned, so the work per pass follows the repairs, not the number of open runs.
+     */
     public static final String SWEEP_CANDIDATE_RUNS = """
-            SELECT id FROM run WHERE state = 'RUNNING'
+            SELECT DISTINCT c.run_id AS id FROM task_instance c
+            WHERE c.state = 'PENDING'
+              AND ((EXISTS (SELECT 1 FROM task_edge e WHERE e.run_id = c.run_id AND e.child_key = c.task_key)
+                    AND NOT EXISTS (SELECT 1 FROM task_edge e
+                                    JOIN task_instance p ON p.run_id = e.run_id AND p.task_key = e.parent_key
+                                    WHERE e.run_id = c.run_id AND e.child_key = c.task_key
+                                      AND p.state <> 'SUCCEEDED'))
+                   OR EXISTS (SELECT 1 FROM task_edge e
+                              JOIN task_instance p ON p.run_id = e.run_id AND p.task_key = e.parent_key
+                              WHERE e.run_id = c.run_id AND e.child_key = c.task_key
+                                AND p.state IN ('DEAD', 'UPSTREAM_FAILED')))
             UNION
-            SELECT DISTINCT run_id FROM task_instance WHERE state = 'PENDING'""";
+            SELECT r.id FROM run r
+            WHERE r.state = 'RUNNING'
+              AND (NOT EXISTS (SELECT 1 FROM task_instance t WHERE t.run_id = r.id AND t.state <> 'SUCCEEDED')
+                   OR EXISTS (SELECT 1 FROM task_instance t WHERE t.run_id = r.id AND t.state = 'DEAD'))
+            LIMIT :limit""";
 
     /**
      * Promotes every PENDING task of a run whose parents have all SUCCEEDED (tasks without parents start READY
