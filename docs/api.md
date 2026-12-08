@@ -3,8 +3,46 @@
 The API listens on port 8080. The web dashboard reaches it under `/api` (nginx and the Vite dev proxy strip the
 prefix), so `GET /api/runs/{id}` in the browser is `GET /runs/{id}` here. Errors are
 [RFC 7807](https://www.rfc-editor.org/rfc/rfc7807) problem details (`application/problem+json`) with a `type` of
-`urn:flowyard:problem:{invalid-workflow|not-found|bad-request|conflict|payload-too-large|internal}`.
-Timestamps are ISO-8601 strings.
+`urn:flowyard:problem:{invalid-workflow|not-found|bad-request|conflict|payload-too-large|unauthorized|`
+`method-not-allowed|not-acceptable|unsupported-media-type|too-many-requests|unavailable|internal}`. Errors raised by
+the framework itself (a path or query parameter of the wrong type, an unknown route, a wrong verb or media type) use
+the same types; a conversion error names the parameter (`parameter 'id' has an invalid value`) without echoing the
+value or Java types. Timestamps are ISO-8601 strings.
+
+## Authentication
+
+Every route requires the operator token: `Authorization: Bearer <token>`. The token is set with
+`FLOWYARD_API_TOKEN` (property `flowyard.security.api-token`) and must be at least 24 characters without
+whitespace; `docker-compose.yml` defaults it to `flowyard-local-dev-token-change-me`, so change it
+(`export FLOWYARD_API_TOKEN=$(openssl rand -base64 32)`) before the stack is reachable by anyone else. There is a
+single token and no user accounts; whoever holds it can do everything the API offers.
+
+- A missing, malformed or wrong token is `401` problem+json, `type` `urn:flowyard:problem:unauthorized`, with
+  `WWW-Authenticate: Bearer` and no detail about what was wrong. The scheme name is case-insensitive, the token is
+  compared in constant time.
+- Open without the token: only `GET /actuator/health`, `GET /actuator/health/liveness` and
+  `GET /actuator/health/readiness` (exact paths). Every other path, verb or spelling (trailing slash, other case,
+  percent-encoding, `;` parameters, dot segments, other actuator endpoints) needs the token; the check runs before
+  any other filter, so an unauthenticated request body is never read.
+- The browser's `EventSource` cannot send headers, so `GET /events` also accepts a ticket, see
+  [below](#tickets).
+- Fail closed: the API refuses to start without a token, or with one shorter than 24 characters. Only
+  `FLOWYARD_ALLOW_ANONYMOUS=true` (`flowyard.security.allow-anonymous`) without any token starts it with every route
+  open, after a loud warning in the log; when a token is configured as well, the token wins.
+- Cross-site requests from a browser cannot add the header, so a page on another origin cannot start or cancel runs
+  through a user's browser; CORS stays disabled.
+
+The web dashboard asks for the token on its sign-in screen, keeps it in `sessionStorage` and sends it on every
+request.
+
+### Tickets
+
+`POST /events/tickets` (with the token) returns `201` and `{"ticket": "<43 url-safe characters>", "expiresAt":
+"..."}`. `GET /events?ticket=<ticket>&runId=` then opens the stream without a header. A ticket opens one stream,
+once, within 30 s (`FLOWYARD_EVENTS_TICKET_TTL`); an unknown, used or expired ticket is `401` problem+json before
+the stream starts. Tickets are random (256 bits), bound to nothing else, kept in the memory of the API instance that
+issued them (a restart invalidates them) and limited to 10,000 outstanding (`429` beyond). Fetch a new ticket before
+every (re)connect. A client that can send headers may also call `GET /events` with the token instead.
 
 ## REST
 
@@ -17,11 +55,13 @@ Timestamps are ISO-8601 strings.
 | `POST /workflows/{name}/runs` | Optional body `{"params": {...}, "version": 2}`; `201` with the run (as `GET /runs/{id}`) |
 | `GET /runs?page=0&size=20&workflow=` | `{items: [{id, workflowName, workflowVersion, state, createdAt, finishedAt, taskCounts}], page, size, total}`, newest first, `size` at most 100 |
 | `GET /runs/{id}` | `{id, workflow: {id, name, version}, state, params, createdAt, finishedAt, taskCounts, tasks, edges}` |
+| `POST /runs/{id}/cancel` | `200` with the cancelled run (as `GET /runs/{id}`); `409` when the run already finished, `404` when unknown |
 | `GET /tasks/{id}` | Task detail with `attempts` |
 | `GET /tasks/{id}/logs?afterId=&limit=` | `{items: [{id, attempt, ts, level, message}], nextAfterId}` |
 | `GET /dlq?page=0&size=20` | Dead-lettered tasks ([execution-model.md](execution-model.md#dead-letter-queue)) |
 | `POST /dlq/{taskId}/requeue` | `{taskId, state, attempt, runId, runState}`; `409` when not dead-lettered |
-| `GET /events?runId=` | Server-sent events, see below |
+| `POST /events/tickets` | `201` `{ticket, expiresAt}`, see [Tickets](#tickets) |
+| `GET /events?ticket=&runId=` | Server-sent events, see below |
 
 ### Tasks in `GET /runs/{id}`
 
@@ -30,9 +70,13 @@ Timestamps are ISO-8601 strings.
 ```json
 {"id": "6f0c...", "key": "load", "taskKey": "load", "handler": "echo", "state": "RUNNING",
  "attempt": 1, "maxAttempts": 3, "availableAt": "...", "leaseUntil": "...", "workerId": "worker-1",
- "idempotencyKey": "...", "input": {}, "output": null, "error": null,
+ "idempotencyKey": "...", "hasOutput": false, "error": null,
  "createdAt": "...", "updatedAt": "...", "startedAt": "...", "finishedAt": null}
 ```
+
+Task `input` and `output` are not part of the run: outputs can be large (an HTTP response body), and the run is
+read often, so the response size stays bounded by the task count. `hasOutput` says whether `GET /tasks/{id}` has
+an output to show.
 
 `key` and `taskKey` hold the same value. `startedAt` is the last time the task became `RUNNING` (its current or
 latest attempt); `finishedAt` is set when it reaches `SUCCEEDED`, `DEAD`, `CANCELLED` or `UPSTREAM_FAILED` and
@@ -41,7 +85,7 @@ cleared when it leaves that state again (a dead-letter requeue). A database trig
 
 ### `GET /tasks/{id}`
 
-The task fields above plus `runId`, and `attempts`, one entry per attempt number that wrote log lines:
+The task fields above plus `runId`, `input`, `output`, and `attempts`, one entry per attempt number that wrote log lines:
 
 ```json
 {"attempts": [
@@ -63,9 +107,19 @@ Lines with `id > afterId` (default 0), oldest first, at most `limit` (default 20
 the id to pass next: the last returned id, or `afterId` again when there is nothing new (`null` if none was
 given). An unknown task is `404`.
 
+### `POST /runs/{id}/cancel`
+
+Stops a run that has not finished: the run and every `PENDING`, `READY` or `RUNNING` task become `CANCELLED` in one
+transaction; tasks that already finished keep their state. A running attempt is fenced out and its result discarded
+(see [execution-model.md](execution-model.md#cancel)); a side effect its handler already started may still
+complete. The usual `task.state_changed`, `run.state_changed` and `run.finished` events are emitted. Cancelling a
+run that is `SUCCEEDED`, `FAILED` or already `CANCELLED` is `409`; tasks of a cancelled run cannot be requeued from
+the dead-letter queue (`409`).
+
 ## Event stream: `GET /events`
 
-`GET /events` streams changes of all runs; `GET /events?runId={uuid}` only those of one run. The response is
+`GET /events?ticket=` streams changes of all runs; `GET /events?ticket=&runId={uuid}` only those of one run (see
+[Tickets](#tickets)). The response is
 `text/event-stream`. It starts with `retry: 3000` and a `: connected` comment, then sends events:
 
 ```
@@ -136,6 +190,7 @@ typically below 20 ms.
 | Property (`flowyard.events.*`) | Environment | Default |
 |---|---|---|
 | `enabled` | - | true |
+| `flowyard.security.ticket-ttl` | `FLOWYARD_EVENTS_TICKET_TTL` | 30s |
 | `keepalive` | `FLOWYARD_EVENTS_KEEPALIVE` | 15s |
 | `queue-capacity` | `FLOWYARD_EVENTS_QUEUE_CAPACITY` | 1024 |
 | `max-subscribers` | `FLOWYARD_EVENTS_MAX_SUBSCRIBERS` | 1000 |

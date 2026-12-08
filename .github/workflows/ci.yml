@@ -48,6 +48,9 @@ jobs:
   smoke:
     runs-on: ubuntu-latest
     needs: [backend, web]
+    env:
+      # Read by docker-compose.yml and scripts/smoke.sh. A throwaway value for the CI stack, not a secret.
+      FLOWYARD_API_TOKEN: ci-flowyard-operator-token-0123456789
     steps:
       - uses: actions/checkout@v4
       - name: Start stack
@@ -66,6 +69,9 @@ jobs:
   e2e:
     runs-on: ubuntu-latest
     needs: [smoke]
+    env:
+      # Read by docker-compose.yml and by the end-to-end test, which signs in with it.
+      FLOWYARD_API_TOKEN: ci-flowyard-operator-token-0123456789
     defaults:
       run:
         working-directory: web
