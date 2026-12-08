@@ -1,0 +1,94 @@
+import type { Problem, Violation } from './types';
+import { arr, obj } from './normalize';
+
+export const API_BASE = '/api';
+
+/** A non-2xx answer. `problem` carries the RFC 7807 body when the API sent one. */
+export class ApiError extends Error {
+  readonly status: number;
+  readonly problem: Problem | null;
+  readonly contentType: string;
+
+  constructor(status: number, problem: Problem | null, contentType: string) {
+    super(problem?.detail ?? problem?.title ?? `Request failed with status ${status}`);
+    this.name = 'ApiError';
+    this.status = status;
+    this.problem = problem;
+    this.contentType = contentType;
+  }
+}
+
+/** The network itself failed: the API could not be reached at all. */
+export class NetworkError extends Error {
+  constructor(cause: unknown) {
+    super("Couldn't reach the API.", { cause });
+    this.name = 'NetworkError';
+  }
+}
+
+function toProblem(body: unknown): Problem | null {
+  const o = obj(body);
+  if (Object.keys(o).length === 0) return null;
+  const violations: Violation[] = arr(o.violations).map((v) => {
+    const vo = obj(v);
+    return {
+      code: typeof vo.code === 'string' ? vo.code : 'INVALID',
+      path: typeof vo.path === 'string' ? vo.path : '',
+      message: typeof vo.message === 'string' ? vo.message : '',
+    };
+  });
+  return {
+    type: typeof o.type === 'string' ? o.type : undefined,
+    title: typeof o.title === 'string' ? o.title : undefined,
+    status: typeof o.status === 'number' ? o.status : undefined,
+    detail: typeof o.detail === 'string' ? o.detail : undefined,
+    violations,
+  };
+}
+
+async function request(path: string, init: RequestInit): Promise<unknown> {
+  let response: Response;
+  try {
+    const headers = new Headers(init.headers);
+    headers.set('Accept', 'application/json, application/problem+json');
+    response = await fetch(`${API_BASE}${path}`, { ...init, headers });
+  } catch (error) {
+    if (init.signal?.aborted) throw error;
+    throw new NetworkError(error);
+  }
+  const contentType = response.headers.get('Content-Type') ?? '';
+  const text = await response.text();
+  let body: unknown = null;
+  if (text) {
+    try {
+      body = JSON.parse(text) as unknown;
+    } catch {
+      body = null;
+    }
+  }
+  if (!response.ok) {
+    // A proxy answering for a missing backend has no JSON body: treat it as unreachable.
+    if ((response.status === 502 || response.status === 503 || response.status === 504) && body === null) {
+      throw new NetworkError(new Error(`status ${response.status}`));
+    }
+    throw new ApiError(response.status, toProblem(body), contentType.split(';')[0] ?? '');
+  }
+  return body;
+}
+
+export function apiGet(path: string, signal?: AbortSignal): Promise<unknown> {
+  return request(path, { method: 'GET', signal });
+}
+
+export function apiPost(path: string, body?: unknown): Promise<unknown> {
+  return request(path, {
+    method: 'POST',
+    headers: body === undefined ? {} : { 'Content-Type': 'application/json' },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+}
+
+/** Sends text that is already JSON (the register form posts what the user typed). */
+export function apiPostRaw(path: string, json: string): Promise<unknown> {
+  return request(path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: json });
+}
