@@ -19,6 +19,7 @@
   --fy-danger-line: #EFA2A5;
   --fy-disc-shadow: 0 1px 3px rgba(22, 24, 29, .18);
   --fy-toast-shadow: 0 8px 24px rgba(22, 24, 29, .18);
+  --fy-scrim: rgba(22, 24, 29, .32);
 }
 
 [data-theme='dark'] {
@@ -39,6 +40,7 @@
   --fy-danger-line: #7A3436;
   --fy-disc-shadow: 0 1px 3px rgba(0, 0, 0, .45);
   --fy-toast-shadow: 0 8px 24px rgba(0, 0, 0, .45);
+  --fy-scrim: rgba(0, 0, 0, .55);
 }
 
 /* ---------- Base ---------- */
@@ -1783,4 +1785,255 @@ a.btn:hover {
 
 .metro .react-flow__attribution a {
   color: var(--fy-ink-3);
+}
+
+/* ---------- Sign-in ---------- */
+
+.signin {
+  min-height: 100vh;
+  display: flex;
+  flex-direction: column;
+  background: var(--fy-bg);
+}
+
+.signin__corner {
+  display: flex;
+  justify-content: flex-end;
+  padding: 16px 24px 0;
+}
+
+.signin__main {
+  flex: 1 1 auto;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px 20px 96px;
+}
+
+.signin__card {
+  width: 100%;
+  max-width: 440px;
+  padding: 40px;
+  display: flex;
+  flex-direction: column;
+  gap: 24px;
+}
+
+.signin__brand {
+  font-size: 24px;
+  align-self: flex-start;
+}
+
+.signin__intro {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.signin__title {
+  font-size: var(--fy-text-headline);
+  line-height: 1;
+  color: var(--fy-ink);
+}
+
+.signin__intro p {
+  font-size: 14.5px;
+}
+
+.signin__intro code {
+  color: var(--fy-ink);
+  background: var(--fy-sunken);
+  border-radius: 6px;
+  padding: 1px 5px;
+  white-space: nowrap;
+}
+
+.signin__form {
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+}
+
+.signin__submit {
+  justify-content: center;
+  height: 44px;
+}
+
+.field {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.field__label {
+  font-weight: 600;
+  color: var(--fy-ink);
+}
+
+.field__control {
+  display: flex;
+  align-items: center;
+  height: 44px;
+  border: 1px solid var(--fy-line-strong);
+  border-radius: var(--fy-radius-control);
+  background: var(--fy-surface);
+  transition: box-shadow var(--fy-dur-fast) var(--fy-ease-out), border-color var(--fy-dur-fast) var(--fy-ease-out);
+}
+
+.field__control:focus-within {
+  border-color: var(--fy-accent);
+  box-shadow: 0 0 0 3px var(--fy-accent-soft);
+}
+
+.field__control--invalid,
+.field__control--invalid:focus-within {
+  border-color: var(--fy-st-dead);
+  box-shadow: 0 0 0 3px var(--fy-st-dead-soft);
+}
+
+.field__control input {
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 100%;
+  padding: 0 14px;
+  border: 0;
+  outline: 0;
+  background: transparent;
+  color: var(--fy-ink);
+  font-size: 13.5px;
+  letter-spacing: 0.02em;
+}
+
+.field__control input:disabled {
+  color: var(--fy-ink-3);
+}
+
+.field__reveal {
+  height: 32px;
+  margin-right: 6px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--fy-ink-2);
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.field__reveal:hover {
+  background: var(--fy-sunken);
+  color: var(--fy-ink);
+}
+
+.field__error {
+  color: var(--fy-error-text);
+  font-size: 13.5px;
+}
+
+.field__hint {
+  color: var(--fy-ink-3);
+  font-size: 13px;
+}
+
+.topbar__signout {
+  margin-left: -20px;
+  margin-right: -16px;
+}
+
+/* ---------- Cancel run ---------- */
+
+.run-actions__row {
+  display: flex;
+  gap: 8px;
+}
+
+.btn.destructive {
+  background: var(--fy-st-dead);
+  border-color: var(--fy-st-dead);
+  color: var(--fy-on-disc);
+}
+
+.btn.destructive:hover {
+  background: var(--fy-danger-ink);
+  border-color: var(--fy-danger-ink);
+}
+
+.modal-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 40;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  background: var(--fy-scrim);
+}
+
+.modal {
+  width: 100%;
+  max-width: 520px;
+  background: var(--fy-surface);
+  border: 1px solid var(--fy-line);
+  border-radius: var(--fy-radius-card);
+  box-shadow: var(--fy-toast-shadow);
+  padding: var(--fy-card-pad);
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .modal {
+    animation: fy-toast-in var(--fy-dur-base) var(--fy-ease-out);
+  }
+}
+
+.modal__title {
+  font-size: 28px;
+  line-height: 1.05;
+  color: var(--fy-ink);
+}
+
+.modal__body {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.modal__body p {
+  font-size: 13.5px;
+}
+
+.consequences {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.consequences li {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  color: var(--fy-ink-2);
+}
+
+.consequences li .dot {
+  flex: none;
+  margin-top: -1px;
+}
+
+.consequences b {
+  color: var(--fy-ink);
+  font-weight: 600;
+}
+
+@media (max-width: 760px) {
+  .signin__card,
+  .modal {
+    padding: 24px;
+  }
 }
