@@ -1,5 +1,11 @@
 name: flowyard
 
+# Trace export of the API and the workers (docs/observability.md). The collector only exists with the
+# `observability` profile; without it the endpoint does not resolve and tracing stays off (a no-op).
+x-telemetry: &telemetry
+  OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-http://otel-collector:4317}
+  FLOWYARD_TRACING_OPTIONAL_COLLECTOR: "true"
+
 services:
   # Not published on the host. To reach it for debugging, see docs/deployment.md ("Database access").
   postgres:
@@ -41,12 +47,20 @@ services:
       # Live event stream (GET /events, see docs/api.md).
       FLOWYARD_EVENTS_KEEPALIVE: "15s"
       FLOWYARD_EVENTS_QUEUE_CAPACITY: "1024"
+      <<: *telemetry
+      # Prometheus scrape (GET /actuator/prometheus), no authentication: never publish this port.
+      FLOWYARD_MANAGEMENT_PORT: "9464"
     # Loopback only: put a TLS reverse proxy in front to serve other machines.
     ports:
       - "127.0.0.1:8080:8080"
+    expose:
+      - "9464"
     depends_on:
       postgres:
         condition: service_healthy
+      otel-collector:
+        condition: service_started
+        required: false
     healthcheck:
       test: ["CMD-SHELL", "curl -fsS http://localhost:8080/actuator/health || exit 1"]
       interval: 5s
@@ -67,13 +81,22 @@ services:
       # A running task renews its lease every heartbeat; a worker that dies loses it after the lease.
       FLOWYARD_WORKER_LEASE_DURATION: "30s"
       FLOWYARD_WORKER_HEARTBEAT_INTERVAL: "10s"
-    # Room for the in-flight grace period (FLOWYARD_WORKER_SHUTDOWN_GRACE, default 20s) on docker stop.
+      <<: *telemetry
+      # Prometheus scrape (GET /actuator/prometheus), no authentication: never publish this port.
+      FLOWYARD_MANAGEMENT_PORT: "9465"
+    # On docker stop (SIGTERM) the worker stops claiming, lets in-flight tasks finish for up to
+    # FLOWYARD_WORKER_SHUTDOWN_GRACE (default 20s), then interrupts the rest and hands them back (at most ~11s
+    # more). 35s covers both; only then does Docker send SIGKILL (see docs/deployment.md).
     stop_grace_period: 35s
     expose:
       - "8081"
+      - "9465"
     depends_on:
       api:
         condition: service_healthy
+      otel-collector:
+        condition: service_started
+        required: false
     healthcheck:
       test: ["CMD-SHELL", "curl -fsS http://localhost:8081/actuator/health || exit 1"]
       interval: 5s
@@ -96,6 +119,72 @@ services:
       timeout: 3s
       start_period: 10s
       retries: 20
+
+  # ---- Observability (docker compose --profile observability up): docs/observability.md ----
+
+  otel-collector:
+    profiles: [observability]
+    image: otel/opentelemetry-collector:0.120.0
+    restart: unless-stopped
+    command: ["--config=/etc/otelcol/config.yaml"]
+    volumes:
+      - ./observability/otel-collector.yaml:/etc/otelcol/config.yaml:ro
+    depends_on:
+      - tempo
+
+  tempo:
+    profiles: [observability]
+    image: grafana/tempo:2.8.2
+    restart: unless-stopped
+    command: ["-config.file=/etc/tempo/tempo.yaml"]
+    volumes:
+      - ./observability/tempo.yaml:/etc/tempo/tempo.yaml:ro
+
+  prometheus:
+    profiles: [observability]
+    image: prom/prometheus:v3.5.0
+    restart: unless-stopped
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.retention.time=2d
+    volumes:
+      - ./observability/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+    # Loopback only.
+    ports:
+      - "127.0.0.1:9090:9090"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q --spider http://127.0.0.1:9090/-/ready || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  grafana:
+    profiles: [observability]
+    image: grafana/grafana:12.2.0
+    restart: unless-stopped
+    environment:
+      # Anyone who can reach the port may view dashboards; editing needs the admin login.
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Viewer
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:-flowyard-grafana-change-me}
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /var/lib/grafana/dashboards/flowyard.json
+    volumes:
+      - ./observability/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./observability/grafana/dashboards:/var/lib/grafana/dashboards:ro
+    # Loopback only.
+    ports:
+      - "127.0.0.1:3001:3000"
+    depends_on:
+      - prometheus
+      - tempo
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q --spider http://127.0.0.1:3000/api/health || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 30
 
 volumes:
   pgdata:

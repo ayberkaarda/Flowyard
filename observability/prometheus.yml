@@ -1,0 +1,23 @@
+# Prometheus of the observability profile. Both services serve /actuator/prometheus on their management port, which
+# exists only inside the compose network. DNS service discovery finds every replica (docker compose --scale
+# worker=N): the compose service name resolves to one A record per container.
+global:
+  scrape_interval: 5s
+  evaluation_interval: 5s
+
+scrape_configs:
+  - job_name: flowyard-api
+    metrics_path: /actuator/prometheus
+    dns_sd_configs:
+      - names: [api]
+        type: A
+        port: 9464
+        refresh_interval: 10s
+
+  - job_name: flowyard-worker
+    metrics_path: /actuator/prometheus
+    dns_sd_configs:
+      - names: [worker]
+        type: A
+        port: 9465
+        refresh_interval: 10s

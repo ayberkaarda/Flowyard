@@ -1,0 +1,29 @@
+# Tempo of the observability profile: single binary, traces kept on the container's local disk (a demo store, gone
+# when the container is recreated). Query API on 3200 (used by Grafana), OTLP gRPC from the collector on 4317.
+stream_over_http_enabled: true
+
+server:
+  http_listen_port: 3200
+  log_level: warn
+
+distributor:
+  receivers:
+    otlp:
+      protocols:
+        grpc:
+          endpoint: 0.0.0.0:4317
+
+ingester:
+  max_block_duration: 5m
+
+compactor:
+  compaction:
+    block_retention: 24h
+
+storage:
+  trace:
+    backend: local
+    wal:
+      path: /tmp/tempo/wal
+    local:
+      path: /tmp/tempo/blocks
