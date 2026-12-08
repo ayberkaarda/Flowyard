@@ -45,6 +45,9 @@ services:
       FLOWYARD_DB_URL: jdbc:postgresql://postgres:5432/flowyard
       FLOWYARD_DB_USER: flowyard
       FLOWYARD_DB_PASSWORD: flowyard
+      FLOWYARD_WORKER_CONCURRENCY: "8"
+    # Room for the in-flight grace period (FLOWYARD_WORKER_SHUTDOWN_GRACE, default 20s) on docker stop.
+    stop_grace_period: 35s
     expose:
       - "8081"
     depends_on:
