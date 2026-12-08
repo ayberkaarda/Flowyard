@@ -5,6 +5,8 @@ import java.util.Optional;
 import java.util.UUID;
 import java.util.random.RandomGenerator;
 import org.springframework.jdbc.core.simple.JdbcClient;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 
 /**
  * The retry policy, applied identically by workers (handler failures, attempt timeouts) and by the lease reaper
@@ -21,8 +23,9 @@ import org.springframework.jdbc.core.simple.JdbcClient;
  * <p>No {@code FAILED_RETRYABLE} row state is written: the task moves from {@code RUNNING} to {@code READY} in one
  * statement, and the failure is visible in {@code error} and in the task log line written by this class.
  *
- * <p>{@link #record} must run inside a transaction. It takes the run lock first and the task row lock second,
- * the same order as every other multi-row change of a run.
+ * <p>{@link #record} must run inside a transaction. A retry locks only the task row and never touches the run
+ * row. The last attempt changes several rows: it takes the run lock first, then the task and all of its transitive
+ * descendants in ascending id in one statement, the order of every multi-row change of a run (ADR 0004).
  */
 public final class AttemptFailures {
 
@@ -49,16 +52,34 @@ public final class AttemptFailures {
     public record FailedAttempt(UUID runId, UUID taskId, UUID leaseToken) {
     }
 
+    /**
+     * Told about every retry the policy schedules (metrics). Called after the surrounding transaction commits, so a
+     * rolled-back or retried transaction is not counted; called at once when there is no transaction.
+     */
+    @FunctionalInterface
+    public interface Listener {
+
+        Listener NONE = kind -> { };
+
+        void retryScheduled(FailureKind kind);
+    }
+
     private final JdbcClient jdbc;
     private final RandomGenerator random;
+    private final Listener listener;
 
     /**
      * @param random source of the backoff jitter; accessed under its own monitor, so a plain {@link java.util.Random}
      *               may be shared
      */
     public AttemptFailures(JdbcClient jdbc, RandomGenerator random) {
+        this(jdbc, random, Listener.NONE);
+    }
+
+    public AttemptFailures(JdbcClient jdbc, RandomGenerator random, Listener listener) {
         this.jdbc = jdbc;
         this.random = random;
+        this.listener = listener;
     }
 
     /**
@@ -67,7 +88,26 @@ public final class AttemptFailures {
      * keeps its task.
      */
     public Outcome record(FailedAttempt attempt, FailureKind kind, String error, boolean onlyIfLeaseExpired) {
-        jdbc.sql(ExecutionSql.LOCK_RUN).param("runId", attempt.runId()).query().listOfRows();
+        // For one lease token the attempt number never changes, so an unlocked read picks the path.
+        Optional<Map<String, Object>> peek = jdbc.sql(ExecutionSql.PEEK_FAILED_ATTEMPT)
+                .param("id", attempt.taskId())
+                .param("leaseToken", attempt.leaseToken())
+                .query().listOfRows().stream().findFirst();
+        if (peek.isEmpty()) {
+            return Outcome.LOST;
+        }
+        int peekedAttempt = ((Number) peek.get().get("attempt")).intValue();
+        int peekedMax = ((Number) peek.get().get("max_attempts")).intValue();
+        String message = storable(error == null || error.isBlank() ? kind.name() : error);
+        if (peekedAttempt < peekedMax) {
+            return scheduleRetry(attempt, kind, message, onlyIfLeaseExpired);
+        }
+        return markDead(attempt, (String) peek.get().get("task_key"), kind, message, onlyIfLeaseExpired);
+    }
+
+    /** Attempts left: only the task row is locked, the run row is not touched. */
+    private Outcome scheduleRetry(FailedAttempt attempt, FailureKind kind, String message,
+            boolean onlyIfLeaseExpired) {
         Optional<Map<String, Object>> row = jdbc.sql(ExecutionSql.LOCK_FAILED_ATTEMPT)
                 .param("id", attempt.taskId())
                 .param("leaseToken", attempt.leaseToken())
@@ -80,23 +120,44 @@ public final class AttemptFailures {
         int maxAttempts = ((Number) row.get().get("max_attempts")).intValue();
         long base = ((Number) row.get().get("backoff_base_ms")).longValue();
         long cap = ((Number) row.get().get("backoff_cap_ms")).longValue();
-        String message = storable(error == null || error.isBlank() ? kind.name() : error);
-
-        if (number < maxAttempts) {
-            long delay;
-            synchronized (random) {
-                delay = Backoff.fullJitterMillis(number, base, cap, random);
-            }
-            jdbc.sql(ExecutionSql.SCHEDULE_RETRY)
-                    .param("id", attempt.taskId())
-                    .param("leaseToken", attempt.leaseToken())
-                    .param("delayMillis", delay)
-                    .param("error", message)
-                    .update();
-            log(attempt.taskId(), number, "WARN", "attempt " + number + " of " + maxAttempts + " failed ("
-                    + kind + "): " + message + "; retry in " + delay + " ms");
-            return new Outcome(Result.RETRY_SCHEDULED, number, maxAttempts, delay);
+        long delay;
+        synchronized (random) {
+            delay = Backoff.fullJitterMillis(number, base, cap, random);
         }
+        jdbc.sql(ExecutionSql.SCHEDULE_RETRY)
+                .param("id", attempt.taskId())
+                .param("leaseToken", attempt.leaseToken())
+                .param("delayMillis", delay)
+                .param("error", message)
+                .update();
+        log(attempt.taskId(), number, "WARN", "attempt " + number + " of " + maxAttempts + " failed ("
+                + kind + "): " + message + "; retry in " + delay + " ms");
+        afterCommit(() -> listener.retryScheduled(kind));
+        return new Outcome(Result.RETRY_SCHEDULED, number, maxAttempts, delay);
+    }
+
+    /**
+     * Last attempt: run row first, then the task and all of its transitive descendants in ascending id, then the
+     * fence is re-checked with a plain read before anything is written.
+     */
+    private Outcome markDead(FailedAttempt attempt, String taskKey, FailureKind kind, String message,
+            boolean onlyIfLeaseExpired) {
+        jdbc.sql(ExecutionSql.LOCK_RUN).param("runId", attempt.runId()).query().listOfRows();
+        jdbc.sql(ExecutionSql.LOCK_TASK_AND_DESCENDANTS)
+                .param("runId", attempt.runId())
+                .param("id", attempt.taskId())
+                .param("taskKey", taskKey)
+                .query().listOfRows();
+        Optional<Map<String, Object>> row = jdbc.sql(ExecutionSql.CHECK_FAILED_ATTEMPT)
+                .param("id", attempt.taskId())
+                .param("leaseToken", attempt.leaseToken())
+                .param("onlyExpired", onlyIfLeaseExpired)
+                .query().listOfRows().stream().findFirst();
+        if (row.isEmpty()) {
+            return Outcome.LOST;
+        }
+        int number = ((Number) row.get().get("attempt")).intValue();
+        int maxAttempts = ((Number) row.get().get("max_attempts")).intValue();
 
         jdbc.sql(ExecutionSql.MARK_DEAD)
                 .param("id", attempt.taskId())
@@ -109,8 +170,6 @@ public final class AttemptFailures {
                 .param("lastError", message)
                 .param("attempts", number)
                 .update();
-        String taskKey = jdbc.sql("SELECT task_key FROM task_instance WHERE id = :id")
-                .param("id", attempt.taskId()).query(String.class).single();
         jdbc.sql(ExecutionSql.MARK_DESCENDANTS_UPSTREAM_FAILED)
                 .param("runId", attempt.runId())
                 .param("taskKey", taskKey)
@@ -119,6 +178,19 @@ public final class AttemptFailures {
         log(attempt.taskId(), number, "ERROR", "attempt " + number + " of " + maxAttempts + " failed (" + kind
                 + "): " + message + "; no attempts left, moved to the dead-letter queue");
         return new Outcome(Result.DEAD, number, maxAttempts, 0);
+    }
+
+    private static void afterCommit(Runnable action) {
+        if (!TransactionSynchronizationManager.isSynchronizationActive()) {
+            action.run();
+            return;
+        }
+        TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+            @Override
+            public void afterCommit() {
+                action.run();
+            }
+        });
     }
 
     private void log(UUID taskId, int attempt, String level, String message) {

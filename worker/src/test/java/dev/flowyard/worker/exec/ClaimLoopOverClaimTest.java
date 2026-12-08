@@ -19,7 +19,7 @@ class ClaimLoopOverClaimTest {
 
     private static ClaimedTask task(int i) {
         return new ClaimedTask(UUID.randomUUID(), UUID.randomUUID(), "t" + i, "h", 1, 3, UUID.randomUUID(), "k" + i,
-                "{}", null, 60_000, 0);
+                "{}", null, 60_000, 0, 0, null);
     }
 
     /** Store that hands out three rows for every claim, whatever the limit, and records everything else. */

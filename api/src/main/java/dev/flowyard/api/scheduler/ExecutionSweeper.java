@@ -1,6 +1,7 @@
 package dev.flowyard.api.scheduler;
 
 import dev.flowyard.common.execution.ExecutionSql;
+import dev.flowyard.common.execution.RunSweep;
 import java.util.List;
 import java.util.UUID;
 import org.slf4j.Logger;
@@ -14,8 +15,9 @@ import org.springframework.transaction.support.TransactionTemplate;
 
 /**
  * Safety net for the worker's completion transaction: re-applies child promotion, upstream-failure propagation
- * and run completion. Every statement is idempotent, and each run is swept under the same run lock the workers
- * take, so the sweep never races a completion.
+ * and run completion ({@link RunSweep}). Every statement is idempotent and each run is swept under the run lock
+ * and the locks of its open tasks, so the sweep and a completion are ordered by the task rows they share. It also
+ * finishes a run whose worker died between committing the last success and its post-commit finish check.
  *
  * <p>Work per pass is bounded: one query finds only the runs that actually have something to repair (see
  * {@link ExecutionSql#SWEEP_CANDIDATE_RUNS}), at most {@code flowyard.scheduler.sweep-batch-size} of them, and only
@@ -31,8 +33,8 @@ public class ExecutionSweeper {
     public record SweepResult(int runs, int promoted, int upstreamFailed, int finished) {
     }
 
-    private final JdbcClient jdbc;
     private final TransactionTemplate tx;
+    private final RunSweep runSweep;
     private final int batchSize;
 
     public ExecutionSweeper(JdbcClient jdbc, TransactionTemplate tx,
@@ -40,8 +42,8 @@ public class ExecutionSweeper {
         if (batchSize < 1) {
             throw new IllegalArgumentException("flowyard.scheduler.sweep-batch-size must be positive");
         }
-        this.jdbc = jdbc;
         this.tx = tx;
+        this.runSweep = new RunSweep(jdbc);
         this.batchSize = batchSize;
     }
 
@@ -61,31 +63,16 @@ public class ExecutionSweeper {
 
     /** Sweeps up to {@code batchSize} runs that need a repair. */
     public SweepResult sweep() {
-        List<UUID> runs = jdbc.sql(ExecutionSql.SWEEP_CANDIDATE_RUNS).param("limit", batchSize)
-                .query(UUID.class).list();
+        List<UUID> runs = runSweep.candidates(batchSize);
         int promoted = 0;
         int upstreamFailed = 0;
         int finished = 0;
         for (UUID runId : runs) {
-            int[] counts = tx.execute(status -> sweepRun(runId));
-            promoted += counts[0];
-            upstreamFailed += counts[1];
-            finished += counts[2];
+            RunSweep.Repairs repairs = tx.execute(status -> runSweep.sweep(runId));
+            promoted += repairs.promoted();
+            upstreamFailed += repairs.upstreamFailed();
+            finished += repairs.finished();
         }
         return new SweepResult(runs.size(), promoted, upstreamFailed, finished);
-    }
-
-    private int[] sweepRun(UUID runId) {
-        jdbc.sql(ExecutionSql.LOCK_RUN).param("runId", runId).query().listOfRows();
-        int upstreamFailed = 0;
-        int level;
-        do {
-            level = jdbc.sql(ExecutionSql.UPSTREAM_FAILED_RUN).param("runId", runId).update();
-            upstreamFailed += level;
-        } while (level > 0);
-        int promoted = jdbc.sql(ExecutionSql.PROMOTE_RUN).param("runId", runId).update();
-        int finished = jdbc.sql(ExecutionSql.FAIL_RUN_IF_DEAD).param("runId", runId).update()
-                + jdbc.sql(ExecutionSql.FINISH_RUN_IF_SUCCEEDED).param("runId", runId).update();
-        return new int[] {promoted, upstreamFailed, finished};
     }
 }

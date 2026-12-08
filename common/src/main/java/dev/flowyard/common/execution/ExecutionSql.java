@@ -14,9 +14,19 @@ package dev.flowyard.common.execution;
  * {@code attempt} never exceeds {@code max_attempts}. A manual requeue from the dead-letter queue resets it to
  * {@code 0}.
  *
- * <p>Lock order: every transaction that changes more than one row of a run first locks the run row
- * ({@link #LOCK_RUN}) and only then task rows. The claim and the lease renewal touch a single task row and never
- * take the run lock, so no cycle can form.
+ * <p>Lock order (ADR 0004):
+ * <ol>
+ *   <li>the run row ({@link #LOCK_RUN}), taken only by the rare multi-row paths: last-attempt failure, cancel,
+ *       dead-letter requeue and the safety sweep;</li>
+ *   <li>task rows of the run, all acquired by one locking statement in ascending {@code id}
+ *       ({@link #LOCK_COMPLETION}, {@link #LOCK_TASK_AND_DESCENDANTS}, {@link #LOCK_OPEN_TASKS}, the cancel's
+ *       lock); later statements of the transaction change only rows locked there or the run row;</li>
+ *   <li>single-row writers (heartbeat, release, retry, log insert, the post-commit finish check) hold nothing
+ *       else while they wait. The claim uses {@code SKIP LOCKED} and never waits.</li>
+ * </ol>
+ * No transaction requests the run row while holding a task row, and none requests a task row with a lower id than
+ * one it holds, so no wait cycle can form. The success path takes no run lock at all. The argument relies on READ
+ * COMMITTED (every statement takes a new snapshot), see {@link IsolationGuard}.
  */
 public final class ExecutionSql {
 
@@ -28,7 +38,9 @@ public final class ExecutionSql {
      * claimers skip each other's rows instead of blocking or double-delivering; each claimed row gets a fresh lease
      * token. The candidates are picked in a {@code MATERIALIZED} CTE, which PostgreSQL evaluates exactly once, so the
      * {@code LIMIT} holds whatever plan is chosen (an {@code IN (subquery)} may be re-scanned by a semi-join and
-     * claim more rows than asked for). Parameters: {@code workerId}, {@code leaseMillis}, {@code limit}.
+     * claim more rows than asked for). {@code queue_wait_millis} is how long the task was claimable before this
+     * claim ({@code now() - available_at}); {@code trace_parent} the trace context stored at run creation.
+     * Parameters: {@code workerId}, {@code leaseMillis}, {@code limit}.
      */
     public static final String CLAIM = """
             WITH candidates AS MATERIALIZED (
@@ -49,13 +61,58 @@ public final class ExecutionSql {
             RETURNING t.id, t.run_id, t.task_key, t.handler, t.attempt, t.max_attempts, t.lease_token,
                       t.idempotency_key, t.input::text AS input, t.timeout_ms AS timeout_millis,
                       (SELECT r.params::text FROM run r WHERE r.id = t.run_id) AS params,
-                      t.release_count AS releases""";
+                      t.release_count AS releases,
+                      GREATEST(0, (EXTRACT(EPOCH FROM (now() - t.available_at)) * 1000)::bigint)
+                          AS queue_wait_millis,
+                      t.trace_parent""";
 
     /**
-     * Serializes completions of one run, so two parents finishing concurrently cannot both miss the promotion of
-     * their shared child. Parameter: {@code runId}.
+     * Locks the run row. Taken first by the rare multi-row paths (last-attempt failure, cancel, requeue, sweep),
+     * never by a successful completion. Parameter: {@code runId}.
      */
     public static final String LOCK_RUN = "SELECT id FROM run WHERE id = :runId FOR NO KEY UPDATE";
+
+    /**
+     * First statement of a successful completion: locks the task's own row and all of its direct children (in any
+     * state) in ascending id, in one statement. Co-parents of one child serialize on the child's row, so the last
+     * of them to obtain it sees every other parent's committed success in {@link #PROMOTE_CHILDREN}, which must
+     * stay a separate statement issued after this one (its snapshot has to postdate the child locks). Returns one
+     * row per locked task, so more than one row means the task has children. The edges must be committed with
+     * the run (run creation is one transaction): a completion that saw no edge would lock no child.
+     * Parameters: {@code runId}, {@code id}, {@code taskKey}.
+     */
+    public static final String LOCK_COMPLETION = """
+            SELECT id FROM task_instance
+            WHERE run_id = :runId
+              AND (id = :id OR task_key IN (SELECT e.child_key FROM task_edge e
+                                            WHERE e.run_id = :runId AND e.parent_key = :taskKey))
+            ORDER BY id
+            FOR NO KEY UPDATE""";
+
+    /**
+     * Locks a task and all of its transitive descendants in ascending id, in one statement (last-attempt failure,
+     * after {@link #LOCK_RUN}). Parameters: {@code runId}, {@code id}, {@code taskKey}.
+     */
+    public static final String LOCK_TASK_AND_DESCENDANTS = """
+            WITH RECURSIVE descendants(task_key) AS (
+                SELECT e.child_key FROM task_edge e WHERE e.run_id = :runId AND e.parent_key = :taskKey
+                UNION
+                SELECT e.child_key FROM task_edge e JOIN descendants d ON e.parent_key = d.task_key
+                WHERE e.run_id = :runId)
+            SELECT id FROM task_instance
+            WHERE run_id = :runId AND (id = :id OR task_key IN (SELECT task_key FROM descendants))
+            ORDER BY id
+            FOR NO KEY UPDATE""";
+
+    /**
+     * Locks every task of a run that has not succeeded, in ascending id (requeue and sweep, after
+     * {@link #LOCK_RUN}). Served by the partial index {@code ix_task_instance_open}. Parameter: {@code runId}.
+     */
+    public static final String LOCK_OPEN_TASKS = """
+            SELECT id FROM task_instance
+            WHERE run_id = :runId AND state <> 'SUCCEEDED'
+            ORDER BY id
+            FOR NO KEY UPDATE""";
 
     /** Fenced success. Parameters: {@code id}, {@code leaseToken}, {@code output} (JSON text or null). */
     public static final String COMPLETE_SUCCEEDED = """
@@ -111,13 +168,19 @@ public final class ExecutionSql {
      * Hands back tasks a worker claimed without knowing it: the claim committed but its reply was lost (connection
      * reset, socket timeout). Every RUNNING task leased to {@code :workerId} that is not in {@code :held} (a
      * PostgreSQL uuid array literal of the tasks the worker is running) goes back to READY with the attempt taken
-     * back; the handler never started. Parameters: {@code workerId}, {@code held}.
+     * back; the handler never started. The rows are locked first, in ascending id like every other multi-row
+     * write, by a materialized CTE. Parameters: {@code workerId}, {@code held}.
      */
     public static final String RELEASE_UNKNOWN_CLAIMS = """
+            WITH stale AS MATERIALIZED (
+                SELECT id FROM task_instance
+                WHERE worker_id = :workerId AND state = 'RUNNING' AND NOT (id = ANY (CAST(:held AS uuid[])))
+                ORDER BY id
+                FOR NO KEY UPDATE)
             UPDATE task_instance
             SET state = 'READY', available_at = now(), lease_until = NULL, lease_token = NULL, worker_id = NULL,
                 attempt = GREATEST(attempt - 1, 0), updated_at = now()
-            WHERE worker_id = :workerId AND state = 'RUNNING' AND NOT (id = ANY (CAST(:held AS uuid[])))""";
+            WHERE id IN (SELECT id FROM stale) AND worker_id = :workerId AND state = 'RUNNING'""";
 
     /**
      * Promotes the PENDING children of one task whose parents have all SUCCEEDED. Parameters: {@code runId},
@@ -149,7 +212,13 @@ public final class ExecutionSql {
             WHERE t.run_id = :runId AND t.state IN ('PENDING', 'READY')
               AND t.task_key IN (SELECT task_key FROM descendants)""";
 
-    /** Marks a RUNNING run SUCCEEDED once every task has SUCCEEDED. Parameter: {@code runId}. */
+    /**
+     * Marks a RUNNING run SUCCEEDED once every task has SUCCEEDED. Issued by the worker in its own autocommit
+     * statement after a completion has committed (never inside the completion transaction, where two last
+     * finishers would each still see the other RUNNING), by the sweep, and by a cancel arriving in the gap. Two
+     * concurrent checks may both match; the second waits on the run row, re-checks {@code state = 'RUNNING'} and
+     * skips. Parameter: {@code runId}.
+     */
     public static final String FINISH_RUN_IF_SUCCEEDED = """
             UPDATE run r
             SET state = 'SUCCEEDED', finished_at = now()
@@ -187,7 +256,26 @@ public final class ExecutionSql {
             SELECT count(*) FROM task_instance
             WHERE worker_id = :workerId AND state = 'RUNNING' AND lease_until > now()""";
 
-    // ---- Failed attempts: retry with backoff or dead-letter (AttemptFailures), run under LOCK_RUN. ----
+    // ---- Failed attempts: retry with backoff or dead-letter (AttemptFailures). ----
+
+    /**
+     * Unlocked, fenced read of a failed attempt's counters; for one lease token they never change, so it decides
+     * between the retry path (task row only) and the last-attempt path (run lock first). No row: the lease is gone.
+     * Parameters: {@code id}, {@code leaseToken}.
+     */
+    public static final String PEEK_FAILED_ATTEMPT = """
+            SELECT task_key, attempt, max_attempts FROM task_instance
+            WHERE id = :id AND lease_token = :leaseToken AND state = 'RUNNING'""";
+
+    /**
+     * Plain re-read of the fence after the last-attempt path locked the task (and its descendants): no row when the
+     * lease was lost meanwhile or, with {@code onlyExpired}, renewed. Parameters: {@code id}, {@code leaseToken},
+     * {@code onlyExpired}.
+     */
+    public static final String CHECK_FAILED_ATTEMPT = """
+            SELECT attempt, max_attempts FROM task_instance
+            WHERE id = :id AND lease_token = :leaseToken AND state = 'RUNNING'
+              AND (NOT CAST(:onlyExpired AS boolean) OR lease_until < now())""";
 
     /**
      * Locks the running task whose attempt failed and reads its retry policy. Returns no row when the lease is
@@ -232,7 +320,7 @@ public final class ExecutionSql {
 
     /**
      * Running tasks whose lease has expired, oldest first. Read without locks: each one is then re-checked under
-     * the run lock by {@link #LOCK_FAILED_ATTEMPT} with {@code onlyExpired}. Parameter: {@code limit}.
+     * lock by {@link AttemptFailures#record} with {@code onlyExpired}. Parameter: {@code limit}.
      */
     public static final String EXPIRED_LEASES = """
             SELECT id, run_id, lease_token, worker_id, attempt
@@ -241,7 +329,7 @@ public final class ExecutionSql {
             ORDER BY lease_until
             LIMIT :limit""";
 
-    // ---- Dead-letter requeue (DeadLetters), run under LOCK_RUN. ----
+    // ---- Dead-letter requeue (DeadLetters), run under LOCK_RUN and LOCK_OPEN_TASKS. ----
 
     /** Run of a task. Parameter: {@code taskId}. */
     public static final String TASK_RUN = """
@@ -291,7 +379,8 @@ public final class ExecutionSql {
             WHERE r.id = :runId AND r.state = 'FAILED'
               AND NOT EXISTS (SELECT 1 FROM task_instance t WHERE t.run_id = r.id AND t.state = 'DEAD')""";
 
-    // ---- Safety sweep: idempotent per-run versions of the rules above, run under LOCK_RUN. ----
+    // ---- Safety sweep (RunSweep): idempotent per-run versions of the rules above, run under LOCK_RUN and
+    // LOCK_OPEN_TASKS. ----
 
     /**
      * Runs the sweep has something to repair in, at most {@code :limit}: runs with a PENDING task that can be
