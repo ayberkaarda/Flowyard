@@ -1,7 +1,7 @@
 import { countTasks } from '../api/normalize';
-import type { LogLine, Page, RunDetail, RunSummary, RunTask } from '../api/types';
+import type { LogLine, Page, RunDetail, RunEdge, RunFanOut, RunSummary, RunTask } from '../api/types';
 import { isTerminalRunState } from '../domain/taskState';
-import type { RunStateChanged, TaskLeaseRenewed, TaskLog, TaskStateChanged } from './eventTypes';
+import type { RunGraphExtended, RunStateChanged, TaskLeaseRenewed, TaskLog, TaskStateChanged } from './eventTypes';
 
 /**
  * Pure functions that fold live events into cached API snapshots. Each returns the input
@@ -23,6 +23,11 @@ function replaceTask(run: RunDetail, index: number, task: RunTask): RunDetail {
   const tasks = run.tasks.slice();
   tasks[index] = task;
   return { ...run, tasks, taskCounts: countTasks(tasks) };
+}
+
+/** True when the run holds the task an event names (by id, or by key when the event has no id). */
+export function hasTask(run: RunDetail, taskId: string, taskKey: string): boolean {
+  return findTask(run, taskId, taskKey) >= 0;
 }
 
 /** Applies task.state_changed. Events older than what the snapshot already shows are ignored. */
@@ -74,6 +79,120 @@ export function applyRunStateChanged(run: RunDetail, event: RunStateChanged): Ru
   };
 }
 
+const edgeId = (parent: string, child: string) => `${parent}\u0000${child}`;
+
+/**
+ * Puts a fan-out's children where the contract keeps them: next to siblings already present
+ * (all of them re-sorted by index), else just before the first join, else at the end.
+ */
+function insertChildren(tasks: readonly RunTask[], children: readonly RunTask[], fanOut: string, joins: readonly string[]): RunTask[] {
+  if (children.length === 0) return tasks.slice();
+  const isSibling = (t: RunTask) => t.fanOut?.key === fanOut;
+  const firstSibling = tasks.findIndex(isSibling);
+  if (firstSibling >= 0) {
+    const siblings = [...tasks.filter(isSibling), ...children].sort((a, b) => (a.fanOut?.index ?? 0) - (b.fanOut?.index ?? 0));
+    const rest = tasks.filter((t) => !isSibling(t));
+    const at = tasks.slice(0, firstSibling).filter((t) => !isSibling(t)).length;
+    return [...rest.slice(0, at), ...siblings, ...rest.slice(at)];
+  }
+  const sorted = [...children].sort((a, b) => (a.fanOut?.index ?? 0) - (b.fanOut?.index ?? 0));
+  const joinAt = tasks.findIndex((t) => joins.includes(t.key));
+  const at = joinAt >= 0 ? joinAt : tasks.length;
+  return [...tasks.slice(0, at), ...sorted, ...tasks.slice(at)];
+}
+
+/**
+ * Adds materialised children, their implied edges and the expanded fan-out entry to a run.
+ * Children and edges already present are left alone, so applying the same expansion twice, or
+ * after a snapshot that already holds it, returns the run unchanged (same reference).
+ */
+function addExpansion(run: RunDetail, entry: RunFanOut, children: readonly RunTask[], edges: readonly RunEdge[]): RunDetail {
+  const ids = new Set(run.tasks.map((t) => t.id));
+  const keys = new Set(run.tasks.map((t) => t.key));
+  const fresh = children.filter((t) => !ids.has(t.id) && !keys.has(t.key));
+  const known = new Set(run.edges.map((e) => edgeId(e.parent, e.child)));
+  const newEdges: RunEdge[] = [];
+  for (const edge of edges) {
+    const id = edgeId(edge.parent, edge.child);
+    if (known.has(id)) continue;
+    known.add(id);
+    newEdges.push(edge);
+  }
+  const index = run.fanOuts.findIndex((f) => f.key === entry.key);
+  const current = run.fanOuts[index];
+  let fanOuts = run.fanOuts;
+  if (!current) {
+    fanOuts = [...run.fanOuts, entry];
+  } else if (!current.expanded || current.count !== entry.count) {
+    fanOuts = run.fanOuts.slice();
+    fanOuts[index] = { ...current, expanded: true, count: entry.count };
+  }
+  if (fresh.length === 0 && newEdges.length === 0 && fanOuts === run.fanOuts) return run;
+  const joins = current?.joins ?? entry.joins;
+  const tasks = fresh.length > 0 ? insertChildren(run.tasks, fresh, entry.key, joins) : run.tasks;
+  return {
+    ...run,
+    tasks,
+    edges: newEdges.length > 0 ? [...run.edges, ...newEdges] : run.edges,
+    fanOuts,
+    taskCounts: fresh.length > 0 ? countTasks(tasks) : run.taskCounts,
+  };
+}
+
+/** The tasks a run.graph_extended event creates, exactly as the contract describes them. */
+export function childrenOf(event: RunGraphExtended): RunTask[] {
+  const ts = event.ts || null;
+  return event.tasks.map((t) => ({
+    id: t.id,
+    key: t.key,
+    handler: event.handler,
+    state: 'READY',
+    attempt: 0,
+    maxAttempts: event.maxAttempts,
+    workerId: null,
+    leaseUntil: null,
+    availableAt: ts,
+    error: null,
+    idempotencyKey: t.idempotencyKey,
+    createdAt: ts,
+    updatedAt: ts,
+    startedAt: null,
+    finishedAt: null,
+    leaseRenewedAt: null,
+    fanOut: { key: event.fanOut, index: t.index },
+  }));
+}
+
+/**
+ * Applies run.graph_extended: appends the children that are not present yet, the edges
+ * source -> child and child -> each join, and marks the fan-out expanded with its count.
+ * Idempotent: a second copy, or one arriving after a snapshot that holds the children, is a no-op.
+ */
+export function applyGraphExtended(run: RunDetail, event: RunGraphExtended): RunDetail {
+  if (run.id !== event.runId) return run;
+  const existing = run.fanOuts.find((f) => f.key === event.fanOut);
+  const joins = existing?.joins.length ? existing.joins : event.joins;
+  const entry: RunFanOut = existing
+    ? { ...existing, expanded: true, count: event.count }
+    : {
+        key: event.fanOut,
+        from: event.source,
+        path: '$',
+        handler: event.handler,
+        maxAttempts: event.maxAttempts,
+        maxItems: event.count,
+        joins,
+        expanded: true,
+        count: event.count,
+      };
+  const edges: RunEdge[] = [];
+  for (const t of event.tasks) {
+    edges.push({ parent: event.source, child: t.key, fanOut: null });
+    for (const join of joins) edges.push({ parent: t.key, child: join, fanOut: null });
+  }
+  return addExpansion(run, entry, childrenOf(event), edges);
+}
+
 /**
  * Where a task is in its life, as a number that only grows while the engine drives it:
  * READY before attempt n+1 is 2n, RUNNING attempt n is 2n-1, and an attempt's end (success,
@@ -117,7 +236,19 @@ export function mergeRunSnapshot(previous: RunDetail | undefined, fresh: RunDeta
       tasks.push(sameAttempt ? { ...task, leaseRenewedAt: cached.leaseRenewedAt } : task);
     }
   }
-  return { ...fresh, tasks, taskCounts: countTasks(tasks) };
+  let merged: RunDetail = { ...fresh, tasks, taskCounts: countTasks(tasks) };
+  // An expansion never goes away (a source that materialised cannot run again), so a snapshot
+  // read just before it keeps the children the stream already delivered.
+  for (const kept of previous.fanOuts) {
+    if (!kept.expanded) continue;
+    const now = merged.fanOuts.find((f) => f.key === kept.key);
+    if (now?.expanded) continue;
+    const children = previous.tasks.filter((t) => t.fanOut?.key === kept.key);
+    const childKeys = new Set(children.map((t) => t.key));
+    const edges = previous.edges.filter((e) => e.fanOut === null && (childKeys.has(e.parent) || childKeys.has(e.child)));
+    merged = addExpansion(merged, now ? { ...now, expanded: true, count: kept.count } : kept, children, edges);
+  }
+  return merged;
 }
 
 /** Moves one task between state buckets in the runs list. Returns `known: false` for unseen runs. */
@@ -143,6 +274,15 @@ export function applyTaskStateToList(
   const items = page.items.slice();
   items[index] = { ...run, taskCounts };
   return { page: { ...page, items }, known: true };
+}
+
+/**
+ * A fan-out adds rows to a run, but the list cannot tell whether its counts were read before
+ * or after the commit that added them, so it never adds them itself: a listed run is read again.
+ * The page is returned unchanged; `refetch` says whether it holds the run.
+ */
+export function applyGraphExtendedToList(page: Page<RunSummary>, event: RunGraphExtended): { page: Page<RunSummary>; refetch: boolean } {
+  return { page, refetch: page.items.some((r) => r.id === event.runId) };
 }
 
 export function applyRunStateToList(

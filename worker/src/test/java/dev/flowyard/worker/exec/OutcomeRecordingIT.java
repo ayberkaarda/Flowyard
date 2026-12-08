@@ -43,11 +43,11 @@ class OutcomeRecordingIT extends ExecutionIT {
         }
 
         @Override
-        public boolean succeed(ClaimedTask task, String outputJson) {
+        public boolean succeed(ClaimedTask task, String outputJson, List<FanOutPlanner.Plan> plans) {
             if (failSucceed) {
                 throw down();
             }
-            return super.succeed(task, outputJson);
+            return super.succeed(task, outputJson, plans);
         }
 
         @Override

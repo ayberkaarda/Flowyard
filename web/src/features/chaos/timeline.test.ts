@@ -27,6 +27,7 @@ function task(over: Partial<RunTask>): RunTask {
     startedAt: at(-10),
     finishedAt: null,
     leaseRenewedAt: at(-4),
+    fanOut: null,
     ...over,
   };
 }
@@ -42,6 +43,7 @@ function run(tasks: RunTask[], over: Partial<RunDetail> = {}): RunDetail {
     taskCounts: {},
     tasks,
     edges: [],
+    fanOuts: [],
     ...over,
   };
 }

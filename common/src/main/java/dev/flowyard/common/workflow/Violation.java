@@ -19,6 +19,8 @@ public record Violation(Code code, String path, String message) {
         UNKNOWN_HANDLER,
         MISSING_DEPENDENCY,
         SELF_DEPENDENCY,
-        CYCLE
+        CYCLE,
+        /** A fan-out takes its items from another fan-out (ADR 0006). */
+        NESTED_FAN_OUT
     }
 }

@@ -4,16 +4,31 @@ import { keys } from '../api/queries';
 import type { LogLine, Page, RunDetail, RunSummary } from '../api/types';
 import { recordRunEvent, recordStreamInjection } from '../features/chaos/journal';
 import { cachedRuns, updateJournal } from '../features/chaos/journalStore';
-import type { FlowEvent } from './eventTypes';
+import type { FlowEvent, TaskStateChanged } from './eventTypes';
 import {
+  applyGraphExtended,
+  applyGraphExtendedToList,
   applyLeaseRenewed,
   applyRunStateChanged,
   applyRunStateToList,
   applyTaskStateChanged,
   applyTaskStateToList,
+  hasTask,
   logLineFromEvent,
   mergeLogLines,
 } from './merge';
+
+/** Runs with at least this many tasks get their live updates folded in once per animation frame. */
+export const LARGE_RUN_TASKS = 200;
+/** State changes kept per run for tasks the cache does not hold yet (children before their expansion). */
+const MAX_ORPHANS = 2000;
+
+type RunUpdate = (run: RunDetail) => RunDetail;
+
+const nextFrame = (fn: () => void): void => {
+  if (typeof requestAnimationFrame === 'function') requestAnimationFrame(fn);
+  else setTimeout(fn, 16);
+};
 
 /**
  * Routes live events into the React Query cache. Only caches that already exist are touched;
@@ -40,6 +55,59 @@ export function createDispatcher(client: QueryClient) {
     if (seen.unknown) refetchLists();
   };
 
+  // A task.state_changed for a task the cached run does not hold (a snapshot read just before a
+  // fan-out expanded, its event missed) is kept for when the expansion arrives, and the run is
+  // read again once, a moment later, in case it never does.
+  const orphans = new Map<string, TaskStateChanged[]>();
+  const runRefetch = new Map<string, ReturnType<typeof setTimeout>>();
+  const refetchRun = (runId: string) => {
+    if (runRefetch.has(runId)) return;
+    runRefetch.set(
+      runId,
+      setTimeout(() => {
+        runRefetch.delete(runId);
+        orphans.delete(runId);
+        void client.invalidateQueries({ queryKey: keys.run(runId) });
+      }, 300),
+    );
+  };
+  const keepOrphan = (event: TaskStateChanged) => {
+    const list = orphans.get(event.runId) ?? [];
+    if (list.length < MAX_ORPHANS) list.push(event);
+    orphans.set(event.runId, list);
+    refetchRun(event.runId);
+  };
+
+  // Updates of a large run are queued and applied together once per frame; small runs apply at once.
+  const queued = new Map<string, RunUpdate[]>();
+  let frameScheduled = false;
+  const flush = () => {
+    frameScheduled = false;
+    const batches = [...queued.entries()];
+    queued.clear();
+    for (const [runId, updates] of batches) {
+      client.setQueryData<RunDetail>(keys.run(runId), (run) => run && updates.reduce((r, update) => update(r), run));
+    }
+  };
+  const updateRun = (runId: string, update: RunUpdate) => {
+    const waiting = queued.get(runId);
+    if (waiting) {
+      waiting.push(update);
+      return;
+    }
+    const cached = client.getQueryData<RunDetail>(keys.run(runId));
+    if (!cached) return;
+    if (cached.tasks.length < LARGE_RUN_TASKS) {
+      client.setQueryData<RunDetail>(keys.run(runId), (run) => run && update(run));
+      return;
+    }
+    queued.set(runId, [update]);
+    if (!frameScheduled) {
+      frameScheduled = true;
+      nextFrame(flush);
+    }
+  };
+
   const dispatch = (event: FlowEvent) => {
     // The chaos timeline keeps its own copy of what happened after an injection, before the
     // caches below move on (the task a killed worker held must be read as it was).
@@ -48,10 +116,18 @@ export function createDispatcher(client: QueryClient) {
       void client.invalidateQueries({ queryKey: chaosKeys.status });
       return;
     }
-    if (event.type !== 'task.log') updateJournal(client, (journal) => recordRunEvent(journal, event, Date.now()));
+    if (event.type !== 'task.log' && event.type !== 'run.graph_extended') {
+      updateJournal(client, (journal) => recordRunEvent(journal, event, Date.now()));
+    }
     switch (event.type) {
       case 'task.state_changed': {
-        client.setQueryData<RunDetail>(keys.run(event.runId), (run) => run && applyTaskStateChanged(run, event));
+        updateRun(event.runId, (run) => {
+          if (!hasTask(run, event.taskId, event.taskKey)) {
+            keepOrphan(event);
+            return run;
+          }
+          return applyTaskStateChanged(run, event);
+        });
         updateLists((page) => applyTaskStateToList(page, event));
         if (event.state === 'DEAD' || event.previousState === 'DEAD') {
           void client.invalidateQueries({ queryKey: keys.dlq });
@@ -62,7 +138,24 @@ export function createDispatcher(client: QueryClient) {
         break;
       }
       case 'task.lease_renewed':
-        client.setQueryData<RunDetail>(keys.run(event.runId), (run) => run && applyLeaseRenewed(run, event));
+        updateRun(event.runId, (run) => applyLeaseRenewed(run, event));
+        break;
+      case 'run.graph_extended':
+        updateRun(event.runId, (run) => {
+          let next = applyGraphExtended(run, event);
+          const waiting = orphans.get(event.runId);
+          if (waiting) {
+            const left = waiting.filter((e) => !hasTask(next, e.taskId, e.taskKey));
+            for (const e of waiting) if (hasTask(next, e.taskId, e.taskKey)) next = applyTaskStateChanged(next, e);
+            if (left.length > 0) orphans.set(event.runId, left);
+            else orphans.delete(event.runId);
+          }
+          return next;
+        });
+        // Counts of a listed run are read again rather than guessed (see applyGraphExtendedToList).
+        if (client.getQueriesData<Page<RunSummary>>({ queryKey: keys.runsAll }).some(([, page]) => page && applyGraphExtendedToList(page, event).refetch)) {
+          refetchLists();
+        }
         break;
       case 'task.log':
         client.setQueryData<LogLine[]>(keys.taskLogs(event.taskId), (lines) =>
@@ -70,7 +163,7 @@ export function createDispatcher(client: QueryClient) {
         );
         break;
       case 'run.state_changed':
-        client.setQueryData<RunDetail>(keys.run(event.runId), (run) => run && applyRunStateChanged(run, event));
+        updateRun(event.runId, (run) => applyRunStateChanged(run, event));
         updateLists((page) => applyRunStateToList(page, event));
         break;
     }
@@ -78,6 +171,8 @@ export function createDispatcher(client: QueryClient) {
 
   /** After a (re)connect: anything may have happened while the stream was down. */
   const resync = (runId: string | null) => {
+    flush();
+    orphans.clear();
     void client.invalidateQueries({ queryKey: keys.runsAll });
     void client.invalidateQueries({ queryKey: keys.dlq });
     if (runId) void client.invalidateQueries({ queryKey: keys.run(runId) });
@@ -87,6 +182,10 @@ export function createDispatcher(client: QueryClient) {
 
   const dispose = () => {
     if (listRefetch) clearTimeout(listRefetch);
+    for (const timer of runRefetch.values()) clearTimeout(timer);
+    runRefetch.clear();
+    orphans.clear();
+    queued.clear();
   };
 
   return { dispatch, resync, dispose };

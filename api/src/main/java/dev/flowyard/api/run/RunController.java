@@ -2,7 +2,6 @@ package dev.flowyard.api.run;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import dev.flowyard.api.observability.Tracing;
-import dev.flowyard.api.run.RunRepository.EdgeRow;
 import dev.flowyard.api.run.RunRepository.RunRow;
 import dev.flowyard.api.run.RunRepository.RunSummaryRow;
 import dev.flowyard.api.run.RunRepository.TaskRow;
@@ -35,22 +34,33 @@ class RunController {
     record WorkflowRef(UUID id, String name, int version) {
     }
 
+    /** A fan-out child's fan-out key and item position (ADR 0006). */
+    record FanOutRef(String key, int index) {
+    }
+
     /**
      * {@code key} and {@code taskKey} carry the same value ({@code taskKey} matches the event payloads). Input and
      * output are not part of the run payload (they can be large); {@code GET /tasks/{id}} serves them.
+     * {@code fanOut} is null for a task of the definition and {@code {key, index}} for a fan-out child.
      */
     record TaskResponse(UUID id, String key, String taskKey, String handler, String state, int attempt,
             int maxAttempts, OffsetDateTime availableAt, OffsetDateTime leaseUntil, String workerId,
             String idempotencyKey, boolean hasOutput, String error, OffsetDateTime createdAt,
-            OffsetDateTime updatedAt, OffsetDateTime startedAt, OffsetDateTime finishedAt) {
+            OffsetDateTime updatedAt, OffsetDateTime startedAt, OffsetDateTime finishedAt, FanOutRef fanOut) {
     }
 
-    record EdgeResponse(String parent, String child) {
+    /** {@code fanOut}: the fan-out key on a structural edge ({@code from -> join}), otherwise null. */
+    record EdgeResponse(String parent, String child, String fanOut) {
+    }
+
+    /** One fan-out of the definition; {@code count} is null until {@code expanded}. */
+    record FanOutResponse(String key, String from, String path, String handler, int maxAttempts, int maxItems,
+            List<String> joins, boolean expanded, Integer count) {
     }
 
     record RunResponse(UUID id, WorkflowRef workflow, String state, JsonNode params, OffsetDateTime createdAt,
             OffsetDateTime finishedAt, Map<String, Integer> taskCounts, List<TaskResponse> tasks,
-            List<EdgeResponse> edges) {
+            List<EdgeResponse> edges, List<FanOutResponse> fanOuts) {
     }
 
     record RunSummary(UUID id, String workflowName, int workflowVersion, String state, OffsetDateTime createdAt,
@@ -115,16 +125,21 @@ class RunController {
         List<TaskResponse> tasks = graph.tasks().stream().map(this::toTask).toList();
         tasks.forEach(t -> counts.merge(t.state(), 1, Integer::sum));
         List<EdgeResponse> edges = graph.edges().stream()
-                .map((EdgeRow e) -> new EdgeResponse(e.parentKey(), e.childKey()))
+                .map(e -> new EdgeResponse(e.parentKey(), e.childKey(), e.fanOut()))
+                .toList();
+        List<FanOutResponse> fanOuts = graph.fanOuts().stream()
+                .map(f -> new FanOutResponse(f.key(), f.from(), f.path(), f.handler(), f.maxAttempts(),
+                        f.maxItems(), f.joins(), f.expanded(), f.count()))
                 .toList();
         return new RunResponse(run.id(), new WorkflowRef(run.workflowDefId(), run.workflowName(),
                 run.workflowVersion()), run.state(), json.tree(run.params()), run.createdAt(), run.finishedAt(),
-                counts, tasks, edges);
+                counts, tasks, edges, fanOuts);
     }
 
     private TaskResponse toTask(TaskRow t) {
         return new TaskResponse(t.id(), t.taskKey(), t.taskKey(), t.handler(), t.state(), t.attempt(),
                 t.maxAttempts(), t.availableAt(), t.leaseUntil(), t.workerId(), t.idempotencyKey(),
-                t.hasOutput(), t.error(), t.createdAt(), t.updatedAt(), t.startedAt(), t.finishedAt());
+                t.hasOutput(), t.error(), t.createdAt(), t.updatedAt(), t.startedAt(), t.finishedAt(),
+                t.fanOutKey() == null ? null : new FanOutRef(t.fanOutKey(), t.fanOutIndex()));
     }
 }

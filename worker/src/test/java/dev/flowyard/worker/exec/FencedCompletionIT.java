@@ -26,7 +26,7 @@ class FencedCompletionIT extends ExecutionIT {
     private static ClaimedTask withToken(ClaimedTask task, UUID token) {
         return new ClaimedTask(task.id(), task.runId(), task.taskKey(), task.handler(), task.attempt(),
                 task.maxAttempts(), token, task.idempotencyKey(), task.input(), task.params(), task.timeoutMillis(),
-                task.releases(), task.queueWaitMillis(), task.traceParent());
+                task.releases(), task.queueWaitMillis(), task.traceParent(), task.fanOut(), task.fanIn());
     }
 
     @Test

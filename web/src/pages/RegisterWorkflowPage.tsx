@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState } from 'react';
+import { Fragment, useMemo, useRef, useState } from 'react';
 import { Link, useNavigate } from 'react-router';
 import { ApiError } from '../api/client';
 import { describeError } from '../api/errors';
@@ -8,7 +8,7 @@ import { formatDefinition } from '../components/json';
 import { useToast } from '../components/toastContext';
 import { StateChip } from '../components/ui';
 import { CycleFigure } from '../features/register/CycleFigure';
-import { badLines, headlineFor, jsonErrorLine, parseCycle } from '../features/register/violations';
+import { badLines, fanOutHint, headlineFor, jsonErrorLine, parseCycle } from '../features/register/violations';
 
 const SAMPLE = `{
   "name": "hello-flow",
@@ -91,10 +91,16 @@ function Guidance() {
         <dt>Handlers</dt>
         <dd>
           <span className="mono">echo</span>, <span className="mono">sleep</span>, <span className="mono">http.call</span>,{' '}
-          <span className="mono">fail.randomly</span>
+          <span className="mono">fail.randomly</span>, <span className="mono">collect</span>
         </dd>
         <dt>dependsOn</dt>
         <dd>names other tasks; no task may depend on itself, directly or around a loop</dd>
+        <dt>fanOut</dt>
+        <dd>
+          <span className="mono">{'{ "from": "list", "path": "$.items" }'}</span> runs the task once per item of another task's output;{' '}
+          <span className="mono">{'${item.name}'}</span> and <span className="mono">{'${index}'}</span> fill its input. Tasks that list it in
+          dependsOn wait for every item.
+        </dd>
         <dt>Retries</dt>
         <dd>
           <span className="mono">maxAttempts</span>, <span className="mono">backoffMillis</span>, <span className="mono">timeoutMillis</span> are
@@ -128,14 +134,24 @@ function RejectionPanel({ rejection }: { rejection: Rejection }) {
         <div style={{ flex: '1 1 200px', minWidth: 0, display: 'flex', flexDirection: 'column', gap: 10 }}>
           <span className="label">{violations.length > 1 ? `${violations.length} violations` : 'Violation'}</span>
           {violations.length > 0 ? (
-            violations.map((v, i) => (
-              <pre key={i} className="err" data-testid="violation">
-                {v.code}
-                {v.path ? ` · ${v.path}` : ''}
-                {'\n'}
-                {v.message}
-              </pre>
-            ))
+            violations.map((v, i) => {
+              const hint = fanOutHint(v);
+              return (
+                <Fragment key={i}>
+                  <pre className="err" data-testid="violation">
+                    {v.code}
+                    {v.path ? ` · ${v.path}` : ''}
+                    {'\n'}
+                    {v.message}
+                  </pre>
+                  {hint && (
+                    <p className="vhint" data-testid="violation-hint">
+                      {hint}
+                    </p>
+                  )}
+                </Fragment>
+              );
+            })
           ) : (
             <pre className="err">{problem?.detail ?? problem?.title ?? 'The API rejected the definition.'}</pre>
           )}

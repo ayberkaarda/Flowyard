@@ -733,6 +733,14 @@ a.btn:hover {
   position: relative;
 }
 
+/* React Flow turns pointer events off on nodes it does not handle itself; the stops are ours. */
+.metro .gn,
+.metro .grp,
+.metro .md,
+.metro .grp__close {
+  pointer-events: auto;
+}
+
 .gn {
   position: relative;
   padding: 0;
@@ -854,6 +862,397 @@ a.btn:hover {
 .medge--active {
   stroke: var(--fy-st-running);
   stroke-width: var(--fy-edge-active);
+}
+
+/* ---------- Fan-out: placeholder, group card, dot matrix ---------- */
+
+.metro {
+  --fy-matrix-cell: 16px;
+}
+
+.ph {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 50%;
+  background: var(--fy-surface);
+  color: var(--fy-ink-2);
+  border: 2px dashed var(--fy-st-pending-ring);
+}
+
+/* A second ring behind the stop: the children it stands for. */
+.ph--ghost {
+  transform: translate(6px, -6px);
+  border-color: var(--fy-line-strong);
+}
+
+.ph--blocked {
+  color: var(--fy-st-upstream-ink);
+  border-color: var(--fy-st-upstream);
+}
+
+.ph--ghost.ph--blocked {
+  border-color: var(--fy-upstream-hatch-b);
+  opacity: .6;
+}
+
+.ph--empty {
+  border: 3px solid var(--fy-surface);
+  background: var(--fy-st-succeeded);
+  color: var(--fy-on-disc);
+  box-shadow: var(--fy-disc-shadow);
+}
+
+.gl.s-upstream i {
+  color: var(--st-ink);
+  font-weight: 600;
+}
+
+.grp {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 14px;
+  margin: 0;
+  border-radius: 14px;
+  background: var(--fy-surface);
+  border: 1px solid var(--fy-line-strong);
+  color: var(--fy-ink);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  box-shadow: var(--fy-disc-shadow);
+  overflow: hidden;
+  transition: border-color var(--fy-dur-fast) var(--fy-ease-out);
+}
+
+button.grp:hover {
+  border-color: var(--fy-ink-3);
+}
+
+.grp:focus-visible {
+  outline: 2.5px solid var(--fy-accent);
+  outline-offset: 4px;
+}
+
+.grp.sel {
+  outline: 2.5px solid var(--fy-ink);
+  outline-offset: 4px;
+}
+
+.grp--open {
+  cursor: default;
+  gap: 12px;
+}
+
+.grp__head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  height: 28px;
+}
+
+.grp__key {
+  font-size: 14px;
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+
+.grp__n {
+  font-size: 20px;
+  line-height: 1;
+  font-variant-numeric: tabular-nums;
+}
+
+.grp__chev {
+  margin-left: auto;
+  display: flex;
+  color: var(--fy-ink-3);
+}
+
+.grp__close {
+  margin-left: auto;
+  width: 28px;
+  height: 28px;
+  flex: none;
+  padding: 0;
+  border-radius: 8px;
+  border: 1px solid var(--fy-line-strong);
+  background: var(--fy-surface);
+  color: var(--fy-ink-2);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+}
+
+.grp__close:hover {
+  background: var(--fy-sunken);
+  color: var(--fy-ink);
+}
+
+.grp__close:focus-visible {
+  outline: 2px solid var(--fy-accent);
+  outline-offset: 2px;
+}
+
+.gbar {
+  display: flex;
+  gap: 2px;
+  height: 8px;
+  border-radius: var(--fy-radius-pill);
+  overflow: hidden;
+  background: var(--fy-sunken);
+}
+
+.gbar i {
+  display: block;
+  min-width: 3px;
+  background: var(--st);
+}
+
+.gbar i.s-running {
+  background: repeating-linear-gradient(90deg, var(--st) 0 6px, color-mix(in srgb, var(--st) 55%, var(--fy-surface)) 6px 8px);
+}
+
+.gbar i.s-pending {
+  background: var(--fy-line-strong);
+}
+
+.gbar i.s-upstream {
+  background: repeating-linear-gradient(135deg, var(--fy-upstream-hatch-a) 0 2px, var(--fy-upstream-hatch-b) 2px 4px);
+}
+
+.grp__counts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0 10px;
+  font-size: 12.5px;
+  line-height: 16px;
+  color: var(--fy-ink-2);
+  max-height: 32px;
+  overflow: hidden;
+}
+
+.grp__counts b {
+  color: var(--fy-ink);
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+
+.grp__counts .s-dead b,
+.grp__counts .s-retry b {
+  color: var(--st-ink);
+}
+
+.mx {
+  display: grid;
+  grid-auto-rows: var(--fy-matrix-cell);
+}
+
+.md {
+  width: var(--fy-matrix-cell);
+  height: var(--fy-matrix-cell);
+  padding: 2px;
+  margin: 0;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  cursor: pointer;
+}
+
+.md i {
+  display: block;
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  background: var(--st);
+  transition: background-color var(--fy-dur-state) var(--fy-ease-out);
+}
+
+.md.s-running i {
+  background: linear-gradient(90deg, var(--st) 50%, var(--fy-surface) 50%);
+  box-shadow: inset 0 0 0 1.5px var(--st);
+}
+
+.md.s-pending i {
+  background: var(--fy-surface);
+  box-shadow: inset 0 0 0 1.5px var(--fy-st-pending-ring);
+}
+
+.md.s-upstream i {
+  background: repeating-linear-gradient(135deg, var(--fy-upstream-hatch-a) 0 2px, var(--fy-upstream-strip-b) 2px 4px);
+}
+
+.md.s-cancelled i {
+  background: linear-gradient(135deg, transparent 42%, var(--fy-st-cancelled) 42% 60%, transparent 60%), var(--fy-surface);
+  box-shadow: inset 0 0 0 1.5px var(--fy-st-cancelled);
+}
+
+.md:hover i {
+  transform: scale(1.2);
+}
+
+.md.sel {
+  outline: 2px solid var(--fy-ink);
+  outline-offset: 0;
+}
+
+.md:focus-visible {
+  outline: 2px solid var(--fy-accent);
+  outline-offset: 0;
+}
+
+/* The graph grows: moved stops glide, new ones fade in. Off for reduced motion. */
+@media (prefers-reduced-motion: no-preference) {
+  .metro .react-flow__node {
+    transition: transform 250ms var(--fy-ease-out);
+  }
+
+  .metro .medge {
+    transition:
+      d 250ms var(--fy-ease-out),
+      stroke var(--fy-dur-state) var(--fy-ease-out);
+  }
+
+  .mnode.is-entering {
+    animation: fy-enter 250ms var(--fy-ease-out) both;
+  }
+}
+
+@keyframes fy-enter {
+  from {
+    opacity: 0;
+    transform: scale(.9);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+/* ---------- Fan-out in the inspector and the definition view ---------- */
+
+.fanblock {
+  display: flex;
+  align-items: center;
+  gap: 18px;
+  padding: 16px 18px;
+  border-radius: 12px;
+  background: var(--fy-sunken);
+}
+
+.fanblock__num {
+  font-size: 44px;
+  line-height: .9;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
+.fanblock__text {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.fanblock__text b {
+  font-weight: 600;
+}
+
+.fanblock__text > span {
+  color: var(--fy-ink-2);
+  font-size: 13.5px;
+}
+
+.fanblock__text > span b {
+  color: var(--fy-ink);
+}
+
+.fanlist {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.fanlist li {
+  display: grid;
+  grid-template-columns: 36px minmax(0, 1fr);
+  gap: 14px;
+  align-items: start;
+  padding: 14px 16px;
+  border-radius: 12px;
+  background: var(--fy-sunken);
+}
+
+.fanlist__icon {
+  width: 36px;
+  height: 36px;
+  border-radius: 50%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border: 2px dashed var(--fy-st-pending-ring);
+  background: var(--fy-surface);
+  color: var(--fy-ink-2);
+}
+
+.fanlist__body {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.fanlist__head {
+  color: var(--fy-ink-2);
+  overflow-wrap: anywhere;
+}
+
+.fanlist__head b {
+  color: var(--fy-ink);
+  font-weight: 600;
+}
+
+.fanlist__key {
+  font-size: 15px;
+  margin-right: 6px;
+}
+
+.fanlist__meta {
+  font-size: 13px;
+  color: var(--fy-ink-3);
+}
+
+.fanlist__tpl {
+  display: block;
+  font-family: var(--fy-font-mono);
+  font-size: var(--fy-text-mono);
+  line-height: 18px;
+  color: var(--fy-ink-2);
+  overflow-wrap: anywhere;
+}
+
+.tpl {
+  color: var(--fy-accent);
+  font-weight: 500;
+}
+
+.vhint {
+  margin: -2px 0 4px;
+  font-size: 13.5px;
+  color: var(--fy-ink-2);
 }
 
 /* ---------- Tables ---------- */

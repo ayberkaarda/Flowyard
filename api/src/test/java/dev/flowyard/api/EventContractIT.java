@@ -151,4 +151,85 @@ class EventContractIT extends PostgresIT {
         assertThat(jdbc.queryForObject("SELECT relpersistence::text FROM pg_class WHERE relname = 'event_outbox'",
                 String.class)).isEqualTo("u");
     }
+
+    @Autowired
+    private javax.sql.DataSource dataSource;
+
+    /** Golden payloads of {@code run.graph_extended} (ADR 0006, docs/api.md): two children, and none. */
+    @Test
+    void graphExtendedCarriesItsDocumentedFields() throws Exception {
+        String name = uniqueName("contract-fan-out");
+        assertThat(postJson("/workflows", """
+                {"name": "%s", "tasks": [
+                  {"key": "list", "handler": "echo"},
+                  {"key": "resize", "handler": "sleep", "fanOut": {"from": "list", "path": "$.items"},
+                   "input": {"millis": "${item}"}, "maxAttempts": 4},
+                  {"key": "collect", "handler": "collect", "dependsOn": ["resize"]}
+                ]}""".formatted(name)).getStatusCode()).isEqualTo(HttpStatus.CREATED);
+
+        try (SseTestClient stream = new SseTestClient(port, "/events", mapper)) {
+            stream.awaitConnected();
+            UUID two = UUID.fromString(json(postJson("/workflows/" + name + "/runs", "{}")).path("id").asText());
+            UUID none = UUID.fromString(json(postJson("/workflows/" + name + "/runs", "{}")).path("id").asText());
+            assertThat(FanOutSupport.complete(dataSource, two, "list", "{\"items\": [300, 120]}")).isTrue();
+            assertThat(FanOutSupport.complete(dataSource, none, "list", "{\"items\": []}")).isTrue();
+
+            stream.await(Duration.ofSeconds(10), e -> e.name().equals("task.state_changed")
+                    && e.data().path("runId").asText().equals(none.toString())
+                    && e.data().path("taskKey").asText().equals("collect"));
+            SseTestClient.Event extended = only(stream, two, "run.graph_extended");
+            JsonNode data = extended.data();
+            assertThat(fields(data)).containsExactly("runId", "fanOut", "source", "joins", "count", "handler",
+                    "maxAttempts", "tasks", "ts");
+            assertThat(data.path("runId").asText()).isEqualTo(two.toString());
+            assertThat(data.path("fanOut").asText()).isEqualTo("resize");
+            assertThat(data.path("source").asText()).isEqualTo("list");
+            assertThat(data.path("joins")).isEqualTo(mapper.readTree("[\"collect\"]"));
+            assertThat(data.path("count").asInt()).isEqualTo(2);
+            assertThat(data.path("handler").asText()).isEqualTo("sleep");
+            assertThat(data.path("maxAttempts").asInt()).isEqualTo(4);
+            assertThat(data.path("ts").asText()).matches("\\d{4}-\\d\\d-\\d\\dT\\d\\d:\\d\\d:\\d\\d\\.\\d{3}Z");
+            assertThat(data.path("tasks")).hasSize(2);
+            for (int i = 0; i < 2; i++) {
+                JsonNode task = data.path("tasks").get(i);
+                assertThat(fields(task)).containsExactly("id", "key", "index", "idempotencyKey");
+                UUID id = jdbc.queryForObject("SELECT id FROM task_instance WHERE run_id = ? AND task_key = ?",
+                        UUID.class, two, "resize[" + i + "]");
+                assertThat(task.path("id").asText()).isEqualTo(id.toString());
+                assertThat(task.path("key").asText()).isEqualTo("resize[" + i + "]");
+                assertThat(task.path("index").asInt()).isEqualTo(i);
+                assertThat(task.path("idempotencyKey").asText()).isEqualTo(two + ":resize[" + i + "]");
+            }
+            // ts is not earlier than any child's updatedAt.
+            assertThat(jdbc.queryForObject("SELECT max(flowyard_iso(updated_at)) <= ? FROM task_instance "
+                    + "WHERE run_id = ? AND fan_out_key IS NOT NULL", Boolean.class, data.path("ts").asText(), two))
+                    .isTrue();
+            // Order: the source's success, then the extension; the children's creation has no event of its own.
+            List<String> order = stream.events().stream().filter(e -> e.data().path("runId").asText()
+                    .equals(two.toString())).filter(e -> !TaskApiIT.isRunCreation(e))
+                    .map(e -> e.name() + ":" + e.data().path("taskKey").asText("")).toList();
+            assertThat(order).containsSubsequence("task.state_changed:list", "run.graph_extended:");
+            assertThat(order).noneMatch(e -> e.contains("resize["));
+
+            JsonNode empty = only(stream, none, "run.graph_extended").data();
+            assertThat(fields(empty)).containsExactly("runId", "fanOut", "source", "joins", "count", "handler",
+                    "maxAttempts", "tasks", "ts");
+            assertThat(empty.path("count").asInt()).isZero();
+            assertThat(empty.path("tasks").isArray()).isTrue();
+            assertThat(empty.path("tasks")).isEmpty();
+            List<String> emptyOrder = stream.events().stream().filter(e -> e.data().path("runId").asText()
+                    .equals(none.toString())).filter(e -> !TaskApiIT.isRunCreation(e))
+                    .map(e -> e.name() + ":" + e.data().path("taskKey").asText("") + ":"
+                            + e.data().path("state").asText("")).toList();
+            assertThat(emptyOrder).containsSubsequence("task.state_changed:list:SUCCEEDED", "run.graph_extended::",
+                    "task.state_changed:collect:READY");
+        }
+    }
+
+    private static SseTestClient.Event only(SseTestClient stream, UUID runId, String name) {
+        List<SseTestClient.Event> found = stream.events().stream().filter(e -> e.name().equals(name)
+                && e.data().path("runId").asText().equals(runId.toString())).toList();
+        assertThat(found).hasSize(1);
+        return found.getFirst();
+    }
 }

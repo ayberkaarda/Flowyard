@@ -39,19 +39,19 @@ public final class RunCancellation {
     }
 
     /** Locks the unfinished tasks of a run and returns the running ones' attempt and worker. */
-    static final String LOCK_UNFINISHED_TASKS = """
+    public static final String LOCK_UNFINISHED_TASKS = """
             SELECT id, state, attempt, worker_id FROM task_instance
             WHERE run_id = :runId AND state IN ('PENDING', 'READY', 'RUNNING', 'FAILED_RETRYABLE')
             ORDER BY id
             FOR UPDATE""";
 
     /** Cancels the unfinished tasks of a run and clears their lease, fencing out a worker still running one. */
-    static final String CANCEL_TASKS = """
+    public static final String CANCEL_TASKS = """
             UPDATE task_instance
             SET state = 'CANCELLED', lease_token = NULL, lease_until = NULL, updated_at = now()
             WHERE run_id = :runId AND state IN ('PENDING', 'READY', 'RUNNING', 'FAILED_RETRYABLE')""";
 
-    static final String CANCEL_RUN = """
+    public static final String CANCEL_RUN = """
             UPDATE run SET state = 'CANCELLED', finished_at = now()
             WHERE id = :runId AND state IN ('PENDING', 'RUNNING')""";
 

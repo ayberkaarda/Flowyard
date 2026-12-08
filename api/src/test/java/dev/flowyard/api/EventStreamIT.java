@@ -11,6 +11,7 @@ import dev.flowyard.worker.exec.ClaimLoop;
 import dev.flowyard.worker.exec.TaskRunner;
 import dev.flowyard.worker.exec.TaskStore;
 import dev.flowyard.worker.handler.HandlerRegistry;
+import dev.flowyard.worker.handler.builtin.CollectHandler;
 import dev.flowyard.worker.handler.builtin.EchoHandler;
 import dev.flowyard.worker.handler.builtin.SleepHandler;
 import java.sql.Connection;
@@ -109,7 +110,8 @@ class EventStreamIT {
     private void startWorker(String id) {
         TaskStore store = new TaskStore(JdbcClient.create(workerPool),
                 new TransactionTemplate(new DataSourceTransactionManager(workerPool)));
-        HandlerRegistry registry = HandlerRegistry.of(Map.of("echo", new EchoHandler(), "sleep", new SleepHandler()));
+        HandlerRegistry registry = HandlerRegistry.of(Map.of("echo", new EchoHandler(), "sleep", new SleepHandler(),
+                "collect", new CollectHandler()));
         Duration lease = Duration.ofSeconds(2);
         TaskRunner runner = new TaskRunner(store, registry, mapper, id, lease, Duration.ofMillis(300));
         ClaimLoop loop = new ClaimLoop(store, runner, id,
@@ -263,6 +265,59 @@ class EventStreamIT {
             log.info("Event delivery latency over {} events: p50 {} ms, p95 {} ms, max {} ms", latencies.size(), p50,
                     p95, latencies.get(latencies.size() - 1));
             assertThat(p95).isLessThan(300);
+        } finally {
+            loops.forEach(ClaimLoop::stop);
+        }
+    }
+
+    /**
+     * A fan-out run on the stream (ADR 0006): the source's success, then {@code run.graph_extended}, then the
+     * children's events; the join becomes READY after the last child succeeded, and the run succeeds.
+     */
+    @Test
+    @Timeout(120)
+    void aFanOutRunStreamsTheGraphExtensionBetweenTheSourceAndItsChildren() throws Exception {
+        long deadline = System.nanoTime() + Duration.ofSeconds(20).toNanos();
+        while (!listener.isListening() && System.nanoTime() < deadline) {
+            Thread.sleep(20);
+        }
+        assertThat(postJson("/workflows", """
+                {"name": "events-fan-out", "tasks": [
+                  {"key": "list", "handler": "echo", "input": {"items": [{"ms": 50}, {"ms": 10}, {"ms": 30}]}},
+                  {"key": "work", "handler": "sleep", "fanOut": {"from": "list", "path": "$.items"},
+                   "input": {"millis": "${item.ms}"}},
+                  {"key": "collect", "handler": "collect", "dependsOn": ["work"]}
+                ]}""").getStatusCode()).isEqualTo(HttpStatus.CREATED);
+        UUID runId = UUID.fromString(mapper.readTree(postJson("/workflows/events-fan-out/runs", "{}").getBody())
+                .path("id").asText());
+        try (SseTestClient stream = new SseTestClient(port, "/events?runId=" + runId, mapper)) {
+            stream.awaitConnected();
+            startWorker("fan-out-w1");
+            startWorker("fan-out-w2");
+            stream.await(Duration.ofSeconds(30), e -> e.name().equals("run.finished"));
+            List<SseTestClient.Event> events = stream.events();
+            List<String> names = new ArrayList<>();
+            for (SseTestClient.Event e : events) {
+                names.add(e.name() + ":" + e.data().path("taskKey").asText("") + ":" + e.data().path("state").asText(""));
+            }
+            int sourceDone = names.indexOf("task.state_changed:list:SUCCEEDED");
+            int extended = names.indexOf("run.graph_extended::");
+            assertThat(sourceDone).isNotNegative();
+            assertThat(extended).isGreaterThan(sourceDone);
+            assertThat(names.stream().filter(n -> n.startsWith("run.graph_extended"))).hasSize(1);
+            for (int i = 0; i < names.size(); i++) {
+                if (names.get(i).contains(":work[")) {
+                    assertThat(i).as("child event %s", names.get(i)).isGreaterThan(extended);
+                }
+            }
+            for (int i = 0; i < 3; i++) {
+                assertThat(names).containsSubsequence("task.state_changed:work[" + i + "]:RUNNING",
+                        "task.state_changed:work[" + i + "]:SUCCEEDED", "task.state_changed:collect:READY");
+            }
+            JsonNode data = events.get(extended).data();
+            assertThat(data.path("count").asInt()).isEqualTo(3);
+            assertThat(data.path("tasks").get(1).path("key").asText()).isEqualTo("work[1]");
+            assertThat(names).containsSubsequence("task.state_changed:collect:SUCCEEDED", "run.finished::SUCCEEDED");
         } finally {
             loops.forEach(ClaimLoop::stop);
         }

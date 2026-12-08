@@ -5,9 +5,11 @@ import type {
   LogPage,
   RunDetail,
   RunEdge,
+  RunFanOut,
   RunSummary,
   RunTask,
   TaskDetail,
+  TaskFanOut,
 } from './types';
 
 /**
@@ -67,6 +69,32 @@ export function toTask(raw: unknown): RunTask {
     startedAt: strOrNull(o.startedAt),
     finishedAt: strOrNull(o.finishedAt),
     leaseRenewedAt: null,
+    fanOut: toTaskFanOut(o.fanOut),
+  };
+}
+
+export function toTaskFanOut(value: unknown): TaskFanOut | null {
+  const o = obj(value);
+  const key = str(o.key);
+  const index = o.index;
+  if (!key || typeof index !== 'number' || !Number.isInteger(index) || index < 0) return null;
+  return { key, index };
+}
+
+export function toFanOut(raw: unknown): RunFanOut {
+  const o = obj(raw);
+  const count = o.count;
+  const expanded = o.expanded === true;
+  return {
+    key: str(o.key),
+    from: str(o.from),
+    path: str(o.path, '$'),
+    handler: str(o.handler),
+    maxAttempts: num(o.maxAttempts, 1),
+    maxItems: num(o.maxItems, 0),
+    joins: arr(o.joins).filter((j): j is string => typeof j === 'string'),
+    expanded,
+    count: expanded && typeof count === 'number' && Number.isFinite(count) ? count : null,
   };
 }
 
@@ -76,7 +104,7 @@ export function toRunDetail(raw: unknown): RunDetail {
   const tasks = arr(o.tasks).map(toTask);
   const edges: RunEdge[] = arr(o.edges).map((e) => {
     const eo = obj(e);
-    return { parent: str(eo.parent), child: str(eo.child) };
+    return { parent: str(eo.parent), child: str(eo.child), fanOut: strOrNull(eo.fanOut) };
   });
   return {
     id: str(o.id),
@@ -88,6 +116,7 @@ export function toRunDetail(raw: unknown): RunDetail {
     taskCounts: countTasks(tasks),
     tasks,
     edges,
+    fanOuts: arr(o.fanOuts).map(toFanOut).filter((f) => f.key !== ''),
   };
 }
 

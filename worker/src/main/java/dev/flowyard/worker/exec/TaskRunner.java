@@ -14,6 +14,7 @@ import dev.flowyard.worker.handler.TaskContext;
 import dev.flowyard.worker.handler.TaskLogger;
 import java.time.Duration;
 import java.util.Iterator;
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.ExecutionException;
@@ -149,10 +150,26 @@ public class TaskRunner {
             return recordFailure(task, FailureKind.HANDLER_ERROR,
                     "no handler '" + task.handler() + "' is registered on worker " + workerId);
         }
+        JsonNode fanIn = mapper.createObjectNode();
+        if (task.fanIn() != null) {
+            // A join: the outputs of its fan-outs' children (ADR 0006). Loaded before the handler starts.
+            try {
+                fanIn = store.loadFanIn(task);
+            } catch (TransientDataAccessException | DataAccessResourceFailureException e) {
+                awaitQuietly(startLogged);
+                log.warn("Could not load the fan-in of task {} ({}): {}", task.id(), task.taskKey(),
+                        LogText.clean(e.getMessage()));
+                return releaseQuietly(task, "fan-in could not be loaded");
+            } catch (RuntimeException e) {
+                awaitQuietly(startLogged);
+                return recordFailure(task, FailureKind.HANDLER_ERROR,
+                        "fan-in could not be loaded: " + AttemptFailures.describe(e));
+            }
+        }
         TaskContext context;
         try {
             context = new TaskContext(task.id(), task.runId(), task.taskKey(), task.attempt(),
-                    task.idempotencyKey(), parse(task.input()), parseParams(task.params()), taskLog);
+                    task.idempotencyKey(), parse(task.input()), parseParams(task.params()), fanIn, taskLog);
         } catch (JsonProcessingException e) {
             awaitQuietly(startLogged);
             return recordFailure(task, FailureKind.HANDLER_ERROR, AttemptFailures.describe(e));
@@ -313,9 +330,19 @@ public class TaskRunner {
                     + "character (U+0000), which the database cannot store; encode binary data (for example as "
                     + "base64)");
         }
+        List<FanOutPlanner.Plan> plans;
+        try {
+            // A fan-out source: plan its children before any transaction; an invalid list fails the attempt.
+            plans = store.plan(task, outputJson);
+        } catch (FanOutPlanner.FanOutException e) {
+            return recordFailure(task, FailureKind.HANDLER_ERROR, e.getMessage());
+        } catch (RuntimeException e) {
+            return recordFailure(task, FailureKind.HANDLER_ERROR,
+                    "fan-out could not be planned: " + AttemptFailures.describe(e));
+        }
         try {
             String json = outputJson;
-            if (telemetry.db("complete", () -> store.succeed(task, json))) {
+            if (telemetry.db("complete", () -> store.succeed(task, json, plans))) {
                 taskLog.info("attempt " + task.attempt() + " succeeded");
                 return WorkerTelemetry.SUCCEEDED;
             }

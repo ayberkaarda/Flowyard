@@ -74,7 +74,7 @@ class AttemptAccountingIT extends ExecutionIT {
     void aNonTransientErrorWhileStoringTheOutputIsACountedFailure() throws Exception {
         TaskStore rejecting = new TaskStore(JdbcClient.create(DATA_SOURCE), tx) {
             @Override
-            public boolean succeed(ClaimedTask task, String outputJson) {
+            public boolean succeed(ClaimedTask task, String outputJson, List<FanOutPlanner.Plan> plans) {
                 throw new org.springframework.dao.DataIntegrityViolationException("value rejected by the database");
             }
         };

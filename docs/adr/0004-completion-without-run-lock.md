@@ -2,6 +2,12 @@
 
 Status: Accepted (implemented; measured 2026-12-08, see "Measured result" and `docs/benchmarks.md`)
 
+Amended by [ADR 0006](0006-dynamic-fan-out.md): a successful completion that materialises a fan-out (its task is
+the source of one) takes the run row first, like the other rare multi-row paths, because it inserts task rows that
+cancel, requeue and the sweep must not update without having locked them. Lock order item 2 now reads "later
+statements change only rows locked there, the run row, or rows the transaction inserted itself". Every other
+completion stays without the run lock; invariants I1 to I7 are unchanged.
+
 ## Context
 
 Every successful completion locks its run row (`LOCK_RUN`, `SELECT ... FOR NO KEY UPDATE`) and holds it until

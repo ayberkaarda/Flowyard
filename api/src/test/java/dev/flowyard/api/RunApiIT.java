@@ -214,4 +214,127 @@ class RunApiIT extends PostgresIT {
         assertThat(task.path("output").path("blob").asText()).isEqualTo(big);
         assertThat(task.path("input").path("message").asText()).isEqualTo("hi");
     }
+
+    // ---- Fan-out (ADR 0006). ----
+
+    @Autowired
+    private javax.sql.DataSource dataSource;
+
+    private String registerThumbnails() {
+        String name = uniqueName("thumbs");
+        ResponseEntity<String> response = postJson("/workflows", """
+                {"name": "%s", "tasks": [
+                  {"key": "list", "handler": "echo"},
+                  {"key": "resize", "handler": "sleep", "fanOut": {"from": "list", "path": "$.items", "maxItems": 50},
+                   "input": {"millis": "${item.millis}"}, "maxAttempts": 3},
+                  {"key": "collect", "handler": "collect", "dependsOn": ["resize"]},
+                  {"key": "audit", "handler": "echo", "dependsOn": ["resize", "list"]},
+                  {"key": "publish", "handler": "echo", "dependsOn": ["collect"]}
+                ]}""".formatted(name));
+        assertThat(response.getStatusCode()).isEqualTo(HttpStatus.CREATED);
+        return name;
+    }
+
+    private static List<String> edgesWithFanOut(JsonNode run) {
+        List<String> edges = new ArrayList<>();
+        run.path("edges").forEach(e -> edges.add(e.path("parent").asText() + "->" + e.path("child").asText()
+                + (e.path("fanOut").isNull() ? "" : " (" + e.path("fanOut").asText() + ")")));
+        return edges;
+    }
+
+    @Test
+    void aFanOutRunShowsItsTemplateBeforeAndItsChildrenAfterExpansion() throws Exception {
+        String name = registerThumbnails();
+        JsonNode created = json(postJson("/workflows/" + name + "/runs", "{}"));
+        UUID runId = UUID.fromString(created.path("id").asText());
+
+        List<String> keys = new ArrayList<>();
+        created.path("tasks").forEach(t -> keys.add(t.path("key").asText()));
+        assertThat(keys).containsExactly("list", "collect", "audit", "publish");
+        created.path("tasks").forEach(t -> {
+            assertThat(t.has("fanOut")).isTrue();
+            assertThat(t.path("fanOut").isNull()).isTrue();
+        });
+        assertThat(tasksByKey(created).get("collect").path("state").asText()).isEqualTo("PENDING");
+        assertThat(edgesWithFanOut(created)).containsExactly("list->collect (resize)", "list->audit",
+                "collect->publish");
+        assertThat(created.path("fanOuts")).hasSize(1);
+        assertThat(created.path("fanOuts").get(0)).isEqualTo(mapper.readTree("""
+                {"key": "resize", "from": "list", "path": "$.items", "handler": "sleep", "maxAttempts": 3,
+                 "maxItems": 50, "joins": ["collect", "audit"], "expanded": false, "count": null}"""));
+
+        assertThat(FanOutSupport.complete(dataSource, runId, "list",
+                "{\"items\": [{\"millis\": 300}, {\"millis\": 120}]}")).isTrue();
+
+        JsonNode run = json(get("/runs/" + runId));
+        keys.clear();
+        run.path("tasks").forEach(t -> keys.add(t.path("key").asText()));
+        assertThat(keys).containsExactly("list", "resize[0]", "resize[1]", "collect", "audit", "publish");
+        Map<String, JsonNode> tasks = tasksByKey(run);
+        assertThat(tasks.get("resize[1]").path("fanOut")).isEqualTo(mapper.readTree("{\"key\": \"resize\", \"index\": 1}"));
+        assertThat(tasks.get("resize[1]").path("taskKey").asText()).isEqualTo("resize[1]");
+        assertThat(tasks.get("resize[1]").path("handler").asText()).isEqualTo("sleep");
+        assertThat(tasks.get("resize[1]").path("state").asText()).isEqualTo("READY");
+        assertThat(tasks.get("resize[1]").path("maxAttempts").asInt()).isEqualTo(3);
+        assertThat(tasks.get("resize[1]").path("idempotencyKey").asText()).isEqualTo(runId + ":resize[1]");
+        assertThat(tasks.get("list").path("fanOut").isNull()).isTrue();
+        assertThat(edgesWithFanOut(run)).containsExactly("list->resize[0]", "list->resize[1]",
+                "list->collect (resize)", "resize[0]->collect", "resize[1]->collect", "list->audit",
+                "resize[0]->audit", "resize[1]->audit", "collect->publish");
+        assertThat(run.path("fanOuts").get(0).path("expanded").asBoolean()).isTrue();
+        assertThat(run.path("fanOuts").get(0).path("count").asInt()).isEqualTo(2);
+        assertThat(run.path("taskCounts")).isEqualTo(mapper.readTree(
+                "{\"SUCCEEDED\": 1, \"READY\": 2, \"PENDING\": 3}"));
+
+        JsonNode child = json(get("/tasks/" + tasks.get("resize[0]").path("id").asText()));
+        assertThat(child.path("fanOut")).isEqualTo(mapper.readTree("{\"key\": \"resize\", \"index\": 0}"));
+        assertThat(child.path("input")).isEqualTo(mapper.readTree("{\"millis\": 300}"));
+        assertThat(json(get("/tasks/" + tasks.get("list").path("id").asText())).path("fanOut").isNull()).isTrue();
+
+        JsonNode listed = json(get("/runs?workflow=" + name));
+        assertThat(listed.path("items").get(0).path("taskCounts").path("READY").asInt()).isEqualTo(2);
+    }
+
+    @Test
+    void anEmptyFanOutIsExpandedWithCountZero() {
+        String name = registerThumbnails();
+        UUID runId = UUID.fromString(json(postJson("/workflows/" + name + "/runs", "{}")).path("id").asText());
+        assertThat(FanOutSupport.complete(dataSource, runId, "list", "{\"items\": []}")).isTrue();
+        JsonNode run = json(get("/runs/" + runId));
+        assertThat(run.path("fanOuts").get(0).path("expanded").asBoolean()).isTrue();
+        assertThat(run.path("fanOuts").get(0).path("count").asInt()).isZero();
+        assertThat(tasksByKey(run).get("collect").path("state").asText()).isEqualTo("READY");
+        assertThat(run.path("tasks")).hasSize(4);
+    }
+
+    @Test
+    void runCreationAppliesTheLimitsInForceNow() throws Exception {
+        // Definitions stored under looser limits than this server's (max-fan-out-items 1000, max-run-tasks 10000).
+        String clampedName = uniqueName("clamped");
+        jdbc.update("INSERT INTO workflow_def (name, version, definition) VALUES (?, 1, CAST(? AS jsonb))",
+                clampedName, """
+                {"name": "%s", "tasks": [{"key": "list", "handler": "echo", "dependsOn": []},
+                  {"key": "many", "handler": "echo", "dependsOn": [],
+                   "fanOut": {"from": "list", "path": "$", "maxItems": 5000}}]}""".formatted(clampedName));
+        JsonNode run = json(postJson("/workflows/" + clampedName + "/runs", "{}"));
+        assertThat(run.path("fanOuts").get(0).path("maxItems").asInt()).isEqualTo(1000);
+        String stored = jdbc.queryForObject("SELECT fan_out::text FROM task_instance WHERE run_id = ?::uuid "
+                + "AND task_key = 'list'", String.class, run.path("id").asText());
+        assertThat(mapper.readTree(stored).get(0).path("maxItems").asInt()).isEqualTo(1000);
+        assertThat(mapper.readTree(stored).get(0).path("maxInputBytes").asInt()).isEqualTo(65536);
+
+        String tooBig = uniqueName("too-big");
+        StringBuilder tasks = new StringBuilder("{\"key\": \"list\", \"handler\": \"echo\"}");
+        for (int i = 0; i < 11; i++) {
+            tasks.append(", {\"key\": \"f").append(i).append("\", \"handler\": \"echo\", "
+                    + "\"fanOut\": {\"from\": \"list\", \"path\": \"$\", \"maxItems\": 1000}}");
+        }
+        jdbc.update("INSERT INTO workflow_def (name, version, definition) VALUES (?, 1, CAST(? AS jsonb))", tooBig,
+                "{\"name\": \"" + tooBig + "\", \"tasks\": [" + tasks + "]}");
+        ResponseEntity<String> refused = postJson("/workflows/" + tooBig + "/runs", "{}");
+        assertThat(refused.getStatusCode()).isEqualTo(HttpStatus.BAD_REQUEST);
+        assertThat(json(refused).path("detail").asText()).contains("11001 tasks").contains("max-run-tasks");
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM run r JOIN workflow_def d ON d.id = r.workflow_def_id "
+                + "WHERE d.name = ?", Integer.class, tooBig)).isZero();
+    }
 }

@@ -189,4 +189,77 @@ class WorkflowApiIT extends PostgresIT {
             pool.shutdownNow();
         }
     }
+
+    // ---- Fan-out (ADR 0006). ----
+
+    @Test
+    void aFanOutTaskIsStoredWithItsDefaultsFilledIn() throws Exception {
+        String name = uniqueName("fan-out");
+        ResponseEntity<String> response = postJson("/workflows", """
+                {"name": "%s", "tasks": [
+                  {"key": "list", "handler": "echo"},
+                  {"key": "resize", "handler": "sleep", "fanOut": {"from": "list"}, "input": {"millis": "${item}"}},
+                  {"key": "collect", "handler": "collect", "dependsOn": ["resize"]}
+                ]}""".formatted(name));
+        assertThat(response.getStatusCode()).isEqualTo(HttpStatus.CREATED);
+        JsonNode resize = json(response).path("definition").path("tasks").get(1);
+        assertThat(resize.path("fanOut")).isEqualTo(mapper.readTree(
+                "{\"from\": \"list\", \"path\": \"$\", \"maxItems\": 100}"));
+        assertThat(resize.path("dependsOn")).isEmpty();
+        assertThat(resize.path("dependsOn").isArray()).isTrue();
+        assertThat(json(response).path("definition").path("tasks").get(0).has("fanOut")).isFalse();
+
+        JsonNode stored = json(get("/workflows/" + name)).path("latest").path("definition").path("tasks").get(1);
+        assertThat(stored.path("fanOut").path("maxItems").asInt()).isEqualTo(100);
+        // The same definition again is the same version: normalisation is stable.
+        assertThat(postJson("/workflows", """
+                {"name": "%s", "tasks": [
+                  {"key": "list", "handler": "echo"},
+                  {"key": "resize", "handler": "sleep", "fanOut": {"from": "list", "path": "$", "maxItems": 100},
+                   "input": {"millis": "${item}"}},
+                  {"key": "collect", "handler": "collect", "dependsOn": ["resize"]}
+                ]}""".formatted(name)).getStatusCode()).isEqualTo(HttpStatus.OK);
+    }
+
+    @Test
+    void fanOutViolationsAreListedWithTheirCodes() {
+        ResponseEntity<String> response = postJson("/workflows", """
+                {"name": "fan-out-broken", "tasks": [
+                  {"key": "list", "handler": "echo"},
+                  {"key": "a", "handler": "echo", "fanOut": {"from": "list", "path": "$.items[0]"}},
+                  {"key": "b", "handler": "echo", "fanOut": {"from": "a"}},
+                  {"key": "c", "handler": "echo", "fanOut": {"from": "ghost"}, "input": {"x": "${nope}"}},
+                  {"key": "d", "handler": "echo", "fanOut": {"from": "list"}, "dependsOn": ["list"]}
+                ]}""");
+        assertThat(response.getStatusCode()).isEqualTo(HttpStatus.BAD_REQUEST);
+        List<String> found = new ArrayList<>();
+        json(response).path("violations").forEach(v -> found.add(v.path("code").asText() + " "
+                + v.path("path").asText()));
+        assertThat(found).containsExactly("INVALID_FIELD tasks[1].fanOut.path", "NESTED_FAN_OUT tasks[2].fanOut.from",
+                "INVALID_FIELD tasks[3].input.x", "MISSING_DEPENDENCY tasks[3].fanOut.from",
+                "INVALID_FIELD tasks[4].dependsOn");
+    }
+
+    @Test
+    void theWorstCaseSizeOfARunIsCheckedAtRegistration() {
+        StringBuilder tasks = new StringBuilder("{\"key\": \"list\", \"handler\": \"echo\"}");
+        for (int i = 0; i < 11; i++) {
+            tasks.append(", {\"key\": \"f").append(i).append("\", \"handler\": \"echo\", "
+                    + "\"fanOut\": {\"from\": \"list\", \"maxItems\": 1000}}");
+        }
+        ResponseEntity<String> response = postJson("/workflows",
+                "{\"name\": \"" + uniqueName("huge") + "\", \"tasks\": [" + tasks + "]}");
+        assertThat(response.getStatusCode()).isEqualTo(HttpStatus.BAD_REQUEST);
+        JsonNode violation = json(response).path("violations").get(0);
+        assertThat(violation.path("code").asText()).isEqualTo("LIMIT_EXCEEDED");
+        assertThat(violation.path("message").asText()).isEqualTo("a run of this workflow can have up to 11001 tasks "
+                + "(ordinary tasks plus every fan-out's maxItems); the limit (max-run-tasks) is 10000");
+
+        ResponseEntity<String> tooMany = postJson("/workflows", """
+                {"name": "%s", "tasks": [{"key": "list", "handler": "echo"},
+                  {"key": "f", "handler": "echo", "fanOut": {"from": "list", "maxItems": 1001}}]}"""
+                .formatted(uniqueName("many")));
+        assertThat(json(tooMany).path("violations").get(0).path("message").asText())
+                .isEqualTo("maxItems must be between 1 and 1000 (max-fan-out-items)");
+    }
 }

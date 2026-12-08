@@ -110,15 +110,32 @@ public final class WorkflowValidator {
             checkTaskFields(task, path, violations);
         }
 
+        // Fan-out entries (ADR 0006) by key; a fan-out's only parent in the graph is its source.
+        Map<String, TaskDefinition> fanOuts = new LinkedHashMap<>();
+        for (int i = 0; i < tasks.size(); i++) {
+            TaskDefinition task = tasks.get(i);
+            if (task != null && task.hasFanOut() && task.key() != null
+                    && Integer.valueOf(i).equals(indexByKey.get(task.key()))) {
+                fanOuts.put(task.key(), task);
+            }
+        }
+
         // Edges parent -> child, restricted to well-formed references so the cycle check stays meaningful.
         Map<String, Set<String>> parents = new LinkedHashMap<>();
         indexByKey.keySet().forEach(key -> parents.put(key, new LinkedHashSet<>()));
         for (int i = 0; i < tasks.size(); i++) {
             TaskDefinition task = tasks.get(i);
-            if (task == null || task.dependsOn() == null) {
+            if (task == null) {
                 continue;
             }
             boolean ownsKey = task.key() != null && Integer.valueOf(i).equals(indexByKey.get(task.key()));
+            if (task.hasFanOut()) {
+                checkFanOut(task, "tasks[" + i + "]", indexByKey, fanOuts, ownsKey ? parents : null, violations);
+                continue;
+            }
+            if (task.dependsOn() == null) {
+                continue;
+            }
             Set<String> seen = new HashSet<>();
             for (int d = 0; d < task.dependsOn().size(); d++) {
                 String dep = task.dependsOn().get(d);
@@ -149,7 +166,126 @@ public final class WorkflowValidator {
                     + " cycles are listed; more exist among the " + report.unorderedTasks()
                     + " tasks that cannot be ordered"));
         }
+        if (!fanOuts.isEmpty()) {
+            checkRunBounds(tasks, fanOuts, limits, violations);
+        }
         return violations;
+    }
+
+    /** The worst-case rows of one run of a definition with fan-outs (ADR 0006, static bounds). */
+    public record RunBounds(long tasks, long edges) {
+    }
+
+    /**
+     * Worst-case {@code task_instance} and {@code task_edge} rows of one run: ordinary tasks plus every fan-out's
+     * {@code maxItems}; static edges, structural edges ({@code from -> join}) and {@code maxItems x (1 + joins)} per
+     * fan-out. {@code maxItems} defaults as at registration, capped at {@code maxFanOutItems}. Only meaningful for a
+     * definition whose fan-out fields are valid.
+     */
+    public static RunBounds runBounds(List<TaskDefinition> tasks, int maxFanOutItems) {
+        Map<String, TaskDefinition> fanOuts = new LinkedHashMap<>();
+        for (TaskDefinition task : tasks) {
+            if (task != null && task.hasFanOut() && task.key() != null) {
+                fanOuts.putIfAbsent(task.key(), task);
+            }
+        }
+        long rows = 0;
+        long edges = 0;
+        Map<String, Integer> joins = new HashMap<>();
+        for (TaskDefinition task : tasks) {
+            if (task == null || task.hasFanOut()) {
+                continue;
+            }
+            rows++;
+            // An entry naming a fan-out becomes the structural edge from its source; others are static edges.
+            edges += new LinkedHashSet<>(task.dependencies()).size();
+            for (String dep : new LinkedHashSet<>(task.dependencies())) {
+                if (fanOuts.containsKey(dep)) {
+                    joins.merge(dep, 1, Integer::sum);
+                }
+            }
+        }
+        for (TaskDefinition fanOut : fanOuts.values()) {
+            long items = fanOut.fanOut().effectiveMaxItems(maxFanOutItems);
+            rows += items;
+            edges += items * (1 + joins.getOrDefault(fanOut.key(), 0));
+        }
+        return new RunBounds(rows, edges);
+    }
+
+    private static void checkRunBounds(List<TaskDefinition> tasks, Map<String, TaskDefinition> fanOuts,
+            WorkflowLimits limits, List<Violation> violations) {
+        for (TaskDefinition fanOut : fanOuts.values()) {
+            Integer max = fanOut.fanOut().maxItems();
+            if (max != null && (max < 1 || max > limits.maxFanOutItems())) {
+                return; // reported already; the bound would be meaningless
+            }
+        }
+        RunBounds bounds = runBounds(tasks, limits.maxFanOutItems());
+        if (bounds.tasks() > limits.maxRunTasks()) {
+            violations.add(new Violation(Code.LIMIT_EXCEEDED, "tasks", "a run of this workflow can have up to "
+                    + bounds.tasks() + " tasks (ordinary tasks plus every fan-out's maxItems); the limit "
+                    + "(max-run-tasks) is " + limits.maxRunTasks()));
+        }
+        if (bounds.edges() > limits.maxEdges()) {
+            violations.add(new Violation(Code.LIMIT_EXCEEDED, "tasks", "a run of this workflow can have up to "
+                    + bounds.edges() + " dependencies (static, structural and maxItems x (1 + joins) per fan-out); "
+                    + "the limit (max-edges) is " + limits.maxEdges()));
+        }
+    }
+
+    /**
+     * Rules of a fan-out entry (ADR 0006). Adds the edge {@code from -> task} to {@code parents} (when given) once
+     * {@code from} is a valid reference, so the cycle check covers fan-outs.
+     */
+    private void checkFanOut(TaskDefinition task, String path, Map<String, Integer> indexByKey,
+            Map<String, TaskDefinition> fanOuts, Map<String, Set<String>> parents, List<Violation> violations) {
+        FanOut fanOut = task.fanOut();
+        String at = path + ".fanOut";
+        if (limits.maxFanOutItems() == 0) {
+            violations.add(new Violation(Code.INVALID_FIELD, at,
+                    "fan-out is disabled on this server (max-fan-out-items is 0)"));
+        }
+        if (!task.dependencies().isEmpty()) {
+            violations.add(new Violation(Code.INVALID_FIELD, path + ".dependsOn",
+                    "a fan-out task must not have dependsOn; its only parent is fanOut.from"));
+        }
+        String fanOutPath = fanOut.path();
+        if (fanOutPath != null && !FanOut.PATH_PATTERN.matcher(fanOutPath).matches()) {
+            violations.add(new Violation(Code.INVALID_FIELD, at + ".path", "path '" + fanOutPath
+                    + "' must be $ or $.member.member (members [A-Za-z0-9_-]{1,64}, at most "
+                    + FanOut.MAX_PATH_MEMBERS + "; no wildcards, filters or indexes)"));
+        }
+        Integer max = fanOut.maxItems();
+        if (max != null && (max < 1 || max > Math.max(1, limits.maxFanOutItems()))) {
+            violations.add(new Violation(Code.INVALID_FIELD, at + ".maxItems",
+                    "maxItems must be between 1 and " + limits.maxFanOutItems() + " (max-fan-out-items)"));
+        }
+        if (task.input() != null) {
+            for (String problem : FanOutTemplate.problems(task.input())) {
+                int colon = problem.indexOf(": ");
+                violations.add(new Violation(Code.INVALID_FIELD, path + ".input" + problem.substring(0, colon),
+                        problem.substring(colon + 2)));
+            }
+        }
+        String from = fanOut.from();
+        if (from == null || from.isBlank()) {
+            violations.add(new Violation(Code.INVALID_FIELD, at + ".from", "fanOut.from is required"));
+        } else if (!NAME_PATTERN.matcher(from).matches()) {
+            violations.add(new Violation(Code.INVALID_FIELD, at + ".from", "fanOut.from '" + from
+                    + "' must match " + NAME_PATTERN.pattern()));
+        } else if (from.equals(task.key())) {
+            violations.add(new Violation(Code.SELF_DEPENDENCY, at + ".from",
+                    "fan-out '" + from + "' takes its items from itself"));
+        } else if (!indexByKey.containsKey(from)) {
+            violations.add(new Violation(Code.MISSING_DEPENDENCY, at + ".from",
+                    "fan-out '" + task.key() + "' takes its items from unknown task '" + from + "'"));
+        } else if (fanOuts.containsKey(from)) {
+            violations.add(new Violation(Code.NESTED_FAN_OUT, at + ".from", "fan-out '" + task.key()
+                    + "' takes its items from fan-out '" + from + "'; a fan-out source must be an ordinary task"));
+        } else if (parents != null) {
+            parents.get(task.key()).add(from);
+        }
     }
 
     private boolean checkName(String value, String path, String what, List<Violation> violations) {
@@ -189,10 +325,17 @@ public final class WorkflowValidator {
                 violations.add(new Violation(Code.INVALID_FIELD, path + ".idempotencyKey",
                         "idempotencyKey must not be blank"));
             }
-            List<String> unknown = IdempotencyKeys.unknownPlaceholders(template);
+            Set<String> supported = task.hasFanOut() ? IdempotencyKeys.FAN_OUT_PLACEHOLDERS
+                    : IdempotencyKeys.PLACEHOLDERS;
+            List<String> unknown = IdempotencyKeys.unknownPlaceholders(template, supported);
             if (!unknown.isEmpty()) {
                 violations.add(new Violation(Code.INVALID_FIELD, path + ".idempotencyKey",
-                        "unknown placeholder(s) " + unknown + "; supported: " + sorted(IdempotencyKeys.PLACEHOLDERS)));
+                        "unknown placeholder(s) " + unknown + "; supported: " + sorted(supported)
+                                + (unknown.contains("index") ? " ({index} only in a fan-out task)" : "")));
+            } else if (task.hasFanOut() && !template.contains("{taskKey}") && !template.contains("{index}")) {
+                violations.add(new Violation(Code.INVALID_FIELD, path + ".idempotencyKey",
+                        "the idempotencyKey of a fan-out must contain {taskKey} or {index}; otherwise every child "
+                                + "gets the same key"));
             }
         }
     }

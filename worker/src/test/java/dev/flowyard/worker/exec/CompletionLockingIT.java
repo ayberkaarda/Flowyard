@@ -685,8 +685,11 @@ class CompletionLockingIT extends ExecutionIT {
                 plainTx.execute(s -> runSweep.sweep(runId));
             }
         } else if (op < 95) {
-            List<UUID> dead = jdbc.queryForList("SELECT task_instance_id FROM dead_letter ORDER BY random() LIMIT 1",
-                    UUID.class);
+            // Only dead letters of this mix's own runs: other test classes share the database.
+            String in = "(" + String.join(",", runs.stream().map(r -> "'" + r + "'").toList()) + ")";
+            List<UUID> dead = jdbc.queryForList("SELECT d.task_instance_id FROM dead_letter d "
+                    + "JOIN task_instance t ON t.id = d.task_instance_id WHERE t.run_id IN " + in
+                    + " ORDER BY random() LIMIT 1", UUID.class);
             for (UUID taskId : dead) {
                 plainTx.execute(s -> deadLetters.requeue(taskId));
             }
