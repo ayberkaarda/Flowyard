@@ -1,12 +1,44 @@
 package dev.flowyard.worker;
 
+import java.time.Duration;
 import org.springframework.boot.context.properties.ConfigurationProperties;
+import org.springframework.boot.context.properties.bind.DefaultValue;
 
 /**
  * Worker settings.
  *
  * @param id explicit worker id; when blank, one is derived from the host name and process id
+ * @param enabled whether the claim loop starts with the application
+ * @param concurrency maximum tasks executed at once (each on its own virtual thread)
+ * @param pollInterval wait before polling again after an empty claim; doubles while idle
+ * @param maxPollInterval upper bound for the idle backoff
+ * @param leaseDuration how long a claim is valid ({@code lease_until = now() + leaseDuration})
+ * @param shutdownGrace how long in-flight tasks may run after shutdown starts before their leases are released
+ * @param randomSeed optional seed for the random source of {@code fail.randomly} (reproducible failures)
  */
 @ConfigurationProperties(prefix = "flowyard.worker")
-public record WorkerProperties(String id) {
+public record WorkerProperties(
+        String id,
+        @DefaultValue("true") boolean enabled,
+        @DefaultValue("8") int concurrency,
+        @DefaultValue("200ms") Duration pollInterval,
+        @DefaultValue("2s") Duration maxPollInterval,
+        @DefaultValue("30s") Duration leaseDuration,
+        @DefaultValue("20s") Duration shutdownGrace,
+        Long randomSeed) {
+
+    public WorkerProperties {
+        if (concurrency < 1) {
+            throw new IllegalArgumentException("flowyard.worker.concurrency must be at least 1");
+        }
+        if (pollInterval.isNegative() || pollInterval.isZero() || maxPollInterval.compareTo(pollInterval) < 0) {
+            throw new IllegalArgumentException("flowyard.worker poll intervals must be positive and max >= initial");
+        }
+    }
+
+    /** Defaults with the given id; convenient for tests. */
+    public static WorkerProperties withId(String id) {
+        return new WorkerProperties(id, true, 8, Duration.ofMillis(200), Duration.ofSeconds(2),
+                Duration.ofSeconds(30), Duration.ofSeconds(20), null);
+    }
 }
