@@ -25,11 +25,30 @@ start it with `POST /workflows/{name}/runs`. A complete 15-task example lives in
 | `tasks[].key` | yes | Unique within the workflow, same pattern as `name`. |
 | `tasks[].handler` | yes | Handler that executes the task. Built-ins: `sleep`, `http.call`, `fail.randomly`, `echo`. |
 | `tasks[].dependsOn` | no | Keys of tasks that must succeed first, at most `max-depends-on`. Omitted or empty means a root task. |
-| `tasks[].input` | no | Any JSON value, passed to the handler unchanged, at most `max-input-bytes` when serialized. |
-| `tasks[].maxAttempts` | no | 1 to 100, default 3. After the last failed attempt the task is dead-lettered. |
+| `tasks[].input` | no | Any JSON value, passed to the handler unchanged (see [Built-in handlers](#built-in-handlers)), at most `max-input-bytes` when serialized. |
+| `tasks[].maxAttempts` | no | 1 to 100, default 3. Stored now; retries and dead-lettering after the last failed attempt are not active yet, so currently the first failure is final. |
 | `tasks[].idempotencyKey` | no | Template rendered once per run. Placeholders: `{runId}`, `{workflow}`, `{taskKey}`. Default `{runId}:{taskKey}`. |
 
 Unknown fields are rejected, so a typo such as `depends_on` fails loudly instead of being ignored.
+
+## Built-in handlers
+
+A task's `input` is handed to its handler unchanged; invalid input fails the attempt with a message naming
+the field. Every handler also receives the run `params`, the attempt number (1 for the first execution)
+and the task's idempotency key, and can write lines to the task log.
+
+| Handler | Input | Output |
+|---|---|---|
+| `echo` | Any JSON value. | The input, unchanged. |
+| `sleep` | `millis`: integer, 0 to 3,600,000 (required). | `{"sleptMillis": n}` |
+| `fail.randomly` | `p`: failure probability 0.0 to 1.0 (default 0.5). | `{"failed": false}`; fails with `RandomFailureException` otherwise. |
+| `http.call` | `url` (required, http/https); `method` (default `GET`); `body` (a string is sent as-is, any other JSON value as `application/json`); `headers` (object of strings); `timeoutMillis` (default 10000, at most 300000, covers the whole exchange including the response body). | `{"status": n, "body": ...}`: the body as JSON when it parses, otherwise text. Bodies over `flowyard.worker.http-max-response-bytes` (default 1 MiB) are cut to that size, stored as text and marked `"truncated": true`. |
+
+`http.call` sends the idempotency key as an `Idempotency-Key` header and treats a status of 400 or above as
+a failure. `fail.randomly` draws from an injected random source; set `flowyard.worker.random-seed`
+(`FLOWYARD_WORKER_RANDOM_SEED`) on a worker to make its sequence reproducible.
+
+How tasks are claimed, executed and completed is described in [execution-model.md](execution-model.md).
 
 ## Validation
 
@@ -124,5 +143,6 @@ READ COMMITTED; a unique-key conflict on `(name, version)` is retried up to thre
 In one transaction the API inserts the run as `RUNNING`, one `task_instance` per task (tasks without
 dependencies `READY` with `available_at = now()`, all others `PENDING`, `attempt = 0`,
 `max_attempts` and `input` from the definition, idempotency key rendered) and then one `task_edge`
-row per dependency. A run always uses the definition version it was created from, so registering a
+row per dependency. `attempt = 0` means "never started"; each claim by a worker increments it.
+A run always uses the definition version it was created from, so registering a
 new version never changes runs that already exist.
