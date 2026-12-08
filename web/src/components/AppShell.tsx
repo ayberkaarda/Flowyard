@@ -77,6 +77,7 @@ export function AppShell() {
               <NavLink to="/dead-letters">
                 Dead letters <DeadLetterBadge />
               </NavLink>
+              <NavLink to="/internals">Internals</NavLink>
             </nav>
             <span className="grow" />
             <ThemeToggle />
