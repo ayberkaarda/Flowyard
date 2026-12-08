@@ -63,7 +63,8 @@ import org.springframework.beans.factory.annotation.Value;
  * <p>Redirects (301, 302, 303, 307, 308) are followed by this handler, at most
  * {@code flowyard.worker.http.max-redirects} (default 5), and every hop is checked against the destination policy
  * again. 303, and 301/302 after a method other than GET or HEAD, continue as GET without a body; 307 and 308 keep
- * method and body. Once a redirect leaves the origin (scheme, host and port) of the original URL, only
+ * method and body, but only within the origin: a 307 or 308 that would send the body to another origin fails the
+ * attempt, and so does any redirect from https to http. Once a redirect leaves the origin (scheme, host and port) of the original URL, only
  * {@code Accept}, {@code Accept-Language}, {@code User-Agent} and, while a body is still sent, {@code Content-Type}
  * are sent on; every other author header, including {@code Authorization}, {@code Cookie} and
  * {@code Idempotency-Key}, is dropped. Redirects within the origin keep all headers.
@@ -262,6 +263,7 @@ public class HttpCallHandler implements Handler, AutoCloseable {
                         method = "GET";
                         body = null;
                     }
+                    checkRedirect(uri, next, status, body != null);
                     crossOrigin |= !sameOrigin(start, next);
                     uri = next;
                     continue;
@@ -298,6 +300,20 @@ public class HttpCallHandler implements Handler, AutoCloseable {
             return checkedUri(next, "redirect location");
         } catch (IllegalArgumentException e) {
             throw new IOException(e.getMessage() + ": " + next);
+        }
+    }
+
+    /**
+     * Refuses a redirect from https to http (the response and anything sent on would travel in clear text), and a
+     * 307 or 308 that would carry the request body to another origin.
+     */
+    static void checkRedirect(URI from, URI to, int status, boolean bodyCarried) throws IOException {
+        if ("https".equalsIgnoreCase(from.getScheme()) && "http".equalsIgnoreCase(to.getScheme())) {
+            throw new IOException("http.call refuses a redirect from https to http: " + from + " -> " + to);
+        }
+        if (bodyCarried && (status == 307 || status == 308) && !sameOrigin(from, to)) {
+            throw new IOException("http.call refuses a " + status + " redirect that would send the request body to "
+                    + "another origin: " + from + " -> " + to);
         }
     }
 

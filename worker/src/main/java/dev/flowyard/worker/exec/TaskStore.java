@@ -106,6 +106,23 @@ public class TaskStore {
                 .update() == 1);
     }
 
+    /**
+     * Hands the task back after its outcome could not be recorded because the database failed: the attempt is
+     * taken back, {@code release_count} goes up and the task waits {@code delay} before it can run again.
+     */
+    public boolean releaseUnrecorded(ClaimedTask task, Duration delay) {
+        return withRetry(() -> jdbc.sql(ExecutionSql.RELEASE_UNRECORDED)
+                .param("id", task.id())
+                .param("leaseToken", task.leaseToken())
+                .param("delayMillis", delay.toMillis())
+                .update() == 1);
+    }
+
+    /** Live leases held under {@code workerId}. */
+    public long liveLeases(String workerId) {
+        return jdbc.sql(ExecutionSql.LIVE_LEASES_OF_WORKER).param("workerId", workerId).query(Long.class).single();
+    }
+
     /** Hands the task back as READY and keeps the attempt counted: it failed, but the failure could not be stored. */
     public boolean releaseCounted(ClaimedTask task) {
         return withRetry(() -> jdbc.sql(ExecutionSql.RELEASE_COUNTED)

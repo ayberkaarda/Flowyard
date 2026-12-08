@@ -21,8 +21,9 @@ import java.util.stream.Collectors;
  * link-local ({@code 169.254/16} with cloud metadata, {@code fe80::/10}), shared address space / CGNAT
  * ({@code 100.64/10}), IETF protocol assignments ({@code 192.0.0/24}), benchmarking ({@code 198.18/15}), reserved and
  * broadcast ({@code 240/4}) and multicast ({@code 224/4}, {@code ff00::/8}). IPv6 addresses that embed an IPv4
- * address (IPv4-mapped, IPv4-compatible, NAT64 {@code 64:ff9b::/96}, 6to4 {@code 2002::/16}) are judged by that
- * IPv4 address. A name with several addresses is refused when any of them is refused.
+ * address (IPv4-mapped, IPv4-compatible, IPv4-translated/SIIT {@code ::ffff:0:0/96}, NAT64 {@code 64:ff9b::/96},
+ * 6to4 {@code 2002::/16}, ISATAP interface identifiers) are judged by that IPv4 address; local-use NAT64
+ * ({@code 64:ff9b:1::/48}) and Teredo ({@code 2001::/32}) are refused outright. A name with several addresses is refused when any of them is refused.
  *
  * <p>Allowed anyway: a URL host listed in {@code allowHosts} (any address), and addresses inside {@code allowCidrs}.
  */
@@ -112,6 +113,14 @@ public final class HttpDestinationPolicy {
     /** Why the address is not public, or {@code null} when it is. */
     static String refusedBecause(InetAddress address) {
         if (address instanceof Inet6Address v6) {
+            byte[] b6 = v6.getAddress();
+            if (b6[0] == 0 && b6[1] == 0x64 && b6[2] == (byte) 0xff && b6[3] == (byte) 0x9b && b6[4] == 0
+                    && b6[5] == 1) {
+                return "local-use NAT64 (64:ff9b:1::/48)";
+            }
+            if (b6[0] == 0x20 && b6[1] == 0x01 && b6[2] == 0 && b6[3] == 0) {
+                return "Teredo (2001::/32)";
+            }
             Inet4Address embedded = embeddedIpv4(v6.getAddress());
             if (embedded != null) {
                 String reason = refusedBecause(embedded);
@@ -182,6 +191,12 @@ public final class HttpDestinationPolicy {
             }
         } else if (b[0] == 0x20 && b[1] == 0x02) {
             v4 = new byte[] {b[2], b[3], b[4], b[5]};
+        } else if (allZero(b, 0, 8) && b[8] == (byte) 0xff && b[9] == (byte) 0xff && b[10] == 0 && b[11] == 0) {
+            // IPv4-translated (SIIT, ::ffff:0:a.b.c.d).
+            v4 = new byte[] {b[12], b[13], b[14], b[15]};
+        } else if ((b[8] & 0xfd) == 0 && b[9] == 0 && b[10] == 0x5e && b[11] == (byte) 0xfe) {
+            // ISATAP interface identifier (::0:5efe:a.b.c.d or ::200:5efe:a.b.c.d) under any prefix.
+            v4 = new byte[] {b[12], b[13], b[14], b[15]};
         }
         if (v4 == null) {
             return null;
@@ -191,6 +206,15 @@ public final class HttpDestinationPolicy {
         } catch (UnknownHostException e) {
             return null;
         }
+    }
+
+    private static boolean allZero(byte[] b, int from, int to) {
+        for (int i = from; i < to; i++) {
+            if (b[i] != 0) {
+                return false;
+            }
+        }
+        return true;
     }
 
     static String normalize(String host) {

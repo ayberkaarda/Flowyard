@@ -9,6 +9,7 @@ import com.sun.net.httpserver.HttpServer;
 import dev.flowyard.worker.handler.TaskContext;
 import java.io.IOException;
 import java.net.InetSocketAddress;
+import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.util.List;
 import java.util.Map;
@@ -111,6 +112,53 @@ class HttpCallDestinationTest {
     }
 
     @Test
+    void blocksIpv6TransitionAddressesThatCanCarryInternalIpv4() {
+        HttpCallHandler handler = handler(List.of(), List.of());
+        for (String url : List.of("http://[::ffff:0:127.0.0.1]/", "http://[::ffff:0:a9fe:a9fe]/",
+                "http://[64:ff9b:1::a9fe:a9fe]/", "http://[64:ff9b:1:ffff::1]/",
+                "http://[2001:0:4136:e378:8000:63bf:3fff:fdd2]/", "http://[2001:db8:1::5efe:7f00:1]/",
+                "http://[2001:db8:1:0:200:5efe:a00:1]/")) {
+            assertThatThrownBy(() -> handler.handle(context("{\"url\": \"%s\", \"timeoutMillis\": 2000}"
+                    .formatted(url))))
+                    .as(url)
+                    .hasMessageContaining("blocked");
+        }
+    }
+
+    @Test
+    void httpsToHttpDowngradeIsNotFollowed() {
+        URI secure = URI.create("https://a.example/x");
+        assertThatThrownBy(() -> HttpCallHandler.checkRedirect(secure, URI.create("http://a.example/y"), 302, false))
+                .hasMessageContaining("https to http");
+        assertThatThrownBy(() -> HttpCallHandler.checkRedirect(secure, URI.create("http://b.example/y"), 307, true))
+                .hasMessageContaining("https to http");
+    }
+
+    @Test
+    void a307Or308ToAnotherOriginDoesNotCarryTheBody() throws Exception {
+        recordHeaders(other, "/sink");
+        redirect(allowed, "/post-307", 307, base(other) + "/sink");
+        redirect(allowed, "/post-308", 308, base(other) + "/sink");
+        HttpCallHandler handler = loopbackAllowed();
+        for (String path : List.of("/post-307", "/post-308")) {
+            assertThatThrownBy(() -> handler.handle(context(
+                    "{\"url\": \"%s%s\", \"method\": \"POST\", \"body\": {\"secret\": \"body-marker\"}}"
+                            .formatted(base(allowed), path))))
+                    .as(path)
+                    .hasMessageContaining("another origin");
+        }
+        assertThat(seen).doesNotContainKey("/sink");
+        // Without a body the same redirect is followed, and within the origin the body is kept.
+        recordHeaders(allowed, "/same-sink");
+        redirect(allowed, "/post-same", 307, "/same-sink");
+        handler.handle(context("{\"url\": \"%s/post-307\"}".formatted(base(allowed))));
+        assertThat(seen).containsKey("/sink");
+        handler.handle(context("{\"url\": \"%s/post-same\", \"method\": \"POST\", \"body\": \"x\"}"
+                .formatted(base(allowed))));
+        assertThat(seen.get("/same-sink")).startsWith("POST");
+    }
+
+    @Test
     void blocksAHostNameThatResolvesToLoopback() {
         HttpCallHandler handler = handler(List.of(), List.of());
         String url = "http://localhost:" + allowed.getAddress().getPort() + "/x";
@@ -127,7 +175,7 @@ class HttpCallDestinationTest {
         assertThatThrownBy(() -> handler.handle(context("{\"url\": \"%s/to-metadata\", \"timeoutMillis\": 2000}"
                 .formatted(base(allowed))))).hasMessageContaining("blocked").hasMessageContaining("169.254.169.254");
         assertThatThrownBy(() -> handler.handle(context(
-                "{\"url\": \"%s/to-private\", \"method\": \"POST\", \"body\": \"x\", \"timeoutMillis\": 2000}"
+                "{\"url\": \"%s/to-private\", \"method\": \"DELETE\", \"timeoutMillis\": 2000}"
                         .formatted(base(allowed))))).hasMessageContaining("blocked").hasMessageContaining("10.0.0.7");
     }
 

@@ -48,7 +48,8 @@ public final class ExecutionSql {
             WHERE t.id = c.id AND t.state = 'READY'
             RETURNING t.id, t.run_id, t.task_key, t.handler, t.attempt, t.max_attempts, t.lease_token,
                       t.idempotency_key, t.input::text AS input, t.timeout_ms AS timeout_millis,
-                      (SELECT r.params::text FROM run r WHERE r.id = t.run_id) AS params""";
+                      (SELECT r.params::text FROM run r WHERE r.id = t.run_id) AS params,
+                      t.release_count AS releases""";
 
     /**
      * Serializes completions of one run, so two parents finishing concurrently cannot both miss the promotion of
@@ -81,6 +82,19 @@ public final class ExecutionSql {
             UPDATE task_instance
             SET state = 'READY', available_at = now(), lease_until = NULL, lease_token = NULL, worker_id = NULL,
                 attempt = GREATEST(attempt - 1, 0), updated_at = now()
+            WHERE id = :id AND lease_token = :leaseToken AND state = 'RUNNING'""";
+
+    /**
+     * Fenced release after the outcome could not be recorded because the database failed: like {@link #RELEASE}
+     * the attempt is taken back, but {@code release_count} goes up and the task waits {@code :delayMillis} before
+     * it can be claimed again. Workers stop releasing once {@code release_count} reaches their limit and record a
+     * counted failure instead. Parameters: {@code id}, {@code leaseToken}, {@code delayMillis}.
+     */
+    public static final String RELEASE_UNRECORDED = """
+            UPDATE task_instance
+            SET state = 'READY', available_at = now() + :delayMillis * interval '1 millisecond', lease_until = NULL,
+                lease_token = NULL, worker_id = NULL, attempt = GREATEST(attempt - 1, 0),
+                release_count = release_count + 1, updated_at = now()
             WHERE id = :id AND lease_token = :leaseToken AND state = 'RUNNING'""";
 
     /**
@@ -165,6 +179,14 @@ public final class ExecutionSql {
             INSERT INTO task_log (task_instance_id, attempt, level, message)
             VALUES (:taskId, :attempt, :level, :message)""";
 
+    /**
+     * Number of live leases held under a worker id; a worker starting with an id that already holds some shares it
+     * with another process. Parameter: {@code workerId}.
+     */
+    public static final String LIVE_LEASES_OF_WORKER = """
+            SELECT count(*) FROM task_instance
+            WHERE worker_id = :workerId AND state = 'RUNNING' AND lease_until > now()""";
+
     // ---- Failed attempts: retry with backoff or dead-letter (AttemptFailures), run under LOCK_RUN. ----
 
     /**
@@ -186,7 +208,7 @@ public final class ExecutionSql {
     public static final String SCHEDULE_RETRY = """
             UPDATE task_instance
             SET state = 'READY', available_at = now() + :delayMillis * interval '1 millisecond', error = :error,
-                lease_until = NULL, lease_token = NULL, worker_id = NULL, updated_at = now()
+                lease_until = NULL, lease_token = NULL, worker_id = NULL, release_count = 0, updated_at = now()
             WHERE id = :id AND lease_token = :leaseToken AND state = 'RUNNING'""";
 
     /** Terminal failure after the last attempt. Parameters: {@code id}, {@code leaseToken}, {@code error}. */
@@ -237,7 +259,7 @@ public final class ExecutionSql {
     /** Gives a dead task a fresh start: attempt 0, READY now. Parameter: {@code taskId}. */
     public static final String REQUEUE_TASK = """
             UPDATE task_instance
-            SET state = 'READY', attempt = 0, available_at = now(), error = NULL, output = NULL,
+            SET state = 'READY', attempt = 0, release_count = 0, available_at = now(), error = NULL, output = NULL,
                 lease_until = NULL, lease_token = NULL, worker_id = NULL, updated_at = now()
             WHERE id = :taskId AND state = 'DEAD'""";
 

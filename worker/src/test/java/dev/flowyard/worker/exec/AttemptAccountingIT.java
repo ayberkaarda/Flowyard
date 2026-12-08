@@ -257,6 +257,61 @@ class AttemptAccountingIT extends ExecutionIT {
         }
     }
 
+    // ---- N-2: a success that keeps failing to be recorded is released only a bounded number of times. ----
+
+    @Test
+    @Timeout(60)
+    void aSuccessThatKeepsFailingTransientlyIsReleasedOnlyABoundedNumberOfTimes() throws Exception {
+        UUID runId = createRun(List.of(Spec.of("stuck", "ok", "{}")), new Retry(1, 0, 0, 60_000));
+        UUID id = taskId(runId, "stuck");
+        // Every success write of this task loses a deadlock (40P01): transient, retried, never recorded.
+        jdbc.execute("""
+                CREATE OR REPLACE FUNCTION deadlock_success() RETURNS trigger AS $$
+                BEGIN
+                    IF NEW.id = '%s'::uuid AND NEW.state = 'SUCCEEDED' THEN
+                        RAISE EXCEPTION 'simulated deadlock' USING ERRCODE = '40P01';
+                    END IF;
+                    RETURN NEW;
+                END $$ LANGUAGE plpgsql""".formatted(id));
+        jdbc.execute("CREATE TRIGGER deadlock_success BEFORE UPDATE ON task_instance FOR EACH ROW "
+                + "EXECUTE FUNCTION deadlock_success()");
+        try {
+            startWorker("blipping", settings(1, Duration.ofSeconds(5)), HandlerRegistry.of(Map.of(
+                    "ok", counting(context -> null))));
+            assertThat(awaitRunFinished(runId, Duration.ofSeconds(30))).isEqualTo("FAILED");
+            Thread.sleep(300);
+            assertThat(executions.get(id).get()).as("executions").isBetween(2, 4);
+            assertThat(deadLetter(id)).containsEntry("attempts", 1);
+            assertThat((String) deadLetter(id).get("last_error")).contains("could not be recorded");
+        } finally {
+            jdbc.execute("DROP TRIGGER deadlock_success ON task_instance");
+            jdbc.execute("DROP FUNCTION deadlock_success()");
+        }
+    }
+
+    // ---- N-3: worker ids must be unique; a live lease under the same id is reported at startup. ----
+
+    @Test
+    @Timeout(30)
+    void startupWarnsWhenLiveLeasesAlreadyExistUnderTheSameWorkerId() throws Exception {
+        UUID runId = createRun(List.of(Spec.of("held", "echo", "{}")));
+        jdbc.update("""
+                UPDATE task_instance SET state = 'RUNNING', attempt = 1, worker_id = 'twin',
+                    lease_token = gen_random_uuid(), lease_until = now() + interval '1 minute'
+                WHERE run_id = ?""", runId);
+        Logger loopLog = (Logger) LoggerFactory.getLogger(ClaimLoop.class);
+        ListAppender<ILoggingEvent> appender = new ListAppender<>();
+        appender.start();
+        loopLog.addAppender(appender);
+        try {
+            startWorker("twin", settings(1, Duration.ofSeconds(5)), HandlerRegistry.of(Map.of()));
+            assertThat(appender.list).extracting(ILoggingEvent::getFormattedMessage)
+                    .anyMatch(m -> m.contains("worker id 'twin'") && m.contains("unique"));
+        } finally {
+            loopLog.detachAppender(appender);
+        }
+    }
+
     // ---- P1: the claim never takes more rows than requested, whatever plan the database picks. ----
 
     @Test

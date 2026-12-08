@@ -5,6 +5,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import dev.flowyard.common.execution.AttemptFailures;
 import dev.flowyard.common.execution.AttemptFailures.Outcome;
+import dev.flowyard.common.execution.Backoff;
 import dev.flowyard.common.execution.FailureKind;
 import dev.flowyard.common.execution.LogText;
 import dev.flowyard.worker.handler.Handler;
@@ -56,6 +57,12 @@ public class TaskRunner {
 
     private static final Logger log = LoggerFactory.getLogger(TaskRunner.class);
     private static final Duration HANDLER_STOP_WAIT = Duration.ofSeconds(1);
+    /**
+     * How often a task may be handed back because its success could not be recorded (database failing) before the
+     * attempt counts as failed. With the retry policy on top, a task runs at most
+     * {@code (MAX_UNRECORDED_RELEASES + 1) * maxAttempts} times.
+     */
+    static final int MAX_UNRECORDED_RELEASES = 3;
     /** Upper bound of how often the supervisor checks an in-flight heartbeat. */
     private static final Duration MAX_HEARTBEAT_POLL = Duration.ofMillis(50);
 
@@ -289,9 +296,16 @@ public class TaskRunner {
                 lostLease(task, "success");
             }
         } catch (TransientDataAccessException | DataAccessResourceFailureException e) {
-            // The database is unreachable, not the outcome at fault: hand the task back without spending an attempt.
             log.error("Could not record success of task {} ({})", task.id(), task.taskKey(), e);
-            releaseQuietly(task, "success could not be recorded");
+            if (task.releases() >= MAX_UNRECORDED_RELEASES) {
+                // Handed back often enough: a write that keeps failing must not re-run the task without bound.
+                recordFailure(task, FailureKind.HANDLER_ERROR, "outcome could not be recorded after "
+                        + (task.releases() + 1) + " executions: " + AttemptFailures.describe(rootCause(e)));
+                return;
+            }
+            // The database is failing, not the outcome at fault: hand the task back without spending an attempt,
+            // after a growing delay.
+            releaseUnrecordedQuietly(task, unrecordedReleaseDelay(task.releases()));
         } catch (RuntimeException e) {
             // The database rejects this outcome; releasing would only run the task again and again with the same
             // result. It is a failed attempt under the retry policy.
@@ -366,6 +380,27 @@ public class TaskRunner {
             handlerThread.join(HANDLER_STOP_WAIT);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
+        }
+    }
+
+    /** Delay before a task whose outcome could not be recorded may run again: 500 ms, 1 s, 2 s, ... up to 30 s. */
+    static Duration unrecordedReleaseDelay(int releases) {
+        return Duration.ofMillis(Backoff.ceilingMillis(releases + 1, 250, 30_000));
+    }
+
+    private void releaseUnrecordedQuietly(ClaimedTask task, Duration delay) {
+        Thread.interrupted();
+        try {
+            if (store.releaseUnrecorded(task, delay)) {
+                log.warn("Released task {} ({}, attempt {}) back to READY in {} ms: success could not be recorded "
+                        + "(release {} of {})", task.id(), task.taskKey(), task.attempt(), delay.toMillis(),
+                        task.releases() + 1, MAX_UNRECORDED_RELEASES);
+            } else {
+                lostLease(task, "release");
+            }
+        } catch (RuntimeException e) {
+            log.error("Could not release task {} ({}); it stays RUNNING until its lease expires", task.id(),
+                    task.taskKey(), e);
         }
     }
 

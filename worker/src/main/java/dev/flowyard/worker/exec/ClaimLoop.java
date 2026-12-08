@@ -62,9 +62,28 @@ public class ClaimLoop {
         if (loopThread != null) {
             throw new IllegalStateException("claim loop already started");
         }
+        warnIfWorkerIdInUse();
         loopThread = Thread.ofVirtual().name("claim-loop-" + workerId).start(this::loop);
         log.info("Claim loop started for worker {} (concurrency {}, lease {})", workerId, settings.concurrency(),
                 settings.leaseDuration());
+    }
+
+    /**
+     * Worker ids must be unique: a worker hands back every task leased to its id that it is not running (after a
+     * lost claim reply), so two processes sharing an id could hand back each other's live tasks. A live lease under
+     * this id at startup means another process (or a previous one whose leases have not expired yet) uses it.
+     */
+    private void warnIfWorkerIdInUse() {
+        try {
+            long live = store.liveLeases(workerId);
+            if (live > 0) {
+                log.warn("worker id '{}' already holds {} live lease(s): another process may be using the same id. "
+                        + "Worker ids must be unique (FLOWYARD_WORKER_ID); tasks of a previous process with this id "
+                        + "are reclaimed once their leases expire", workerId, live);
+            }
+        } catch (RuntimeException e) {
+            log.debug("Could not check whether worker id {} is in use: {}", workerId, LogText.clean(e.getMessage()));
+        }
     }
 
     public boolean isRunning() {
