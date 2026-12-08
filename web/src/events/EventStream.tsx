@@ -1,5 +1,6 @@
 import { useQueryClient } from '@tanstack/react-query';
 import { useEffect, useState, type ReactNode } from 'react';
+import { fetchEventTicket } from '../api/tickets';
 import { eventsUrl, openEventStream, type StreamStatus } from './connection';
 import { createDispatcher } from './dispatch';
 import { StreamStatusContext } from './streamContext';
@@ -16,7 +17,8 @@ export function EventStream({ runId, children }: { runId: string | null; childre
     if (typeof EventSource === 'undefined') return undefined;
     const dispatcher = createDispatcher(client);
     const close = openEventStream({
-      url: eventsUrl(runId),
+      // A fresh single-use ticket before every (re)connect; the token never enters a URL.
+      resolveUrl: async () => eventsUrl((await fetchEventTicket()).ticket, runId),
       onEvent: dispatcher.dispatch,
       onOpen: () => {
         dispatcher.resync(runId);
