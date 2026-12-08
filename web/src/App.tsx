@@ -1,10 +1,12 @@
 import { lazy, Suspense } from 'react';
 import { Navigate, Route, Routes } from 'react-router';
+import { RequireAuth } from './auth/RequireAuth';
 import { AppShell } from './components/AppShell';
 import { DeadLettersPage } from './pages/DeadLettersPage';
 import { NotFoundPage } from './pages/NotFoundPage';
 import { RegisterWorkflowPage } from './pages/RegisterWorkflowPage';
 import { RunsPage } from './pages/RunsPage';
+import { SignInPage } from './pages/SignInPage';
 import { WorkflowsPage } from './pages/WorkflowsPage';
 
 // The graph (React Flow and dagre) is the heaviest part; load it with the run page only.
@@ -13,7 +15,14 @@ const RunDetailPage = lazy(() => import('./pages/RunDetailPage').then((m) => ({ 
 export function App() {
   return (
     <Routes>
-      <Route element={<AppShell />}>
+      <Route path="sign-in" element={<SignInPage />} />
+      <Route
+        element={
+          <RequireAuth>
+            <AppShell />
+          </RequireAuth>
+        }
+      >
         <Route index element={<Navigate to="/runs" replace />} />
         <Route path="runs" element={<RunsPage />} />
         <Route

@@ -62,8 +62,6 @@ export function toTask(raw: unknown): RunTask {
     availableAt: strOrNull(o.availableAt),
     error: strOrNull(o.error),
     idempotencyKey: strOrNull(o.idempotencyKey),
-    input: o.input ?? null,
-    output: o.output ?? null,
     createdAt: strOrNull(o.createdAt),
     updatedAt: strOrNull(o.updatedAt),
     startedAt: strOrNull(o.startedAt),
@@ -129,6 +127,8 @@ export function toTaskDetail(raw: unknown): TaskDetail {
   return {
     ...toTask(raw),
     runId: str(o.runId),
+    input: o.input ?? null,
+    output: o.output ?? null,
     attempts: arr(o.attempts)
       .map(toAttempt)
       .filter((a) => a.attempt > 0)

@@ -151,6 +151,30 @@ export function useStartRun() {
   });
 }
 
+/** The run payload a cancel answers with, folded into the cached run without losing its graph. */
+function applyCancelled(previous: RunDetail | undefined, fresh: RunDetail): RunDetail | undefined {
+  if (fresh.tasks.length > 0) return mergeRunSnapshot(previous, fresh);
+  if (!previous) return previous;
+  return { ...previous, state: fresh.state || 'CANCELLED', finishedAt: fresh.finishedAt ?? previous.finishedAt };
+}
+
+/** POST /runs/{id}/cancel: 200 with the cancelled run, 409 when the run had already finished. */
+export function useCancelRun() {
+  const client = useQueryClient();
+  return useMutation({
+    mutationFn: async (runId: string) => toRunDetail(await apiPost(`/runs/${encodeURIComponent(runId)}/cancel`)),
+    onSuccess: (run, runId) => {
+      client.setQueryData<RunDetail>(keys.run(runId), (previous) => applyCancelled(previous, { ...run, id: run.id || runId }));
+      void client.invalidateQueries({ queryKey: keys.run(runId) });
+      void client.invalidateQueries({ queryKey: keys.runsAll });
+    },
+    onError: (_error, runId) => {
+      // A 409 means the run finished meanwhile: show what it ended as.
+      void client.invalidateQueries({ queryKey: keys.run(runId) });
+    },
+  });
+}
+
 export function useRequeue() {
   const client = useQueryClient();
   return useMutation({

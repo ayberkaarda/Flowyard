@@ -1,3 +1,4 @@
+import { readToken, rejectToken } from '../auth/token';
 import type { Problem, Violation } from './types';
 import { arr, obj } from './normalize';
 
@@ -46,11 +47,18 @@ function toProblem(body: unknown): Problem | null {
   };
 }
 
-async function request(path: string, init: RequestInit): Promise<unknown> {
+interface RequestOptions {
+  /** Sign-in checks a token before storing it: a 401 then belongs to the form, not the session. */
+  token?: string;
+}
+
+async function request(path: string, init: RequestInit, options: RequestOptions = {}): Promise<unknown> {
   let response: Response;
+  const token = options.token ?? readToken();
+  const headers = new Headers(init.headers);
+  headers.set('Accept', 'application/json, application/problem+json');
+  if (token) headers.set('Authorization', `Bearer ${token}`);
   try {
-    const headers = new Headers(init.headers);
-    headers.set('Accept', 'application/json, application/problem+json');
     response = await fetch(`${API_BASE}${path}`, { ...init, headers });
   } catch (error) {
     if (init.signal?.aborted) throw error;
@@ -67,6 +75,8 @@ async function request(path: string, init: RequestInit): Promise<unknown> {
     }
   }
   if (!response.ok) {
+    // The token is missing, wrong or was rotated: drop it, and the app returns to sign-in.
+    if (response.status === 401 && options.token === undefined) rejectToken();
     // A proxy answering for a missing backend has no JSON body: treat it as unreachable.
     if ((response.status === 502 || response.status === 503 || response.status === 504) && body === null) {
       throw new NetworkError(new Error(`status ${response.status}`));
@@ -91,4 +101,9 @@ export function apiPost(path: string, body?: unknown): Promise<unknown> {
 /** Sends text that is already JSON (the register form posts what the user typed). */
 export function apiPostRaw(path: string, json: string): Promise<unknown> {
   return request(path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: json });
+}
+
+/** Asks the API whether `token` is accepted, without storing it or touching the session. */
+export async function verifyToken(token: string): Promise<void> {
+  await request('/runs?page=0&size=1', { method: 'GET' }, { token });
 }
