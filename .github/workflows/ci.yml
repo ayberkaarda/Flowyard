@@ -89,8 +89,24 @@ jobs:
       - name: Start stack
         working-directory: .
         run: docker compose up -d --build --wait --wait-timeout 180
+      - name: Read Playwright version
+        id: playwright
+        run: |
+          version="$(grep -m1 -oE "'@playwright/test@[0-9][^']*'" pnpm-lock.yaml | sed -E "s/.*@([^@']+)'$/\1/")"
+          test -n "$version"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - name: Cache Playwright browsers
+        id: playwright-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-${{ steps.playwright.outputs.version }}-chromium
       - name: Install Chromium
+        if: steps.playwright-cache.outputs.cache-hit != 'true'
         run: pnpm exec playwright install --with-deps chromium
+      - name: Install Chromium system dependencies
+        if: steps.playwright-cache.outputs.cache-hit == 'true'
+        run: pnpm exec playwright install-deps chromium
       - name: End-to-end tests (headless)
         run: pnpm e2e
       - name: Upload Playwright report
@@ -112,3 +128,24 @@ jobs:
         if: always()
         working-directory: .
         run: docker compose down -v
+
+  # Tiny benchmark run on pushes to main: proves scripts/bench.sh still works. Runner numbers are not comparable.
+  bench-smoke:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    needs: [smoke]
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - name: Benchmark (1 and 2 workers, 200 tasks, no recovery test)
+        run: >
+          bash scripts/bench.sh --workers "1 2" --tasks 200 --warmup 50 --chain 10 --no-recovery
+          --out bench-results/benchmarks.md
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: bench-results
+          path: bench-results
+          if-no-files-found: ignore
+          retention-days: 30
