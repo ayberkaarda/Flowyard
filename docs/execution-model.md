@@ -11,13 +11,17 @@ Each worker runs one claim loop with `concurrency` slots (default 8). Whenever s
 to that many tasks in a single statement:
 
 ```sql
+WITH candidates AS MATERIALIZED (
+    SELECT id FROM task_instance
+    WHERE state = 'READY' AND available_at <= now()
+    ORDER BY available_at
+    LIMIT :limit
+    FOR UPDATE SKIP LOCKED)
 UPDATE task_instance t
 SET state = 'RUNNING', worker_id = :workerId, lease_token = gen_random_uuid(),
     lease_until = now() + :leaseMillis * interval '1 millisecond', attempt = t.attempt + 1
-WHERE t.id IN (SELECT id FROM task_instance
-               WHERE state = 'READY' AND available_at <= now()
-               ORDER BY available_at
-               FOR UPDATE SKIP LOCKED LIMIT :limit)
+FROM candidates c
+WHERE t.id = c.id AND t.state = 'READY'
 RETURNING ...
 ```
 
@@ -26,9 +30,38 @@ for them or getting them too, so a task is handed to one worker only. Each claim
 virtual thread. When a claim returns nothing the loop waits `poll-interval` (default 200 ms), doubling
 up to `max-poll-interval` (default 2 s) while the queue stays empty; any claimed task resets the wait.
 
-`attempt` counts claims: run creation stores `0` ("never started") and every claim adds one, so a
-handler always sees `attempt >= 1` and log lines are tagged with the execution that wrote them. A requeue
-from the dead-letter queue resets it to `0`.
+The candidates are picked in a `MATERIALIZED` CTE, which PostgreSQL evaluates exactly once, so the `LIMIT`
+holds whatever plan the planner chooses (an `IN (subquery ... LIMIT n)` can be re-scanned by a semi-join and
+claim far more rows than asked for). The claim loop still checks the result: should a claim ever return more
+rows than it has free slots, it runs only as many as there are slots, hands the rest back with a fenced
+release and keeps claiming.
+
+A claim call that fails may still have committed (the reply was lost to a connection reset or a socket
+timeout). Before it claims again, the loop hands back every task leased to its worker id that it is not
+running, with the attempt taken back, instead of leaving them `RUNNING` until the reaper counts their lease
+as expired.
+
+### Attempt accounting
+
+`attempt` is the number of counted attempts, including the one running now: run creation stores `0`
+("never started") and every claim adds one, so a handler always sees `attempt >= 1` and log lines are
+tagged with the execution that wrote them. Only real attempt failures spend the budget:
+
+| Event | Counted |
+|---|---|
+| Handler throws (any exception or error, including `OutOfMemoryError`), unknown handler, invalid input | yes |
+| Attempt runs longer than `timeoutMillis` | yes |
+| Outcome the database rejects (for example an output with a NUL character) | yes |
+| Lease expires (worker crashed, was killed or lost the database while the task ran) | yes, by the reaper |
+| Release on shutdown | no: the release takes the claim's increment back |
+| Release because the database was unreachable while recording a success | no |
+| Claim whose reply was lost, or that was too old to start | no |
+
+A release that does not count sets `attempt = attempt - 1` in the same fenced update, so a stored `attempt`
+never exceeds `max_attempts` and a dead letter always reports `attempts <= maxAttempts`. A released
+attempt and the attempt that follows it share a number in the task log. An expired lease always counts: the
+reaper cannot tell whether the handler had started, and it may have had side effects. A requeue from the
+dead-letter queue resets `attempt` to `0`.
 
 ## Heartbeats
 
@@ -50,6 +83,12 @@ heartbeat interval must be shorter than half the lease (the worker refuses to st
   discarding its result, so the handler is stopped before the reaper can hand the task to another worker.
   Each renewal runs on its own thread and the supervisor judges this on its own clock (measured from the
   start of the last successful call), so a call that never returns cannot stall it.
+
+The first lease window, and the attempt timeout, are measured from the moment the claim was sent, not from
+the handler start: the lease the claim wrote can be no older. Nothing blocks the handler start on the
+database: the `attempt N started on worker W` line is written asynchronously (later lines of the attempt
+wait for it, so the task log keeps its order). If a task's claim is already `lease - heartbeat interval` old
+when its thread starts, it is handed back without running.
 
 Database calls are bounded as well: the worker's pool uses a 5 s connection timeout and the PostgreSQL
 driver a 5 s connect and 10 s socket timeout (`FLOWYARD_DB_CONNECTION_TIMEOUT`,
@@ -190,13 +229,30 @@ of the new attempts reuse the attempt numbers from 1.
 ## When the outcome cannot be recorded
 
 Database writes retry transient errors up to three times; fencing makes a retry after an unseen commit
-harmless. If recording a success or a failure still fails, the worker releases the lease with a fenced
-update (`READY`, no worker, no token), so the task runs again on some worker: execution is at-least-once,
-which is what idempotency keys are for. Only when the release fails too does the task stay `RUNNING`
-until its lease expires and the reaper reclaims it.
+harmless. What happens next depends on why the write failed:
 
-Anything a handler throws counts as a failed attempt, including `StackOverflowError` and other errors.
-The exception is `OutOfMemoryError`: the worker releases the task if it can and lets the error propagate.
+- **The database rejects the outcome** (an output containing a NUL character, which `jsonb` cannot store,
+  or any other non-transient data error): running the task again would only produce the same outcome, so
+  this is a failed attempt (`HANDLER_ERROR`, error `output could not be stored: ...`) under the retry
+  policy: retry after backoff, then the dead-letter queue. Outputs are checked for NUL before the write.
+- **The database is unreachable** (transient or resource failure while recording a success): the worker
+  releases the lease with a fenced update (`READY`, no worker, no token) and takes the attempt back, so the
+  task runs again on some worker: execution is at-least-once, which is what idempotency keys are for.
+- **Recording a failure fails**: the task is released and the attempt stays counted.
+
+Only when the release fails too does the task stay `RUNNING` until its lease expires and the reaper
+reclaims it. Error texts are stored with control characters escaped, so a failure can always be recorded.
+
+Anything a handler throws counts as a failed attempt, including `StackOverflowError`, other errors and
+`OutOfMemoryError`. After an `OutOfMemoryError` the worker records the failure if it can and lets the error
+propagate, so a handler that always exhausts the heap ends in the dead-letter queue instead of looping.
+
+## Log text
+
+Handler errors, task log messages and HTTP details come from task authors and remote servers. Before they
+reach the worker log, `task_log`, `task_instance.error` or `dead_letter.last_error`, CR, LF and tab are
+written as `\r`, `\n` and `\t`, and every other control character (C0, DEL, C1, U+2028, U+2029, lone
+surrogates) as `\uXXXX` (`LogText` in `common`), so they cannot forge log lines.
 
 ## Safety sweep
 
@@ -218,8 +274,9 @@ tasks stop being candidates once those are marked. Disable the sweep and the rea
 
 On shutdown a worker stops claiming and gives in-flight tasks `shutdown-grace` (default 20 s) to finish
 and record their results; their heartbeats continue meanwhile. Tasks still running after that are interrupted and released: a fenced update
-puts them back to `READY` without a worker or lease so another worker picks them up. Their `attempt`
-stays incremented.
+puts them back to `READY` without a worker or lease so another worker picks them up. A shutdown is not a
+failure: the release takes the attempt back, so restarts and deployments never move a task closer to the
+dead-letter queue.
 
 ## Worker settings
 
@@ -236,6 +293,15 @@ stays incremented.
 | `enabled` | `FLOWYARD_WORKER_ENABLED` | true |
 
 `flowyard.worker.http-max-response-bytes` (default 1048576) caps how much of an `http.call` response is read.
+
+`http.call` reaches public addresses only unless allowed (see
+[workflow-definition.md](workflow-definition.md#httpcall-destinations-and-redirects)):
+
+| Property (`flowyard.worker.http.*`) | Environment | Default |
+|---|---|---|
+| `allow-hosts` | `FLOWYARD_WORKER_HTTP_ALLOW_HOSTS` | empty (comma-separated host names, matched exactly) |
+| `allow-cidrs` | `FLOWYARD_WORKER_HTTP_ALLOW_CIDRS` | empty (comma-separated addresses or CIDR ranges) |
+| `max-redirects` | `FLOWYARD_WORKER_HTTP_MAX_REDIRECTS` | 5 |
 
 ## Scheduler settings (API)
 
