@@ -62,8 +62,11 @@ operator allows them. Refused by default, by the address the host name resolves 
 - link-local (`169.254.0.0/16`, including cloud metadata at `169.254.169.254`, and `fe80::/10`);
 - shared address space / CGNAT (`100.64.0.0/10`), `192.0.0.0/24`, `198.18.0.0/15`, `240.0.0.0/4` and
   broadcast, multicast (`224.0.0.0/4`, `ff00::/8`);
-- IPv6 addresses that embed one of these IPv4 addresses (IPv4-mapped, IPv4-compatible, NAT64
-  `64:ff9b::/96`, 6to4 `2002::/16`).
+- IPv6 addresses that embed one of these IPv4 addresses (IPv4-mapped, IPv4-compatible, IPv4-translated /
+  SIIT `::ffff:0:0/96`, NAT64 `64:ff9b::/96`, 6to4 `2002::/16`, ISATAP interface identifiers
+  `::0:5efe:a.b.c.d` and `::200:5efe:a.b.c.d`);
+- local-use NAT64 (`64:ff9b:1::/48`) and Teredo (`2001::/32`), refused outright. NAT64 prefixes chosen by
+  a network operator cannot be recognised; on networks that use one, block that prefix at the network level.
 
 A host name with several addresses is refused when any of them is refused. The check is made inside the
 HTTP client's DNS resolution, on the very addresses the connection is then opened to, so a name cannot
@@ -91,7 +94,12 @@ path and body by anyone who can submit a workflow.
 Redirects (`301`, `302`, `303`, `307`, `308`) are followed by the handler itself, up to `max-redirects`
 (more fail the attempt with `too many redirects`), and every hop is checked against the destination
 policy again. `303`, and `301`/`302` after a method other than `GET` or `HEAD`, continue as `GET` without a
-body; `307` and `308` keep method and body. Headers depend on the origin (scheme, host and port):
+body; `307` and `308` keep method and body within the origin. Refused, failing the attempt:
+
+- a redirect from `https` to `http` (the request and the response would travel in clear text);
+- a `307` or `308` that would send the request body to another origin (without a body it is followed).
+
+Headers depend on the origin (scheme, host and port):
 
 - redirects within the origin of the original URL keep every header;
 - once a redirect leaves that origin, only `Accept`, `Accept-Language`, `User-Agent` and, while a body is

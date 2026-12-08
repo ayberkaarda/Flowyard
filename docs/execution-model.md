@@ -54,7 +54,7 @@ tagged with the execution that wrote them. Only real attempt failures spend the 
 | Outcome the database rejects (for example an output with a NUL character) | yes |
 | Lease expires (worker crashed, was killed or lost the database while the task ran) | yes, by the reaper |
 | Release on shutdown | no: the release takes the claim's increment back |
-| Release because the database was unreachable while recording a success | no |
+| Release because the database was failing while recording a success | no, up to 3 times in a row; the 4th time it counts |
 | Claim whose reply was lost, or that was too old to start | no |
 
 A release that does not count sets `attempt = attempt - 1` in the same fenced update, so a stored `attempt`
@@ -235,9 +235,14 @@ harmless. What happens next depends on why the write failed:
   or any other non-transient data error): running the task again would only produce the same outcome, so
   this is a failed attempt (`HANDLER_ERROR`, error `output could not be stored: ...`) under the retry
   policy: retry after backoff, then the dead-letter queue. Outputs are checked for NUL before the write.
-- **The database is unreachable** (transient or resource failure while recording a success): the worker
-  releases the lease with a fenced update (`READY`, no worker, no token) and takes the attempt back, so the
-  task runs again on some worker: execution is at-least-once, which is what idempotency keys are for.
+- **The database is failing** (transient or resource failure while recording a success, after the three
+  write retries): the worker releases the lease with a fenced update (`READY`, no worker, no token) and
+  takes the attempt back, so the task runs again on some worker: execution is at-least-once, which is what
+  idempotency keys are for. The release increments `task_instance.release_count` and delays the next claim
+  (500 ms, 1 s, 2 s, ... up to 30 s). Once a task has been released this way 3 times since its last counted
+  attempt, the next such failure is recorded as a failed attempt (`outcome could not be recorded after 4
+  executions: ...`), so a write that keeps failing runs a task at most `4 x maxAttempts` times. A counted
+  failure and a requeue reset `release_count`.
 - **Recording a failure fails**: the task is released and the attempt stays counted.
 
 Only when the release fails too does the task stay `RUNNING` until its lease expires and the reaper
@@ -292,7 +297,7 @@ clock, and every event's `ts` is that row value. Event names, payloads and deliv
 
 | Property (`flowyard.worker.*`) | Environment | Default |
 |---|---|---|
-| `id` | `FLOWYARD_WORKER_ID` | host name and process id |
+| `id` | `FLOWYARD_WORKER_ID` | host name and process id (must be unique, see below) |
 | `concurrency` | `FLOWYARD_WORKER_CONCURRENCY` | 8 |
 | `poll-interval` | `FLOWYARD_WORKER_POLL_INTERVAL` | 200ms |
 | `max-poll-interval` | `FLOWYARD_WORKER_MAX_POLL_INTERVAL` | 2s |
@@ -301,6 +306,12 @@ clock, and every event's `ts` is that row value. Event names, payloads and deliv
 | `shutdown-grace` | `FLOWYARD_WORKER_SHUTDOWN_GRACE` | 20s |
 | `random-seed` | `FLOWYARD_WORKER_RANDOM_SEED` | unseeded |
 | `enabled` | `FLOWYARD_WORKER_ENABLED` | true |
+
+Worker ids must be unique among live workers. After a claim call fails, a worker hands back every task leased
+to its id that it is not running; two processes sharing an id could hand back each other's live tasks. A
+worker that finds live leases under its id at startup logs a warning (`worker id '...' already holds N live
+lease(s)`); this also happens right after a fast restart that reuses a `host-pid` id, whose old leases expire
+by themselves.
 
 `flowyard.worker.http-max-response-bytes` (default 1048576) caps how much of an `http.call` response is read.
 
