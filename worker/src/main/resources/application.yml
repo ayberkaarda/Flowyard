@@ -8,8 +8,15 @@ spring:
     url: ${FLOWYARD_DB_URL:jdbc:postgresql://localhost:5432/flowyard}
     username: ${FLOWYARD_DB_USER:flowyard}
     password: ${FLOWYARD_DB_PASSWORD:flowyard}
+    # Every database call must finish well within the lease (30s): a hung connection fails instead of blocking.
+    # The pool must hold 2 x concurrency + 1 connections (heartbeat and handler log write per task, plus the
+    # claim); the worker refuses to start with less.
     hikari:
-      maximum-pool-size: ${FLOWYARD_DB_POOL_SIZE:12}
+      maximum-pool-size: ${FLOWYARD_DB_POOL_SIZE:20}
+      connection-timeout: ${FLOWYARD_DB_CONNECTION_TIMEOUT:5000}
+      data-source-properties:
+        connectTimeout: ${FLOWYARD_DB_CONNECT_TIMEOUT_SECONDS:5}
+        socketTimeout: ${FLOWYARD_DB_SOCKET_TIMEOUT_SECONDS:10}
   lifecycle:
     timeout-per-shutdown-phase: 45s
 
@@ -20,6 +27,7 @@ flowyard:
     poll-interval: ${FLOWYARD_WORKER_POLL_INTERVAL:200ms}
     max-poll-interval: ${FLOWYARD_WORKER_MAX_POLL_INTERVAL:2s}
     lease-duration: ${FLOWYARD_WORKER_LEASE_DURATION:30s}
+    heartbeat-interval: ${FLOWYARD_WORKER_HEARTBEAT_INTERVAL:10s}
     shutdown-grace: ${FLOWYARD_WORKER_SHUTDOWN_GRACE:20s}
 
 server:

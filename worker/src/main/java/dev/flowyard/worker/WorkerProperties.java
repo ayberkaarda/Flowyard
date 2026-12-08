@@ -12,7 +12,8 @@ import org.springframework.boot.context.properties.bind.DefaultValue;
  * @param concurrency maximum tasks executed at once (each on its own virtual thread)
  * @param pollInterval wait before polling again after an empty claim; doubles while idle
  * @param maxPollInterval upper bound for the idle backoff
- * @param leaseDuration how long a claim is valid ({@code lease_until = now() + leaseDuration})
+ * @param leaseDuration how long a claim or a heartbeat keeps the lease ({@code lease_until = now() + leaseDuration})
+ * @param heartbeatInterval how often a running task renews its lease; must be shorter than half of {@code leaseDuration}
  * @param shutdownGrace how long in-flight tasks may run after shutdown starts before their leases are released
  * @param randomSeed optional seed for the random source of {@code fail.randomly} (reproducible failures)
  */
@@ -24,6 +25,7 @@ public record WorkerProperties(
         @DefaultValue("200ms") Duration pollInterval,
         @DefaultValue("2s") Duration maxPollInterval,
         @DefaultValue("30s") Duration leaseDuration,
+        @DefaultValue("10s") Duration heartbeatInterval,
         @DefaultValue("20s") Duration shutdownGrace,
         Long randomSeed) {
 
@@ -34,11 +36,21 @@ public record WorkerProperties(
         if (pollInterval.isNegative() || pollInterval.isZero() || maxPollInterval.compareTo(pollInterval) < 0) {
             throw new IllegalArgumentException("flowyard.worker poll intervals must be positive and max >= initial");
         }
+        if (heartbeatInterval.isNegative() || heartbeatInterval.isZero()
+                || heartbeatInterval.multipliedBy(2).compareTo(leaseDuration) >= 0) {
+            throw new IllegalArgumentException("flowyard.worker.heartbeat-interval (" + heartbeatInterval
+                    + ") must be positive and shorter than half of lease-duration (" + leaseDuration + ")");
+        }
+    }
+
+    /** Database connections the worker needs at most: a heartbeat and a handler log write per slot, plus the claim. */
+    public int requiredPoolSize() {
+        return 2 * concurrency + 1;
     }
 
     /** Defaults with the given id; convenient for tests. */
     public static WorkerProperties withId(String id) {
         return new WorkerProperties(id, true, 8, Duration.ofMillis(200), Duration.ofSeconds(2),
-                Duration.ofSeconds(30), Duration.ofSeconds(20), null);
+                Duration.ofSeconds(30), Duration.ofSeconds(10), Duration.ofSeconds(20), null);
     }
 }

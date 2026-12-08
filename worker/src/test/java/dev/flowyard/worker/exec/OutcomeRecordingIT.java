@@ -3,6 +3,8 @@ package dev.flowyard.worker.exec;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import dev.flowyard.common.execution.AttemptFailures;
+import dev.flowyard.common.execution.FailureKind;
 import dev.flowyard.worker.handler.Handler;
 import dev.flowyard.worker.handler.HandlerRegistry;
 import java.time.Duration;
@@ -33,11 +35,11 @@ class OutcomeRecordingIT extends ExecutionIT {
         }
 
         @Override
-        public void log(ClaimedTask task, String level, String message) {
+        public boolean log(ClaimedTask task, String level, String message) {
             if (failLog) {
                 throw down();
             }
-            super.log(task, level, message);
+            return super.log(task, level, message);
         }
 
         @Override
@@ -49,11 +51,11 @@ class OutcomeRecordingIT extends ExecutionIT {
         }
 
         @Override
-        public boolean markDead(ClaimedTask task, String error) {
+        public AttemptFailures.Outcome fail(ClaimedTask task, FailureKind kind, String error) {
             if (failMarkDead) {
                 throw down();
             }
-            return super.markDead(task, error);
+            return super.fail(task, kind, error);
         }
     }
 
@@ -67,8 +69,8 @@ class OutcomeRecordingIT extends ExecutionIT {
     }
 
     private void run(ClaimedTask task, Handler handler) {
-        TaskRunner runner = new TaskRunner(faulty, HandlerRegistry.of(Map.of("h", handler)),
-                FailurePolicy.terminal(faulty), mapper, "faulty");
+        TaskRunner runner = new TaskRunner(faulty, HandlerRegistry.of(Map.of("h", handler)), mapper, "faulty",
+                LEASE, HEARTBEAT);
         runner.run(task, () -> false);
     }
 
