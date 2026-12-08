@@ -1,0 +1,17 @@
+{
+  "name": "fanout-thumbnails",
+  "tasks": [
+    { "key": "list", "handler": "echo", "input": { "items": [
+      { "name": "harbour.png", "millis": 900 },
+      { "name": "lighthouse.png", "millis": 1400 },
+      { "name": "dunes.png", "millis": 700 },
+      { "name": "ferry.png", "millis": 1800 },
+      { "name": "market.png", "millis": 1100 },
+      { "name": "station.png", "millis": 1300 }
+    ] } },
+    { "key": "resize", "handler": "sleep", "fanOut": { "from": "list", "path": "$.items", "maxItems": 50 },
+      "input": { "millis": "${item.millis}", "file": "thumbs/${index}-${item.name}" }, "maxAttempts": 3 },
+    { "key": "collect", "handler": "collect", "dependsOn": ["resize"] },
+    { "key": "publish", "handler": "echo", "dependsOn": ["collect"], "input": { "message": "thumbnails published" } }
+  ]
+}
