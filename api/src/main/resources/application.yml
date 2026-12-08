@@ -60,6 +60,12 @@ flowyard:
     allow-anonymous: ${FLOWYARD_ALLOW_ANONYMOUS:false}
     ticket-ttl: ${FLOWYARD_EVENTS_TICKET_TTL:30s}
 
+  # Chaos actions (docs/chaos.md): kill a worker, stall the database. Off unless FLOWYARD_CHAOS_ENABLED=true; never
+  # enable it in production. Ignored when the API runs without a token (allow-anonymous).
+  chaos:
+    enabled: ${FLOWYARD_CHAOS_ENABLED:false}
+    min-interval: ${FLOWYARD_CHAOS_MIN_INTERVAL:2s}
+
   scheduler:
     enabled: true
     sweep-interval: ${FLOWYARD_SCHEDULER_SWEEP_INTERVAL:5s}

@@ -2037,3 +2037,514 @@ a.btn:hover {
     padding: 24px;
   }
 }
+
+/* ---------- Chaos strip and recovery timeline (M7) ---------- */
+
+.chaos {
+  padding: var(--fy-card-pad);
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+}
+
+.chaos__head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px 16px;
+}
+
+.chaos__title {
+  font-size: var(--fy-text-title);
+  line-height: 1;
+}
+
+.chaos__sub {
+  color: var(--fy-ink-2);
+}
+
+.chaos__head .select select {
+  height: var(--fy-control-h);
+  max-width: 340px;
+}
+
+.chaos__stalled {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  padding: 14px 18px;
+  border-radius: 14px;
+  background: var(--fy-st-retry-soft);
+  color: var(--fy-warn-ink);
+  font-size: 13.5px;
+}
+
+.chaos__stalled b {
+  font-weight: 600;
+}
+
+.chaos__stalled-dot {
+  flex: none;
+  width: 10px;
+  height: 10px;
+  margin-top: 5px;
+  border-radius: 50%;
+  background: var(--fy-st-retry);
+}
+
+.chaos__empty {
+  margin: 0;
+  padding: 18px 20px;
+  border-radius: 14px;
+  background: var(--fy-bg);
+  color: var(--fy-ink-2);
+  font-size: 13.5px;
+}
+
+.ct-scroll {
+  overflow-x: auto;
+  overflow-y: hidden;
+}
+
+.ct {
+  position: relative;
+  height: 230px;
+}
+
+.ct__solid {
+  position: absolute;
+  top: 98px;
+  height: 4px;
+  border-radius: 2px;
+  background: var(--fy-ink);
+}
+
+.ct__dotted {
+  position: absolute;
+  top: 99px;
+  height: 0;
+  border-top: 3px dotted var(--fy-st-pending-ring);
+}
+
+.ct__stops {
+  position: absolute;
+  inset: 0;
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.ct-stop {
+  position: absolute;
+  top: 0;
+  width: 0;
+  height: 100%;
+}
+
+.ct-disc {
+  position: absolute;
+  top: 82px;
+  left: -18px;
+  width: 36px;
+  height: 36px;
+  border-radius: 50%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.ct-disc.dot {
+  border-width: 3px;
+  box-shadow: var(--fy-disc-shadow);
+}
+
+.ct-disc--inject {
+  top: 80px;
+  left: -20px;
+  width: 40px;
+  height: 40px;
+  background: var(--fy-ink);
+  color: var(--fy-surface);
+  border: 3px solid var(--fy-surface);
+  box-shadow: 0 0 0 2px var(--fy-accent);
+}
+
+.ct-disc--quiet {
+  background: var(--fy-surface);
+  border: 2px solid var(--fy-ink);
+  color: var(--fy-ink);
+}
+
+.ct-disc--inferred {
+  background: var(--fy-surface);
+  border: 2px dashed var(--fy-st-pending-ring);
+  color: var(--fy-st-pending-ring);
+}
+
+.ct-stop__label {
+  position: absolute;
+  left: -85px;
+  width: 170px;
+  text-align: center;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.ct-stop--above .ct-stop__label {
+  bottom: calc(100% - 72px);
+}
+
+.ct-stop--below .ct-stop__label {
+  top: 132px;
+}
+
+.ct-stop__label b {
+  font-weight: 600;
+  font-size: 14px;
+  line-height: 18px;
+  color: var(--fy-ink);
+}
+
+.ct-stop__label span {
+  color: var(--fy-ink-2);
+  font-size: 12.5px;
+  line-height: 17px;
+}
+
+.ct-stop--upcoming .ct-stop__label b {
+  font-weight: 500;
+  color: var(--fy-ink-2);
+}
+
+.ct__now {
+  position: absolute;
+  top: 64px;
+  height: 72px;
+  border-left: 2px dashed var(--fy-ink);
+}
+
+.ct__now span {
+  position: absolute;
+  left: 8px;
+  white-space: nowrap;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--fy-ink);
+  font-variant-numeric: tabular-nums;
+}
+
+.ct__now--below span {
+  top: 76px;
+}
+
+.ct__now--above span {
+  top: -22px;
+}
+
+.ct__bracket {
+  position: absolute;
+  top: 188px;
+  height: 10px;
+  border: 2px solid var(--fy-accent);
+  border-top: 0;
+  border-radius: 0 0 8px 8px;
+}
+
+.ct__bracket-label {
+  position: absolute;
+  top: 204px;
+  text-align: center;
+  font-size: 13px;
+  color: var(--fy-ink-2);
+  white-space: nowrap;
+}
+
+.ct-note {
+  margin: 0;
+  color: var(--fy-ink-2);
+  font-size: 13.5px;
+}
+
+.ct-stats {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 24px 56px;
+  margin: 0;
+  border-top: 1px solid var(--fy-line);
+  padding-top: 20px;
+}
+
+.ct-stat {
+  display: flex;
+  flex-direction: column-reverse;
+  gap: 6px;
+}
+
+.ct-stat dt {
+  font-size: 13px;
+}
+
+.ct-stat dd {
+  margin: 0;
+  font-size: var(--fy-text-numeral);
+  line-height: 0.9;
+  color: var(--fy-ink);
+  font-variant-numeric: tabular-nums;
+}
+
+.ct-stat dd.ct-stat--pending {
+  font-family: var(--fy-font-ui);
+  font-size: 15px;
+  font-weight: 600;
+  line-height: 50px;
+  letter-spacing: 0;
+  color: var(--fy-ink-3);
+}
+
+/* ---------- Internals: the claim plan (M9) ---------- */
+
+.eyebrow {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--fy-accent);
+  letter-spacing: 0.01em;
+}
+
+/* The question may wrap, evenly, before the numbers beside it drop below it. */
+.internals-head h1 {
+  text-wrap: balance;
+}
+
+.stat__unit {
+  font-size: 0.42em;
+  letter-spacing: 0;
+  color: var(--fy-ink-3);
+}
+
+.verdict {
+  flex-direction: row;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 24px 56px;
+  padding: 36px 40px;
+}
+
+.verdict__answer {
+  display: flex;
+  align-items: center;
+  gap: 22px;
+}
+
+.verdict__disc {
+  width: 88px;
+  height: 88px;
+  border-width: 4px;
+  box-shadow: var(--fy-disc-shadow);
+}
+
+.verdict__word {
+  font-size: var(--fy-text-display-xl);
+  line-height: 0.85;
+  letter-spacing: -0.035em;
+}
+
+.verdict--yes .verdict__word {
+  color: var(--fy-st-succeeded-ink);
+}
+
+.verdict--no .verdict__word {
+  color: var(--fy-st-retry-ink);
+}
+
+.verdict__text {
+  flex: 1 1 420px;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 12px;
+}
+
+.verdict__action {
+  align-self: center;
+}
+
+.verdict__text p {
+  max-width: 720px;
+  font-size: 15px;
+  line-height: 1.55;
+  color: var(--fy-ink-2);
+}
+
+.verdict__text .mono,
+.pt .mono {
+  color: var(--fy-ink);
+}
+
+.internals-split {
+  align-items: flex-start;
+}
+
+.internals-split > .plan-card {
+  flex: 1 1 720px;
+}
+
+.internals-split > .sql-card {
+  flex: 1 1 440px;
+}
+
+.plan-card,
+.sql-card {
+  padding: var(--fy-card-pad);
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+}
+
+.plan-card__head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 6px 14px;
+}
+
+.plan-card__head h2 {
+  font-size: var(--fy-text-title);
+  line-height: 1;
+}
+
+.plan-card__head .muted {
+  font-size: 13px;
+}
+
+.pt {
+  width: 100%;
+  border-collapse: collapse;
+}
+
+.pt th {
+  height: 40px;
+  padding: 0 12px;
+  text-align: left;
+  font-size: var(--fy-text-label);
+  font-weight: 500;
+  color: var(--fy-ink-3);
+  border-bottom: 1px solid var(--fy-line);
+  white-space: nowrap;
+}
+
+.pt td {
+  padding: 14px 12px;
+  border-bottom: 1px solid var(--fy-line);
+  vertical-align: top;
+}
+
+.pt tbody tr:last-child td {
+  border-bottom: 0;
+}
+
+.pt th:first-child,
+.pt td:first-child {
+  padding-left: 0;
+}
+
+.pt .num {
+  text-align: right;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
+.pt td.num {
+  padding-top: 15px;
+}
+
+.pt th:first-child {
+  width: 100%;
+}
+
+.pt__row--hit td {
+  background: var(--fy-stage);
+}
+
+.pt__row--hit td:first-child {
+  box-shadow: inset 3px 0 0 var(--fy-accent);
+}
+
+.pt__node {
+  position: relative;
+  min-width: 260px;
+}
+
+.pt__row--hit .pt__node {
+  margin-left: 12px;
+}
+
+.pt__elbow {
+  position: absolute;
+  top: -14px;
+  width: 12px;
+  height: 25px;
+  border-left: 2px solid var(--fy-line-strong);
+  border-bottom: 2px solid var(--fy-line-strong);
+  border-bottom-left-radius: 6px;
+}
+
+.pt__body {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.pt__type {
+  font-weight: 600;
+  font-size: 15px;
+  color: var(--fy-ink);
+}
+
+.pt__meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 14px;
+  font-size: 13px;
+  color: var(--fy-ink-2);
+}
+
+.pt__index--hit {
+  color: var(--fy-accent);
+  font-weight: 600;
+}
+
+.pt__index--hit .mono {
+  color: var(--fy-accent);
+}
+
+.pt__cond {
+  font-size: 12px;
+  line-height: 18px;
+  color: var(--fy-ink-3);
+  overflow-wrap: anywhere;
+}
+
+
+.code--sql {
+  font-size: 12px;
+  line-height: 19px;
+}
+
+.code--sql .k {
+  font-weight: 500;
+  color: var(--fy-ink);
+}
+
+.code--sql .l {
+  color: var(--fy-ink-2);
+}
+
+.code--sql .v {
+  color: var(--fy-accent);
+}
+
+.internals-foot {
+  color: var(--fy-ink-3);
+  font-size: 13px;
+}

@@ -1,6 +1,9 @@
 import type { QueryClient } from '@tanstack/react-query';
+import { chaosKeys } from '../api/chaos';
 import { keys } from '../api/queries';
 import type { LogLine, Page, RunDetail, RunSummary } from '../api/types';
+import { recordRunEvent, recordStreamInjection } from '../features/chaos/journal';
+import { cachedRuns, updateJournal } from '../features/chaos/journalStore';
 import type { FlowEvent } from './eventTypes';
 import {
   applyLeaseRenewed,
@@ -38,6 +41,14 @@ export function createDispatcher(client: QueryClient) {
   };
 
   const dispatch = (event: FlowEvent) => {
+    // The chaos timeline keeps its own copy of what happened after an injection, before the
+    // caches below move on (the task a killed worker held must be read as it was).
+    if (event.type === 'chaos.injected') {
+      updateJournal(client, (journal) => recordStreamInjection(journal, event, cachedRuns(client)));
+      void client.invalidateQueries({ queryKey: chaosKeys.status });
+      return;
+    }
+    if (event.type !== 'task.log') updateJournal(client, (journal) => recordRunEvent(journal, event, Date.now()));
     switch (event.type) {
       case 'task.state_changed': {
         client.setQueryData<RunDetail>(keys.run(event.runId), (run) => run && applyTaskStateChanged(run, event));

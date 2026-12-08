@@ -139,7 +139,8 @@ class EventContractIT extends PostgresIT {
         Integer outboxWriters = jdbc.queryForObject("""
                 SELECT count(*) FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
                 WHERE n.nspname = current_schema() AND p.prosrc ILIKE '%INSERT INTO event_outbox%'""", Integer.class);
-        assertThat(outboxWriters).isEqualTo(3);
+        // task, run and log events (V9) and chaos events (V10).
+        assertThat(outboxWriters).isEqualTo(4);
 
         String name = uniqueName("no-notify");
         postJson("/workflows", """

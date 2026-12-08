@@ -9,6 +9,7 @@ import { useToast } from '../components/toastContext';
 import { Skeleton, Stat, StateChip, StateDot } from '../components/ui';
 import { clock, elapsedClock, shortId } from '../domain/format';
 import { DISPLAY_STATES, DISPLAY_STATE_META, displayStateOf, isTerminalRunState, runStateMeta } from '../domain/taskState';
+import { ChaosPanel } from '../features/chaos/ChaosPanel';
 import { DagView } from '../features/dag/DagView';
 import { CancelRunButton } from '../features/run/CancelRun';
 import { LiveLog } from '../features/run/LiveLog';
@@ -219,6 +220,8 @@ export function RunDetailPage() {
         <DagView tasks={data.tasks} edges={data.edges} selectedKey={selected?.key ?? null} onSelect={onSelect} now={now} />
         <Legend run={data} now={now} />
       </section>
+
+      <ChaosPanel run={data} selectedKey={selected?.key ?? null} now={now} />
 
       {selected ? (
         <div className="split">

@@ -34,21 +34,27 @@ public final class ExecutionSql {
     }
 
     /**
-     * Claims up to {@code :limit} READY tasks in one statement. The {@code FOR UPDATE SKIP LOCKED} makes concurrent
-     * claimers skip each other's rows instead of blocking or double-delivering; each claimed row gets a fresh lease
-     * token. The candidates are picked in a {@code MATERIALIZED} CTE, which PostgreSQL evaluates exactly once, so the
-     * {@code LIMIT} holds whatever plan is chosen (an {@code IN (subquery)} may be re-scanned by a semi-join and
-     * claim more rows than asked for). {@code queue_wait_millis} is how long the task was claimable before this
-     * claim ({@code now() - available_at}); {@code trace_parent} the trace context stored at run creation.
-     * Parameters: {@code workerId}, {@code leaseMillis}, {@code limit}.
+     * The row selection of {@link #CLAIM}: the oldest available READY tasks, locked, skipping rows other claimers
+     * hold. The claim-plan endpoint of the API explains exactly this text (with {@code :limit} = 1). Parameter:
+     * {@code limit}.
      */
-    public static final String CLAIM = """
-            WITH candidates AS MATERIALIZED (
-                SELECT id FROM task_instance
+    public static final String CLAIM_CANDIDATES = """
+            SELECT id FROM task_instance
                 WHERE state = 'READY' AND available_at <= now()
                 ORDER BY available_at
                 LIMIT :limit
-                FOR UPDATE SKIP LOCKED)
+                FOR UPDATE SKIP LOCKED""";
+
+    /**
+     * Claims up to {@code :limit} READY tasks in one statement. The {@code FOR UPDATE SKIP LOCKED} makes concurrent
+     * claimers skip each other's rows instead of blocking or double-delivering; each claimed row gets a fresh lease
+     * token. The candidates ({@link #CLAIM_CANDIDATES}) are picked in a {@code MATERIALIZED} CTE, which PostgreSQL
+     * evaluates exactly once, so the {@code LIMIT} holds whatever plan is chosen (an {@code IN (subquery)} may be
+     * re-scanned by a semi-join and claim more rows than asked for). {@code queue_wait_millis} is how long the task
+     * was claimable before this claim ({@code now() - available_at}); {@code trace_parent} the trace context stored
+     * at run creation. Parameters: {@code workerId}, {@code leaseMillis}, {@code limit}.
+     */
+    public static final String CLAIM = "WITH candidates AS MATERIALIZED (\n    " + CLAIM_CANDIDATES + ")\n" + """
             UPDATE task_instance t
             SET state = 'RUNNING',
                 worker_id = :workerId,

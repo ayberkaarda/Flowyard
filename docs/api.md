@@ -66,6 +66,10 @@ every (re)connect. A client that can send headers may also call `GET /events` wi
 | `POST /dlq/{taskId}/requeue` | `{taskId, state, attempt, runId, runState}`; `409` when not dead-lettered |
 | `POST /events/tickets` | `201` `{ticket, expiresAt}`, see [Tickets](#tickets) |
 | `GET /events?ticket=&runId=` | Server-sent events, see below |
+| `GET /chaos` | `{enabled, minIntervalMillis, maxStallSeconds, workers, events}`, see [Chaos](#chaos) |
+| `POST /chaos/workers/{workerId}/kill?incarnation=` | `202` `{id, kind, target, seconds, ts}`; `404` when chaos is off or the worker (incarnation) is not live |
+| `POST /chaos/database/stall?seconds=5` | `202` `{id, kind, target, seconds, ts}`; `404` when chaos is off |
+| `GET /internals/claim-plan` | Plan of the claim query, see [Internals](#internals-get-internalsclaim-plan) |
 
 ### Tasks in `GET /runs/{id}`
 
@@ -120,6 +124,79 @@ complete. The usual `task.state_changed`, `run.state_changed` and `run.finished`
 run that is `SUCCEEDED`, `FAILED` or already `CANCELLED` is `409`; tasks of a cancelled run cannot be requeued from
 the dead-letter queue (`409`).
 
+### Chaos
+
+Off by default; [chaos.md](chaos.md) explains the actions, the switch (`FLOWYARD_CHAOS_ENABLED` on the API and the
+workers) and their limits. Like every route they need the operator token, and chaos is never on while the API runs
+without one (`FLOWYARD_ALLOW_ANONYMOUS`).
+
+`GET /chaos` always answers `200`, also during a stall; with chaos off it is `{"enabled": false,
+"stallInProgress": false, "minIntervalMillis": 2000, "maxStallSeconds": 15, "workers": [], "events": []}` and clients
+hide their chaos controls. With chaos off every request below `/chaos/` is `404`, whatever its verb or parameters.
+With chaos on:
+
+```json
+{"enabled": true, "stallInProgress": false, "minIntervalMillis": 2000, "maxStallSeconds": 15,
+ "workers": [{"workerId": "worker-7f3a", "incarnation": "0f9c...", "lastSeen": "...", "busySlots": 2}],
+ "events": [{"id": 3, "kind": "worker.kill", "target": "worker-7f3a", "seconds": null, "ts": "..."}]}
+```
+
+`workers` are the workers whose chaos poller reported within the last 15 s (only they can be killed). `incarnation`
+identifies the worker process: a restart keeps the worker id but gets a new incarnation, and a killed incarnation
+leaves the list at once. `busySlots` counts the tasks they hold a live lease on and is `null` while a stall holds the
+task table; `stallInProgress` is `true` from an accepted stall until its lock is released. `events` are the latest
+50 accepted actions, newest first.
+
+| Action | Accepted | Refused |
+|---|---|---|
+| `POST /chaos/workers/{workerId}/kill?incarnation=` | `202`; that incarnation halts within about 500 ms (exit status 137, leases left to expire); without `incarnation`, the current live one | `404` chaos off, no live worker with this id, or `incarnation` is not the live one (for example already killed); `400` id longer than 200 characters or with control characters, `incarnation` not a UUID |
+| `POST /chaos/database/stall?seconds=N` | `202`; worker connections are terminated and `task_instance` is locked for `N` s | `404` chaos off; `400` `N` outside 1 to 15; `409` a stall is still running |
+
+Both are limited to one accepted action per 2 s per API instance (`FLOWYARD_CHAOS_MIN_INTERVAL`); a request
+within that window is `429` `too-many-requests` with `Retry-After` in seconds, and refused requests of any kind do
+not count. The `202` body is the recorded event: `{id, kind, target, seconds, ts}` with `kind` `worker.kill`
+(`target` the worker id, `seconds` `null`) or `database.stall` (`target` `task_instance`). The same event is
+streamed as `chaos.injected`.
+
+### Internals: `GET /internals/claim-plan`
+
+Shows how PostgreSQL executes the worker's claim right now: the result of
+`EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON)` of the claim's row selection, the exact text workers use
+(`ExecutionSql.CLAIM_CANDIDATES`) with `LIMIT 1`:
+
+```sql
+SELECT id FROM task_instance
+    WHERE state = 'READY' AND available_at <= now()
+    ORDER BY available_at
+    LIMIT 1
+    FOR UPDATE SKIP LOCKED
+```
+
+```json
+{"query": "SELECT id FROM task_instance ...",
+ "plan": {"Plan": {"Node Type": "Limit", "Actual Rows": 1, "Plans": [{"Node Type": "LockRows", "Plans": [
+            {"Node Type": "Index Scan", "Index Name": "ix_task_instance_ready", "Shared Hit Blocks": 4, ...}]}]},
+          "Planning": {"Shared Hit Blocks": 12, ...}, "Planning Time": 0.21, "Execution Time": 0.05},
+ "usesPartialIndex": true, "partialIndexes": ["ix_task_instance_ready"], "indexesUsed": ["ix_task_instance_ready"],
+ "readyCount": 5000, "planningTimeMs": 0.21, "executionTimeMs": 0.05, "capturedAt": "..."}
+```
+
+- `plan` is the object PostgreSQL returns inside its JSON array, unchanged: node tree under `Plan`/`Plans` with
+  actual rows, timings and buffer counts.
+- `partialIndexes` are the partial indexes of `task_instance` whose predicate is exactly `state = 'READY'`, found in
+  the catalog (so a renamed index is still recognised); `indexesUsed` are the indexes of every index scan node in the
+  plan; `usesPartialIndex` says whether the two meet. `false` on a real queue means the claim scans more than it
+  should (for example stale statistics: `ANALYZE task_instance`). With an almost empty table the planner may
+  legitimately pick a sequential scan.
+- `readyCount` is the number of `READY` tasks at the time of the capture.
+
+`ANALYZE` executes the statement, so it is run inside a transaction that is always rolled back, with a 5 s statement
+timeout and a 1 s lock timeout. The selection updates nothing and writes no event; it may lock one `READY` row for the
+moment until the rollback, which concurrent claimers skip (`SKIP LOCKED`) like any other claimer's row. Nothing
+stays claimed or locked afterwards. The statement is a constant: the endpoint takes no parameters and no request
+input reaches SQL. One capture runs at a time (`429` while one is running); `503` `unavailable` when it cannot finish
+within its timeouts (for example during a chaos stall).
+
 ## Event stream: `GET /events`
 
 `GET /events?ticket=` streams changes of all runs; `GET /events?ticket=&runId={uuid}` only those of one run (see
@@ -147,6 +224,7 @@ connection open and a dead client is noticed.
 | `run.state_changed` | `{runId, state, previousState, ts}`; also on run creation, with `previousState: null` |
 | `run.finished` | `{runId, state, ts}`: sent right after a `run.state_changed` to `SUCCEEDED`, `FAILED` or `CANCELLED` |
 | `stream.resync` | `{ts}`: the server's event reader reconnected or fell behind and events may have been lost; reload |
+| `chaos.injected` | `{id, kind, target, seconds, ts}`: a chaos action was accepted ([chaos.md](chaos.md)); no `runId`, so every stream receives it |
 
 `ts` is ISO-8601 in UTC with milliseconds and comes from the same clock as the rows: the timestamp the change
 wrote, taken with `clock_timestamp()` (the moment of the change, not the start of its transaction). It equals the
@@ -170,7 +248,8 @@ event as a row of the `event_outbox` table ([ADR 0005](adr/0005-event-delivery-w
 - `task_instance`, after an update that changes `state` (state event) or only `lease_until` of a `RUNNING` task
   (lease event);
 - `run`, after insert and after a change of `state`;
-- `task_log`, after insert.
+- `task_log`, after insert;
+- `chaos_event`, after insert (`V10__chaos.sql`).
 
 The row is part of the transaction that made the change, so it becomes visible when that transaction commits and
 never for a rollback: the stream never shows a change that did not happen. The triggers used to call `pg_notify`;

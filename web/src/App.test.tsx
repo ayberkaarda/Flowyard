@@ -433,3 +433,171 @@ describe('task inspector', () => {
     expect(taskReads).toBeGreaterThanOrEqual(1);
   });
 });
+
+describe('chaos', () => {
+  const ENABLED = {
+    enabled: true,
+    workers: [
+      { workerId: 'worker-1', lastSeen: '2026-12-08T13:00:30Z', busySlots: 1, incarnation: 'inc-1a' },
+      { workerId: 'worker-2', lastSeen: '2026-12-08T13:00:30Z', busySlots: 0, incarnation: 'inc-2a' },
+    ],
+    stallInProgress: false,
+  };
+
+  beforeEach(() => {
+    routes[`GET /api/runs/${RUN_ID}`] = () => ({ body: RUNNING_RUN });
+    routes['GET /api/tasks/a2'] = () => ({ body: { ...RUNNING_RUN.tasks[1], runId: RUN_ID, attempts: [] } });
+  });
+
+  it('stays hidden when the API answers 404 for chaos', async () => {
+    renderAt(`/runs/${RUN_ID}?task=transform`);
+    expect(await screen.findByTestId('inspector')).toBeInTheDocument();
+    await waitFor(() => {
+      expect(fetchMock.mock.calls.some(([input]) => typeof input === 'string' && input.endsWith('/api/chaos'))).toBe(true);
+    });
+    expect(screen.queryByRole('region', { name: 'Chaos' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Kill worker' })).not.toBeInTheDocument();
+  });
+
+  it('kills the worker of the selected task only after confirmation and starts the timeline', async () => {
+    routes['GET /api/chaos'] = () => ({ body: ENABLED });
+    const kills: string[] = [];
+    routes['POST /api/chaos/workers/worker-1/kill'] = () => {
+      const call = fetchMock.mock.calls.findLast(([, init]) => init?.method === 'POST');
+      kills.push(typeof call?.[0] === 'string' ? call[0] : '');
+      return { status: 202, body: { id: 3, kind: 'worker.kill', target: 'worker-1', seconds: null, ts: new Date().toISOString() } };
+    };
+    renderAt(`/runs/${RUN_ID}?task=transform`);
+    const panel = await screen.findByRole('region', { name: 'Chaos' });
+    expect(within(panel).getByRole('combobox')).toHaveValue('worker-1');
+    expect(within(panel).getByRole('option', { name: 'worker-1 · runs transform' })).toBeInTheDocument();
+    expect(within(panel).getByText(/Nothing injected yet/)).toBeInTheDocument();
+
+    fireEvent.click(within(panel).getByRole('button', { name: 'Kill worker' }));
+    const dialog = await screen.findByRole('alertdialog', { name: 'Kill worker-1?' });
+    expect(dialog).toHaveTextContent('like a kill -9');
+    expect(dialog).toHaveTextContent('1 running task of this run (transform) keeps its lease until it runs out.');
+    expect(within(dialog).getByRole('button', { name: 'Keep it running' })).toHaveFocus();
+    expect(kills).toHaveLength(0);
+
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Kill worker' }));
+    expect(await screen.findByRole('status')).toHaveTextContent('worker-1 was told to halt.');
+    // The kill names the process the operator saw, so a restarted worker is not hit by mistake.
+    expect(kills).toEqual(['/api/chaos/workers/worker-1/kill?incarnation=inc-1a']);
+    const timeline = await within(panel).findByRole('list', { name: 'Recovery timeline' });
+    expect(within(timeline).getByText('Worker killed')).toBeInTheDocument();
+    expect(within(timeline).getByText('Lease runs out')).toBeInTheDocument();
+  });
+
+  it('keeps the dialog open with the wait time on 429', async () => {
+    routes['GET /api/chaos'] = () => ({ body: ENABLED });
+    routes['POST /api/chaos/database/stall'] = () => ({ status: 429, type: 'application/problem+json', body: { title: 'Too Many Requests', status: 429 } });
+    renderAt(`/runs/${RUN_ID}?task=transform`);
+    const panel = await screen.findByRole('region', { name: 'Chaos' });
+    fireEvent.click(within(panel).getByRole('button', { name: 'Stall database 5 s' }));
+    const dialog = await screen.findByRole('alertdialog', { name: 'Stall the database for 5 s?' });
+    expect(dialog).toHaveTextContent('The task table is locked for 5 s.');
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Stall database' }));
+    expect(await within(dialog).findByRole('alert')).toHaveTextContent('Too many chaos actions in a row.');
+    expect(screen.getByRole('alertdialog')).toBeInTheDocument();
+  });
+
+  it('hides itself when chaos was switched off meanwhile', async () => {
+    routes['GET /api/chaos'] = () => ({ body: ENABLED });
+    routes['POST /api/chaos/workers/worker-1/kill'] = () => {
+      routes['GET /api/chaos'] = () => ({ status: 404, type: 'application/problem+json', body: { title: 'Not Found', status: 404 } });
+      return { status: 404, type: 'application/problem+json', body: { title: 'Not Found', status: 404 } };
+    };
+    renderAt(`/runs/${RUN_ID}?task=transform`);
+    const panel = await screen.findByRole('region', { name: 'Chaos' });
+    fireEvent.click(within(panel).getByRole('button', { name: 'Kill worker' }));
+    fireEvent.click(within(await screen.findByRole('alertdialog')).getByRole('button', { name: 'Kill worker' }));
+    expect(await screen.findByText('Chaos is switched off on this API, so nothing was done.')).toBeInTheDocument();
+    await waitFor(() => {
+      expect(screen.queryByRole('region', { name: 'Chaos' })).not.toBeInTheDocument();
+    });
+  });
+});
+
+describe('chaos, stalls and restarts', () => {
+  beforeEach(() => {
+    routes[`GET /api/runs/${RUN_ID}`] = () => ({ body: RUNNING_RUN });
+    routes['GET /api/tasks/a2'] = () => ({ body: { ...RUNNING_RUN.tasks[1], runId: RUN_ID, attempts: [] } });
+  });
+
+  it('keeps the strip during a stall, pauses both actions and says the database is stalled', async () => {
+    routes['GET /api/chaos'] = () => ({
+      body: { enabled: true, stallInProgress: true, workers: [{ workerId: 'worker-1', lastSeen: '2026-12-08T13:00:30Z', busySlots: null, incarnation: 'inc-1a' }], events: [] },
+    });
+    renderAt(`/runs/${RUN_ID}?task=transform`);
+    const panel = await screen.findByRole('region', { name: 'Chaos' });
+    expect(within(panel).getByRole('status')).toHaveTextContent('Database stalled.');
+    expect(within(panel).getByRole('button', { name: 'Kill worker' })).toBeDisabled();
+    expect(within(panel).getByRole('button', { name: 'Stall database 5 s' })).toBeDisabled();
+    expect(within(panel).queryByText(/Nothing injected yet/)).not.toBeInTheDocument();
+  });
+
+  it('says the worker restarted when the kill hits an old incarnation', async () => {
+    routes['GET /api/chaos'] = () => ({
+      body: { enabled: true, stallInProgress: false, workers: [{ workerId: 'worker-1', lastSeen: '2026-12-08T13:00:30Z', busySlots: 1, incarnation: 'inc-1a' }], events: [] },
+    });
+    routes['POST /api/chaos/workers/worker-1/kill'] = () => {
+      routes['GET /api/chaos'] = () => ({
+        body: { enabled: true, stallInProgress: false, workers: [{ workerId: 'worker-1', lastSeen: '2026-12-08T13:00:40Z', busySlots: 0, incarnation: 'inc-1b' }], events: [] },
+      });
+      return { status: 404, type: 'application/problem+json', body: { title: 'Not Found', status: 404 } };
+    };
+    renderAt(`/runs/${RUN_ID}?task=transform`);
+    const panel = await screen.findByRole('region', { name: 'Chaos' });
+    fireEvent.click(within(panel).getByRole('button', { name: 'Kill worker' }));
+    fireEvent.click(within(await screen.findByRole('alertdialog')).getByRole('button', { name: 'Kill worker' }));
+    expect(await screen.findByText(/worker-1 restarted since you picked it \(a new incarnation\)/)).toBeInTheDocument();
+    expect(screen.getByRole('region', { name: 'Chaos' })).toBeInTheDocument();
+  });
+});
+
+describe('chaos, worker gone', () => {
+  it('says the worker is gone when the API still has chaos on', async () => {
+    routes[`GET /api/runs/${RUN_ID}`] = () => ({ body: RUNNING_RUN });
+    routes['GET /api/tasks/a2'] = () => ({ body: { ...RUNNING_RUN.tasks[1], runId: RUN_ID, attempts: [] } });
+    routes['GET /api/chaos'] = () => ({ body: { enabled: true, workers: [{ workerId: 'worker-1', lastSeen: '2026-12-08T13:00:30Z', busySlots: 1 }], events: [] } });
+    routes['POST /api/chaos/workers/worker-1/kill'] = () => ({ status: 404, type: 'application/problem+json', body: { title: 'Not Found', status: 404 } });
+    renderAt(`/runs/${RUN_ID}?task=transform`);
+    const panel = await screen.findByRole('region', { name: 'Chaos' });
+    fireEvent.click(within(panel).getByRole('button', { name: 'Kill worker' }));
+    fireEvent.click(within(await screen.findByRole('alertdialog')).getByRole('button', { name: 'Kill worker' }));
+    expect(await screen.findByText('worker-1 is no longer live, so there was nothing to kill. Pick another worker.')).toBeInTheDocument();
+    expect(screen.getByRole('region', { name: 'Chaos' })).toBeInTheDocument();
+  });
+});
+
+describe('internals', () => {
+  it('is in the top bar and shows the claim plan with its verdict', async () => {
+    routes['GET /api/internals/claim-plan'] = () => ({
+      body: {
+        query: 'SELECT id FROM task_instance LIMIT 1 FOR UPDATE SKIP LOCKED',
+        usesPartialIndex: true,
+        partialIndexes: ['ix_task_instance_ready'],
+        indexesUsed: ['ix_task_instance_ready'],
+        readyCount: 42,
+        plan: { Plan: { 'Node Type': 'Limit', Plans: [{ 'Node Type': 'Index Scan', 'Relation Name': 'task_instance', 'Index Name': 'ix_task_instance_ready' }] }, 'Execution Time': 0.05 },
+        executionTimeMs: 0.05,
+        capturedAt: '2026-12-08T13:00:00Z',
+      },
+    });
+    renderAt('/runs');
+    fireEvent.click(within(screen.getByRole('navigation', { name: 'Primary' })).getByRole('link', { name: 'Internals' }));
+    expect(await screen.findByRole('heading', { level: 1, name: 'Is the claim using the index?' })).toBeInTheDocument();
+    expect(await screen.findByTestId('partial-index-badge')).toHaveTextContent('Uses partial index ix_task_instance_ready');
+    expect(screen.getByTestId('stat-ready')).toHaveTextContent('42');
+  });
+
+  it('explains a failure and offers to try again', async () => {
+    routes['GET /api/internals/claim-plan'] = () => ({ status: 500, type: 'application/problem+json', body: { title: 'Internal Server Error', status: 500, detail: 'explain failed' } });
+    renderAt('/internals');
+    const alert = await screen.findByRole('alert');
+    expect(alert).toHaveTextContent("The plan didn't load.");
+    expect(alert).toHaveTextContent('explain failed');
+    expect(within(alert).getByRole('button', { name: 'Try again' })).toBeInTheDocument();
+  });
+});

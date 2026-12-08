@@ -46,9 +46,34 @@ export interface RunStateChanged {
   ts: string;
 }
 
-export type FlowEvent = TaskStateChanged | TaskLeaseRenewed | TaskLog | RunStateChanged;
+export type ChaosKind = 'worker.kill' | 'database.stall';
 
-export const EVENT_NAMES = ['task.state_changed', 'task.lease_renewed', 'task.log', 'run.state_changed', 'run.finished'] as const;
+/** A chaos action the API carried out. It belongs to no run: the stream sends it to every listener. */
+export interface ChaosInjected {
+  type: 'chaos.injected';
+  /** The API's id for the action; the 202 answer to the request carries the same one. */
+  id: string | null;
+  kind: ChaosKind;
+  /** The killed worker's id, or the database for a stall. */
+  target: string | null;
+  seconds: number | null;
+  ts: string;
+}
+
+export type FlowEvent = TaskStateChanged | TaskLeaseRenewed | TaskLog | RunStateChanged | ChaosInjected;
+
+export const EVENT_NAMES = [
+  'task.state_changed',
+  'task.lease_renewed',
+  'task.log',
+  'run.state_changed',
+  'run.finished',
+  'chaos.injected',
+] as const;
+
+export function isChaosKind(value: unknown): value is ChaosKind {
+  return value === 'worker.kill' || value === 'database.stall';
+}
 
 const s = (v: unknown): string => (typeof v === 'string' ? v : '');
 const sn = (v: unknown): string | null => (typeof v === 'string' && v !== '' ? v : null);
@@ -63,6 +88,12 @@ export function parseEvent(name: string, data: string): FlowEvent | null {
     return null;
   }
   const o = obj(raw);
+  if (name === 'chaos.injected') {
+    if (!isChaosKind(o.kind) || !s(o.ts)) return null;
+    const seconds = typeof o.seconds === 'number' && Number.isFinite(o.seconds) ? o.seconds : null;
+    const id = typeof o.id === 'number' || typeof o.id === 'string' ? String(o.id) : null;
+    return { type: name, id, kind: o.kind, target: sn(o.target), seconds, ts: s(o.ts) };
+  }
   const runId = s(o.runId);
   if (!runId) return null;
   switch (name) {

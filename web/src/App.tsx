@@ -3,6 +3,7 @@ import { Navigate, Route, Routes } from 'react-router';
 import { RequireAuth } from './auth/RequireAuth';
 import { AppShell } from './components/AppShell';
 import { DeadLettersPage } from './pages/DeadLettersPage';
+import { InternalsPage } from './pages/InternalsPage';
 import { NotFoundPage } from './pages/NotFoundPage';
 import { RegisterWorkflowPage } from './pages/RegisterWorkflowPage';
 import { RunsPage } from './pages/RunsPage';
@@ -37,6 +38,7 @@ export function App() {
         <Route path="workflows/new" element={<RegisterWorkflowPage />} />
         <Route path="workflows/:name" element={<WorkflowsPage />} />
         <Route path="dead-letters" element={<DeadLettersPage />} />
+        <Route path="internals" element={<InternalsPage />} />
         <Route path="*" element={<NotFoundPage />} />
       </Route>
     </Routes>

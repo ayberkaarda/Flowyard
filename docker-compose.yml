@@ -47,6 +47,8 @@ services:
       # Live event stream (GET /events, see docs/api.md).
       FLOWYARD_EVENTS_KEEPALIVE: "15s"
       FLOWYARD_EVENTS_QUEUE_CAPACITY: "1024"
+      # Chaos actions (docs/chaos.md): off unless FLOWYARD_CHAOS_ENABLED=true is exported. Demo only.
+      FLOWYARD_CHAOS_ENABLED: ${FLOWYARD_CHAOS_ENABLED:-false}
       <<: *telemetry
       # Prometheus scrape (GET /actuator/prometheus), no authentication: never publish this port.
       FLOWYARD_MANAGEMENT_PORT: "9464"
@@ -81,6 +83,8 @@ services:
       # A running task renews its lease every heartbeat; a worker that dies loses it after the lease.
       FLOWYARD_WORKER_LEASE_DURATION: "30s"
       FLOWYARD_WORKER_HEARTBEAT_INTERVAL: "10s"
+      # Chaos (docs/chaos.md): with true the worker obeys the API's kill command. Off by default. Demo only.
+      FLOWYARD_CHAOS_ENABLED: ${FLOWYARD_CHAOS_ENABLED:-false}
       <<: *telemetry
       # Prometheus scrape (GET /actuator/prometheus), no authentication: never publish this port.
       FLOWYARD_MANAGEMENT_PORT: "9465"
