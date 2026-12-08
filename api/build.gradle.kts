@@ -17,7 +17,7 @@ dependencies {
     implementation("org.springframework.boot:spring-boot-starter-jdbc")
     implementation("org.flywaydb:flyway-core")
     implementation("org.flywaydb:flyway-database-postgresql")
-    // The event listener uses the driver's LISTEN/NOTIFY API (PGConnection).
+    // The event reader opens its own connection outside the pool.
     implementation("org.postgresql:postgresql")
     // Metrics scraped by Prometheus on the management port; traces through Micrometer Tracing to OTLP.
     implementation("io.micrometer:micrometer-registry-prometheus")

@@ -68,9 +68,14 @@ flowyard:
     reaper-batch-size: ${FLOWYARD_SCHEDULER_REAPER_BATCH_SIZE:100}
     reaper-max-batches: ${FLOWYARD_SCHEDULER_REAPER_MAX_BATCHES:10}
 
-  # Live event stream (GET /events): PostgreSQL LISTEN/NOTIFY -> in-memory fan-out -> server-sent events.
+  # Live event stream (GET /events): event outbox (triggers) -> snapshot-cursor reader -> in-memory fan-out ->
+  # server-sent events (ADR 0005).
   events:
     enabled: true
     keepalive: ${FLOWYARD_EVENTS_KEEPALIVE:15s}
     queue-capacity: ${FLOWYARD_EVENTS_QUEUE_CAPACITY:1024}
     max-subscribers: ${FLOWYARD_EVENTS_MAX_SUBSCRIBERS:1000}
+    poll-interval: ${FLOWYARD_EVENTS_POLL_INTERVAL:20ms}
+    idle-poll-interval: ${FLOWYARD_EVENTS_IDLE_POLL_INTERVAL:500ms}
+    outbox-retention: ${FLOWYARD_EVENTS_OUTBOX_RETENTION:30s}
+    outbox-cleanup-interval: ${FLOWYARD_EVENTS_OUTBOX_CLEANUP_INTERVAL:10s}
