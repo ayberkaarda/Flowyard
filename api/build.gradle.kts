@@ -8,6 +8,8 @@ extra["testcontainers.version"] = libs.versions.testcontainers.get()
 // The container tests run the worker's boot jar in a container.
 evaluationDependsOn(":worker")
 
+val workerClasses = files(project(":worker").extensions.getByType<SourceSetContainer>()["main"].output.classesDirs)
+
 dependencies {
     implementation(project(":common"))
     implementation("org.springframework.boot:spring-boot-starter-web")
@@ -15,12 +17,15 @@ dependencies {
     implementation("org.springframework.boot:spring-boot-starter-jdbc")
     implementation("org.flywaydb:flyway-core")
     implementation("org.flywaydb:flyway-database-postgresql")
-    runtimeOnly("org.postgresql:postgresql")
+    // The event listener uses the driver's LISTEN/NOTIFY API (PGConnection).
+    implementation("org.postgresql:postgresql")
 
     testImplementation("org.springframework.boot:spring-boot-starter-test")
     testImplementation("org.springframework.boot:spring-boot-testcontainers")
     testImplementation("org.testcontainers:junit-jupiter")
     testImplementation("org.testcontainers:postgresql")
+    // In-process claim loops for end-to-end tests: the worker's classes only (its application.yml stays out).
+    testImplementation(workerClasses)
     testRuntimeOnly("org.junit.platform:junit-platform-launcher")
 }
 
