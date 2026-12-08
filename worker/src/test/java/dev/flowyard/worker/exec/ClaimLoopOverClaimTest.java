@@ -53,7 +53,7 @@ class ClaimLoopOverClaimTest {
         }
 
         @Override
-        public boolean succeed(ClaimedTask task, String outputJson) {
+        public boolean succeed(ClaimedTask task, String outputJson, List<FanOutPlanner.Plan> plans) {
             succeeded.add(task.id());
             return true;
         }
