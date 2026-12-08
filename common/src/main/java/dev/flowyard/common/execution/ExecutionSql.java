@@ -14,19 +14,23 @@ package dev.flowyard.common.execution;
  * {@code attempt} never exceeds {@code max_attempts}. A manual requeue from the dead-letter queue resets it to
  * {@code 0}.
  *
- * <p>Lock order (ADR 0004):
+ * <p>Lock order (ADR 0004, amended by ADR 0006):
  * <ol>
  *   <li>the run row ({@link #LOCK_RUN}), taken only by the rare multi-row paths: last-attempt failure, cancel,
- *       dead-letter requeue and the safety sweep;</li>
+ *       dead-letter requeue, the safety sweep, and a successful completion that materialises a fan-out (its
+ *       source task has {@code fan_out});</li>
  *   <li>task rows of the run, all acquired by one locking statement in ascending {@code id}
  *       ({@link #LOCK_COMPLETION}, {@link #LOCK_TASK_AND_DESCENDANTS}, {@link #LOCK_OPEN_TASKS}, the cancel's
- *       lock); later statements of the transaction change only rows locked there or the run row;</li>
+ *       lock); later statements of the transaction change only rows locked there, the run row, or rows the
+ *       transaction inserted itself (invisible to everyone else until commit, so nobody can wait on them);</li>
  *   <li>single-row writers (heartbeat, release, retry, log insert, the post-commit finish check) hold nothing
  *       else while they wait. The claim uses {@code SKIP LOCKED} and never waits.</li>
  * </ol>
  * No transaction requests the run row while holding a task row, and none requests a task row with a lower id than
- * one it holds, so no wait cycle can form. The success path takes no run lock at all. The argument relies on READ
- * COMMITTED (every statement takes a new snapshot), see {@link IsolationGuard}.
+ * one it holds, so no wait cycle can form. The success path of a task without a fan-out takes no run lock at all.
+ * The run lock of a materialising completion serializes the only path that adds rows to a running graph with the
+ * paths that lock "every open row" of a run (cancel, requeue, sweep), which could otherwise update rows they never
+ * locked. The argument relies on READ COMMITTED (every statement takes a new snapshot), see {@link IsolationGuard}.
  */
 public final class ExecutionSql {
 
@@ -52,7 +56,9 @@ public final class ExecutionSql {
      * evaluates exactly once, so the {@code LIMIT} holds whatever plan is chosen (an {@code IN (subquery)} may be
      * re-scanned by a semi-join and claim more rows than asked for). {@code queue_wait_millis} is how long the task
      * was claimable before this claim ({@code now() - available_at}); {@code trace_parent} the trace context stored
-     * at run creation. Parameters: {@code workerId}, {@code leaseMillis}, {@code limit}.
+     * at run creation; {@code fan_out} the fan-outs the task is the source of and {@code fan_in} the fan-outs whose
+     * children a join waits for (ADR 0006), both JSON text or null. Parameters: {@code workerId},
+     * {@code leaseMillis}, {@code limit}.
      */
     public static final String CLAIM = "WITH candidates AS MATERIALIZED (\n    " + CLAIM_CANDIDATES + ")\n" + """
             UPDATE task_instance t
@@ -70,11 +76,12 @@ public final class ExecutionSql {
                       t.release_count AS releases,
                       GREATEST(0, (EXTRACT(EPOCH FROM (now() - t.available_at)) * 1000)::bigint)
                           AS queue_wait_millis,
-                      t.trace_parent""";
+                      t.trace_parent, t.fan_out::text AS fan_out, t.fan_in::text AS fan_in""";
 
     /**
-     * Locks the run row. Taken first by the rare multi-row paths (last-attempt failure, cancel, requeue, sweep),
-     * never by a successful completion. Parameter: {@code runId}.
+     * Locks the run row. Taken first by the rare multi-row paths (last-attempt failure, cancel, requeue, sweep) and
+     * by a successful completion that materialises a fan-out, never by any other successful completion. Parameter:
+     * {@code runId}.
      */
     public static final String LOCK_RUN = "SELECT id FROM run WHERE id = :runId FOR NO KEY UPDATE";
 
@@ -126,6 +133,109 @@ public final class ExecutionSql {
             SET state = 'SUCCEEDED', output = CAST(:output AS jsonb), error = NULL, lease_until = NULL,
                 updated_at = now()
             WHERE id = :id AND lease_token = :leaseToken AND state = 'RUNNING'""";
+
+    /**
+     * Fenced success of a fan-out source (ADR 0006): {@link #COMPLETE_SUCCEEDED} plus {@code fan_out_expanded_at}, which
+     * the check constraint {@code ck_task_instance_fan_out_expanded} requires of a source that succeeds. Issued after
+     * {@link #LOCK_RUN} and {@link #LOCK_COMPLETION}, before the children are inserted in the same transaction.
+     * Parameters: {@code id}, {@code leaseToken}, {@code output}.
+     */
+    public static final String COMPLETE_SUCCEEDED_FAN_OUT = """
+            UPDATE task_instance
+            SET state = 'SUCCEEDED', output = CAST(:output AS jsonb), error = NULL, lease_until = NULL,
+                fan_out_expanded_at = clock_timestamp(), updated_at = now()
+            WHERE id = :id AND lease_token = :leaseToken AND state = 'RUNNING'""";
+
+    /**
+     * Inserts the children of one fan-out, READY with attempt 0, born with the template's handler and retry settings
+     * and the source's trace context. {@code :children} is a JSON array of {@code {idx, task_key, idempotency_key,
+     * input}}. {@code available_at}, {@code created_at} and {@code updated_at} are one {@code clock_timestamp()}. A
+     * plain insert: a duplicate key is an error. Parameters: {@code sourceId}, {@code children}, {@code handler},
+     * {@code maxAttempts}, {@code backoffMillis}, {@code maxBackoffMillis}, {@code timeoutMillis},
+     * {@code fanOutKey}.
+     */
+    public static final String INSERT_FAN_OUT_TASKS = """
+            WITH born AS (SELECT clock_timestamp() AS ts)
+            INSERT INTO task_instance
+                (run_id, task_key, handler, state, attempt, max_attempts, available_at, idempotency_key, input,
+                 backoff_base_ms, backoff_cap_ms, timeout_ms, trace_parent, fan_out_key, fan_out_index,
+                 created_at, updated_at)
+            SELECT s.run_id, c.task_key, :handler, 'READY', 0, :maxAttempts, born.ts, c.idempotency_key, c.input,
+                   :backoffMillis, :maxBackoffMillis, :timeoutMillis, s.trace_parent, :fanOutKey, c.idx,
+                   born.ts, born.ts
+            FROM jsonb_to_recordset(CAST(:children AS jsonb))
+                     AS c(idx int, task_key text, idempotency_key text, input jsonb)
+            CROSS JOIN born
+            JOIN task_instance s ON s.id = :sourceId
+            ORDER BY c.idx""";
+
+    /**
+     * Inserts the edges of one materialised fan-out: {@code source -> child} for every child and
+     * {@code child -> join} for every child and join. Reads the children this transaction inserted. Parameters:
+     * {@code runId}, {@code sourceKey}, {@code fanOutKey}, {@code joins} (a PostgreSQL text array literal).
+     */
+    public static final String INSERT_FAN_OUT_EDGES = """
+            INSERT INTO task_edge (run_id, parent_key, child_key)
+            SELECT t.run_id, CAST(:sourceKey AS text), t.task_key FROM task_instance t
+            WHERE t.run_id = :runId AND t.fan_out_key = :fanOutKey
+            UNION ALL
+            SELECT t.run_id, t.task_key, j.key FROM task_instance t
+            CROSS JOIN unnest(CAST(:joins AS text[])) AS j(key)
+            WHERE t.run_id = :runId AND t.fan_out_key = :fanOutKey""";
+
+    /**
+     * The {@code run.graph_extended} event of one materialised fan-out, built from the inserted children in index
+     * order (also for none: {@code count} 0, {@code tasks} []). Written after the source's state change and before
+     * {@link #PROMOTE_CHILDREN}. Parameters: {@code runId}, {@code fanOutKey}, {@code sourceKey}, {@code joins} (JSON
+     * array text), {@code handler}, {@code maxAttempts}.
+     */
+    public static final String INSERT_FAN_OUT_EVENT = """
+            INSERT INTO event_outbox (payload)
+            SELECT json_build_object(
+                'type', 'run.graph_extended',
+                'runId', CAST(:runId AS uuid),
+                'fanOut', CAST(:fanOutKey AS text),
+                'source', CAST(:sourceKey AS text),
+                'joins', CAST(:joins AS json),
+                'count', count(t.id),
+                'handler', CAST(:handler AS text),
+                'maxAttempts', CAST(:maxAttempts AS int),
+                'tasks', coalesce(json_agg(json_build_object(
+                                     'id', t.id, 'key', t.task_key, 'index', t.fan_out_index,
+                                     'idempotencyKey', t.idempotency_key) ORDER BY t.fan_out_index)
+                                  FILTER (WHERE t.id IS NOT NULL), '[]'::json),
+                'ts', flowyard_iso(clock_timestamp()))::text
+            FROM task_instance t
+            WHERE t.run_id = CAST(:runId AS uuid) AND t.fan_out_key = CAST(:fanOutKey AS text)""";
+
+    /**
+     * Serialized size of the children's outputs a join would receive, summed in the database so that a fan-in over
+     * its limit never loads the outputs into the worker. Parameters: {@code runId}, {@code keys} (a PostgreSQL text
+     * array literal).
+     */
+    public static final String FAN_IN_BYTES = """
+            SELECT coalesce(sum(octet_length(output::text)), 0) FROM task_instance
+            WHERE run_id = :runId AND fan_out_key = ANY (CAST(:keys AS text[]))""";
+
+    /**
+     * The children of a join's fan-outs without their outputs (a truncated fan-in), in fan-out and index order.
+     * Parameters: {@code runId}, {@code keys}.
+     */
+    public static final String LOAD_FAN_IN_REFERENCES = """
+            SELECT fan_out_key, fan_out_index, id, CAST(NULL AS text) AS output FROM task_instance
+            WHERE run_id = :runId AND fan_out_key = ANY (CAST(:keys AS text[]))
+            ORDER BY fan_out_key, fan_out_index""";
+
+    /**
+     * The children's outputs a join receives, issued only after {@link #FAN_IN_BYTES} found them within the limit,
+     * in fan-out and index order (read without locks when the join starts:
+     * it is RUNNING, so every child has succeeded and its output is final). Parameters: {@code runId}, {@code keys}
+     * (a PostgreSQL text array literal).
+     */
+    public static final String LOAD_FAN_IN = """
+            SELECT fan_out_key, fan_out_index, id, output::text AS output FROM task_instance
+            WHERE run_id = :runId AND fan_out_key = ANY (CAST(:keys AS text[]))
+            ORDER BY fan_out_key, fan_out_index""";
 
     /**
      * Renews the lease of a running task (heartbeat). Fenced like every other write: zero rows means the lease was
