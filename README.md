@@ -24,7 +24,7 @@ English | [Türkçe](README.tr.md)
 - **One trace from request to every task.** The API stores the W3C `traceparent` of the run-creation span with every task, and each worker starts the attempt's span as its child, so one trace reaches from `POST /workflows/{name}/runs` to every task attempt on whichever worker it ran, across retries. Metrics (queue depth, claim latency, task duration, retries, heartbeats, busy slots) are served on a separate management port that is never published on the host ([Observability](#observability), [docs/observability.md](docs/observability.md)).
 - **A real kill test.** `KillWorkerContainerIT` runs two worker processes in containers, sends `SIGKILL` to the one running a long task and asserts that the other one takes it over within lease + reaper interval and that the run succeeds. With the test's short lease the task is reclaimed about 3.3 s after the kill ([Tests](docs/execution-model.md#tests)).
 - **Cycle errors that name the cycle.** Definitions are validated with Kahn's algorithm, and the tasks it cannot order are searched for the actual loops, so the `400` says `dependency cycle: a -> b -> c -> a` instead of just "invalid" ([Validation](docs/workflow-definition.md#validation)).
-- **Live updates straight from the database.** Triggers call `pg_notify` on every state change, lease renewal and log line; PostgreSQL delivers them at commit, in commit order, so the stream never shows a change that rolled back. The API fans them out over Server-Sent Events, and the browser opens the stream with a single-use ticket that expires after 30 s, so the operator token never appears in a URL. The browser end-to-end test measures delivery from the database timestamp to arrival in the page and asserts a 95th percentile below 300 ms; recent CI runs measured a median of 4 to 6 ms and a 95th percentile of 13 to 35 ms ([Event stream](docs/api.md#event-stream-get-events), [ADR-0003](docs/adr/0003-sse-over-websockets.md)).
+- **Live updates straight from the database.** Triggers write every state change, lease renewal and log line into an event outbox table in the same transaction; the API reads the committed rows every 20 ms, so the stream never shows a change that rolled back, and changes that depend on each other arrive in commit order. The API fans them out over Server-Sent Events, and the browser opens the stream with a single-use ticket that expires after 30 s, so the operator token never appears in a URL. The browser end-to-end test measures delivery from the database timestamp to arrival in the page and asserts a 95th percentile below 300 ms; recent CI runs measured a median of 4 to 6 ms and a 95th percentile of 13 to 35 ms ([Event stream](docs/api.md#event-stream-get-events), [ADR-0003](docs/adr/0003-sse-over-websockets.md)).
 - **Locked down by default.** Every route needs the operator token and the API refuses to start without one. `http.call` refuses loopback, private, link-local and other internal destinations unless allowed, and checks the address the host name actually resolved to, the one the connection is opened to, so DNS rebinding cannot slip past it; every redirect hop is checked again. The API and the worker connect to PostgreSQL as a non-superuser role that can only read and write rows ([Authentication](docs/api.md#authentication), [http.call destinations](docs/workflow-definition.md#httpcall-destinations-and-redirects), [Database roles](docs/deployment.md#database-roles)).
 
 ## Demo
@@ -45,7 +45,7 @@ The recording shows the real dashboard against a running stack: a worker is kill
 - **Built-in handlers.** `echo`, `sleep`, `http.call` and `fail.randomly` (seedable, for chaos runs).
 - **Graceful shutdown.** A stopping worker stops claiming, gives in-flight tasks a grace period, then releases the rest with a fenced update.
 - **Run cancellation.** `POST /runs/{id}/cancel` cancels the run and every unfinished task in one transaction; a running attempt is fenced out and its result discarded ([Cancel](docs/execution-model.md#cancel)).
-- **Live event stream.** PostgreSQL `LISTEN/NOTIFY` fanned out over Server-Sent Events with bounded per-client queues, keepalives and a resync signal after a listener reconnect ([docs/api.md](docs/api.md#event-stream-get-events)).
+- **Live event stream.** An event outbox table, written by triggers in the same transaction and read by the API with a snapshot cursor, fanned out over Server-Sent Events with bounded per-client queues, keepalives and a resync signal after a reader reconnect ([docs/api.md](docs/api.md#event-stream-get-events)).
 - **Dashboard.** React app with the live DAG graph, run list, task inspector with per-attempt history and live log, workflow versions, a definition editor that shows rejected cycles, the dead-letter page, cancel and requeue actions, and a dark theme.
 - **Operator token.** One bearer token guards every API route and the dashboard sign-in; health checks stay open ([Authentication](docs/api.md#authentication)).
 
@@ -86,7 +86,7 @@ flowchart LR
   REAP --> T2
   W1 & W2 & W3 -- "claim (SKIP LOCKED), heartbeat, complete" --> T2
   W1 & W2 & W3 -- logs --> T3
-  T2 -- "LISTEN / NOTIFY" --> SSE
+  T2 -- "event outbox" --> SSE
   SCH -- "attempts exhausted" --> T4
   Control -.-> OTEL
   Workers -.-> OTEL
@@ -111,7 +111,7 @@ sequenceDiagram
   R->>DB: state=READY, attempt+1, available_at=now()+backoff(attempt)
   W2->>DB: claim (SKIP LOCKED) gets the task with a new lease_token
   W2->>DB: complete WHERE lease_token = new token (old token writes are rejected)
-  DB-->>R: NOTIFY task_changed → SSE → dashboard turns node green
+  DB-->>R: outbox row task.state_changed → SSE → dashboard turns node green
 ```
 
 All SQL that changes execution state lives in the `common` module, and the retry policy, the lease reaper and the dead-letter requeue are implemented there once, so the API and the workers give a failure the same meaning wherever it is detected. The full model is in [docs/execution-model.md](docs/execution-model.md); the decisions behind it are in [docs/adr/](docs/adr/).

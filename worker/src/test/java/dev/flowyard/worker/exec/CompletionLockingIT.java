@@ -34,8 +34,6 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
-import org.postgresql.PGConnection;
-import org.postgresql.PGNotification;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.jdbc.datasource.DataSourceTransactionManager;
 import org.springframework.jdbc.datasource.SingleConnectionDataSource;
@@ -938,29 +936,39 @@ class CompletionLockingIT extends ExecutionIT {
         }
     }
 
-    /** Listens on the event channel, so transitions can be counted (notifications arrive at commit). */
+    /**
+     * Reads the event outbox (migration V9) from the moment it was opened, so transitions can be counted. The start
+     * is a snapshot, not an id: a row belongs to this reader when its transaction had not completed at the start
+     * and is visible now (committed), whatever id it got, so writers running concurrently with the start are
+     * neither lost nor counted twice. No API runs here, so nothing deletes rows.
+     */
     static final class Events implements AutoCloseable {
         private final Connection connection;
         private final ObjectMapper mapper = new ObjectMapper();
-        private final List<JsonNode> received = new ArrayList<>();
+        private final String start;
 
         Events() throws SQLException {
             connection = DriverManager.getConnection(POSTGRES.getJdbcUrl(), POSTGRES.getUsername(),
                     POSTGRES.getPassword());
-            connection.createStatement().execute("LISTEN flowyard_events");
+            try (var statement = connection.createStatement();
+                    var rs = statement.executeQuery("SELECT pg_current_snapshot()::text")) {
+                rs.next();
+                start = rs.getString(1);
+            }
         }
 
         private List<JsonNode> drain() throws Exception {
-            PGConnection pg = connection.unwrap(PGConnection.class);
-            while (true) {
-                PGNotification[] batch = pg.getNotifications(300);
-                if (batch == null || batch.length == 0) {
-                    return received;
-                }
-                for (PGNotification notification : batch) {
-                    received.add(mapper.readTree(notification.getParameter()));
+            List<JsonNode> received = new ArrayList<>();
+            try (var statement = connection.prepareStatement("SELECT payload FROM event_outbox "
+                    + "WHERE NOT pg_visible_in_snapshot(xid, ?::pg_snapshot) ORDER BY id")) {
+                statement.setString(1, start);
+                try (var rs = statement.executeQuery()) {
+                    while (rs.next()) {
+                        received.add(mapper.readTree(rs.getString(1)));
+                    }
                 }
             }
+            return received;
         }
 
         long taskTransitions(UUID runId, String taskKey, String state) throws Exception {

@@ -133,8 +133,10 @@ data: {"runId":"...","taskId":"...","taskKey":"b","state":"RUNNING","previousSta
 
 ```
 
-`id` is a sequence number of the API instance (monotonic, restarts at 1 with the instance; events of one stream
-are in commit order). A `: keepalive` comment is sent every 15 s (`FLOWYARD_EVENTS_KEEPALIVE`) so proxies keep the
+`id` is a sequence number of the API instance (monotonic, restarts at 1 with the instance). Changes that depend on
+each other arrive in the order they were committed: a change to a row after an earlier change to it, or a change
+made after another one was visible to it (the run finishing after its last task), is always sent later. Two
+concurrent changes that did not see each other may arrive in either order. A `: keepalive` comment is sent every 15 s (`FLOWYARD_EVENTS_KEEPALIVE`) so proxies keep the
 connection open and a dead client is noticed.
 
 | Event | Data |
@@ -144,16 +146,16 @@ connection open and a dead client is noticed.
 | `task.log` | `{runId, taskId, taskKey, id, attempt, ts, level, message, truncated}` |
 | `run.state_changed` | `{runId, state, previousState, ts}`; also on run creation, with `previousState: null` |
 | `run.finished` | `{runId, state, ts}`: sent right after a `run.state_changed` to `SUCCEEDED`, `FAILED` or `CANCELLED` |
-| `stream.resync` | `{ts}`: the server's database listener reconnected and events may have been lost; reload |
+| `stream.resync` | `{ts}`: the server's event reader reconnected or fell behind and events may have been lost; reload |
 
 `ts` is ISO-8601 in UTC with milliseconds and comes from the same clock as the rows: the timestamp the change
 wrote, taken with `clock_timestamp()` (the moment of the change, not the start of its transaction). It equals the
 task's `updatedAt` (and `startedAt`/`finishedAt` where they changed) for `task.state_changed`, the run's
 `finishedAt` for `run.state_changed`/`run.finished` to a terminal state (its `createdAt` on creation), and the
 log line's `ts` for `task.log`, each cut to milliseconds. A lease renewal and a run re-opened by a requeue write no
-timestamp column, so their `ts` is `clock_timestamp()` at the change; `stream.resync` carries the API's clock. `error` is cut to 1,000 characters. A `task.log` message is cut until the notification fits below
-PostgreSQL's 8,000-byte `NOTIFY` limit (2,000 characters at most); `truncated` then is `true` and the whole line is
-available from `GET /tasks/{id}/logs`. A retry is a single `RUNNING -> READY` change with the error set; tasks
+timestamp column, so their `ts` is `clock_timestamp()` at the change; `stream.resync` carries the API's clock. `error` is cut to 1,000 characters. A `task.log` message is cut until the event fits in 7,900 bytes
+(2,000 characters at most; limits kept from the time events went through `NOTIFY`); `truncated` then is `true` and
+the whole line is available from `GET /tasks/{id}/logs`. A retry is a single `RUNNING -> READY` change with the error set; tasks
 created with a run (roots `READY`, the rest `PENDING`) produce no task events, so load `GET /runs/{id}` first and
 apply events on top.
 
@@ -162,20 +164,41 @@ reload the run, as it should after `stream.resync`.
 
 ### How it works
 
-Migration `V4__event_notifications.sql` adds triggers that call `pg_notify('flowyard_events', json)`:
+Migration `V4__event_notifications.sql` adds the event triggers and `V9__event_outbox.sql` makes them write each
+event as a row of the `event_outbox` table ([ADR 0005](adr/0005-event-delivery-without-per-row-notify.md)):
 
 - `task_instance`, after an update that changes `state` (state event) or only `lease_until` of a `RUNNING` task
   (lease event);
 - `run`, after insert and after a change of `state`;
 - `task_log`, after insert.
 
-PostgreSQL delivers notifications when the transaction commits, in commit order, and drops them on rollback, so
-the stream never shows a change that did not happen. Each API instance keeps one dedicated connection outside
-the pool that `LISTEN`s on the channel and waits for notifications with a timeout. When that connection breaks it
-is re-opened with a doubling backoff (200 ms up to 5 s), the channel is listened to again and every stream gets
-`stream.resync`. An idle connection is probed with `SELECT 1` every 10 s.
+The row is part of the transaction that made the change, so it becomes visible when that transaction commits and
+never for a rollback: the stream never shows a change that did not happen. The triggers used to call `pg_notify`;
+a transaction that notifies holds a database-wide lock from just before its commit until its commit record is
+flushed, which let only one worker commit at a time.
 
-Notifications go to an in-memory hub that numbers them and offers each to the queue of every matching stream
+Each API instance reads the outbox on one dedicated connection outside the pool. While at least one stream is open
+it polls every 20 ms; without streams it only moves its read position every 500 ms and reads nothing. The read
+position is the snapshot of the previous poll, not a row id: a poll returns the rows whose transaction has completed
+since then, in id order, so a transaction that wrote early and committed late is delivered when it commits instead
+of being skipped, and each event is delivered exactly once. When the connection breaks it is re-opened with a
+doubling backoff (200 ms up to 5 s), and every stream gets `stream.resync`; the same happens when two polls were
+more than half the cleanup interval apart, or after a database restart (the outbox is `UNLOGGED`, events are not
+kept across a crash). Several API instances each read every event and number them on their own.
+
+A cleaner in every API instance deletes outbox rows older than 30 s, every 10 s, and only rows whose transaction
+had already completed at its previous pass, so it never deletes a row a healthy reader has not read yet. If no API
+runs, workers keep writing rows; the first pass after the API starts removes them in batches, and
+`flowyard_events_outbox_oldest_seconds` shows the backlog. The cleaner runs on its own thread and deletes at most
+100,000 rows per pass (`outbox-cleanup-batch` x `outbox-cleanup-max-batches`), so a backlog never delays the
+lease reaper. Several API instances must use the same `FLOWYARD_EVENTS_OUTBOX_CLEANUP_INTERVAL`: each reader's
+stall threshold is half of its own interval, and a shorter interval on another instance would let its cleaner
+delete rows before a slower reader noticed.
+
+A stream opened while no other stream was open may also receive events that completed up to 500 ms (the idle
+interval) before it opened; they arrive as one contiguous stretch in order, never with a gap.
+
+Events go to an in-memory hub that numbers them and offers each to the queue of every matching stream
 without blocking. Queues are bounded (`FLOWYARD_EVENTS_QUEUE_CAPACITY`, default 1,024): a client that falls that
 far behind is disconnected instead of growing the server's memory or slowing the others; it reconnects and
 reloads. Each stream is written by its own request thread, a virtual thread, with blocking writes and a flush
@@ -189,7 +212,7 @@ also disables proxy buffering for `/api/events`.
 `EventStreamIT` runs a diamond workflow on in-process workers while subscribed to `/events?runId=`, asserts the
 per-task sequence (`READY -> RUNNING -> SUCCEEDED`, lease renewals, `run.finished`) and that the 95th percentile of
 delivery latency (receive time minus `ts`, corrected for the container's clock offset) is below 300 ms; it is
-typically below 20 ms.
+typically below 40 ms (one poll interval of up to 20 ms plus the poll itself).
 
 | Property (`flowyard.events.*`) | Environment | Default |
 |---|---|---|
@@ -198,3 +221,12 @@ typically below 20 ms.
 | `keepalive` | `FLOWYARD_EVENTS_KEEPALIVE` | 15s |
 | `queue-capacity` | `FLOWYARD_EVENTS_QUEUE_CAPACITY` | 1024 |
 | `max-subscribers` | `FLOWYARD_EVENTS_MAX_SUBSCRIBERS` | 1000 |
+| `poll-interval` | `FLOWYARD_EVENTS_POLL_INTERVAL` | 20ms |
+| `idle-poll-interval` | `FLOWYARD_EVENTS_IDLE_POLL_INTERVAL` | 500ms |
+| `outbox-retention` | `FLOWYARD_EVENTS_OUTBOX_RETENTION` | 30s |
+| `outbox-cleanup-interval` | `FLOWYARD_EVENTS_OUTBOX_CLEANUP_INTERVAL` | 10s (at least 2s) |
+| `outbox-cleanup-batch` | - | 10000 |
+| `outbox-cleanup-max-batches` | - | 10 |
+| `reconnect-min-backoff` / `reconnect-max-backoff` | - | 200ms / 5s |
+
+Startup fails unless `poll-interval` and `idle-poll-interval` are below half of `outbox-cleanup-interval`.

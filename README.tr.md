@@ -24,7 +24,7 @@
 - **İstekten her göreve tek bir trace.** API, çalıştırmayı oluşturan span'in W3C `traceparent` değerini her görevle birlikte saklar; her worker da denemenin span'ini bunun alt span'i olarak başlatır. Böylece tek bir trace, `POST /workflows/{name}/runs` isteğinden her görev denemesine kadar, hangi worker'da çalışırsa çalışsın ve yeniden denemeler boyunca uzanır. Metrikler (kuyruk derinliği, claim gecikmesi, görev süresi, yeniden denemeler, heartbeat'ler, dolu slotlar) host'a hiç açılmayan ayrı bir yönetim portundan sunulur ([Gözlemlenebilirlik](#gözlemlenebilirlik), [docs/observability.md](docs/observability.md)).
 - **Gerçek bir öldürme testi.** `KillWorkerContainerIT` iki worker sürecini container içinde çalıştırır, uzun bir görevi yürüten worker'a `SIGKILL` gönderir ve diğer worker'ın görevi lease + reaper aralığı içinde devraldığını ve çalıştırmanın başarıyla bittiğini doğrular. Testin kısa lease ayarıyla görev, öldürmeden yaklaşık 3,3 sn sonra geri alınıyor ([Tests](docs/execution-model.md#tests)).
 - **Döngüyü adıyla söyleyen hatalar.** Tanımlar Kahn algoritmasıyla doğrulanır; sıralanamayan görevler içinde gerçek döngüler aranır. Böylece `400` yanıtı yalnızca "geçersiz" demek yerine `dependency cycle: a -> b -> c -> a` der ([Validation](docs/workflow-definition.md#validation)).
-- **Canlı güncellemeler doğrudan veritabanından.** Trigger'lar her durum değişikliğinde, lease yenilemesinde ve log satırında `pg_notify` çağırır; PostgreSQL bunları commit anında ve commit sırasıyla teslim eder, böylece akış geri alınmış (rollback) bir değişikliği asla göstermez. API bunları Server-Sent Events ile dağıtır; tarayıcı akışı 30 sn içinde geçerliliğini yitiren tek kullanımlık bir bilet (ticket) ile açar, böylece operatör token'ı hiçbir URL'de görünmez. Tarayıcı üzerinden çalışan uçtan uca test, veritabanı zaman damgasından sayfaya varışa kadar geçen teslim süresini ölçer ve 95. yüzdeliğin 300 ms'nin altında olduğunu doğrular; son CI çalıştırmalarında medyan 4-6 ms, 95. yüzdelik 13-35 ms ölçüldü ([Event stream](docs/api.md#event-stream-get-events), [ADR-0003](docs/adr/0003-sse-over-websockets.md)).
+- **Canlı güncellemeler doğrudan veritabanından.** Trigger'lar her durum değişikliğini, lease yenilemesini ve log satırını aynı transaction içinde bir olay outbox tablosuna yazar; API commit edilmiş satırları 20 ms'de bir okur, böylece akış geri alınmış (rollback) bir değişikliği asla göstermez ve birbirine bağlı değişiklikler commit sırasıyla gelir. API bunları Server-Sent Events ile dağıtır; tarayıcı akışı 30 sn içinde geçerliliğini yitiren tek kullanımlık bir bilet (ticket) ile açar, böylece operatör token'ı hiçbir URL'de görünmez. Tarayıcı üzerinden çalışan uçtan uca test, veritabanı zaman damgasından sayfaya varışa kadar geçen teslim süresini ölçer ve 95. yüzdeliğin 300 ms'nin altında olduğunu doğrular; son CI çalıştırmalarında medyan 4-6 ms, 95. yüzdelik 13-35 ms ölçüldü ([Event stream](docs/api.md#event-stream-get-events), [ADR-0003](docs/adr/0003-sse-over-websockets.md)).
 - **Varsayılan olarak kilitli.** Her route operatör token'ı ister ve API token olmadan başlamayı reddeder. `http.call` loopback, özel ağ, link-local ve diğer iç hedefleri izin verilmedikçe reddeder ve kontrolü host adının gerçekten çözümlendiği, bağlantının açıldığı adres üzerinde yapar; böylece DNS rebinding ile atlatılamaz. Her yönlendirme (redirect) adımı yeniden kontrol edilir. API ve worker PostgreSQL'e yalnızca satır okuyup yazabilen, superuser olmayan bir rolle bağlanır ([Authentication](docs/api.md#authentication), [http.call destinations](docs/workflow-definition.md#httpcall-destinations-and-redirects), [Database roles](docs/deployment.md#database-roles)).
 
 ## Demo
@@ -45,7 +45,7 @@ Kayıt, çalışan bir yığına bağlı gerçek dashboard'u gösterir: bir work
 - **Yerleşik handler'lar.** `echo`, `sleep`, `http.call` ve `fail.randomly` (seed verilebilir, kaos denemeleri için).
 - **Düzgün kapanış.** Duran bir worker yeni görev almayı bırakır, süren görevlere bir bekleme süresi tanır, kalanları fencing'li bir güncellemeyle serbest bırakır.
 - **Çalıştırma iptali.** `POST /runs/{id}/cancel` çalıştırmayı ve bitmemiş bütün görevlerini tek transaction içinde iptal eder; süren bir deneme fencing ile dışarıda bırakılır ve sonucu atılır ([Cancel](docs/execution-model.md#cancel)).
-- **Canlı olay akışı.** PostgreSQL `LISTEN/NOTIFY`, Server-Sent Events ile dağıtılır; istemci başına sınırlı kuyruklar, keepalive'lar ve dinleyici yeniden bağlandığında bir resync sinyali ([docs/api.md](docs/api.md#event-stream-get-events)).
+- **Canlı olay akışı.** Trigger'ların aynı transaction içinde yazdığı ve API'nin snapshot imleciyle okuduğu bir olay outbox tablosu, Server-Sent Events ile dağıtılır; istemci başına sınırlı kuyruklar, keepalive'lar ve okuyucu yeniden bağlandığında bir resync sinyali ([docs/api.md](docs/api.md#event-stream-get-events)).
 - **Dashboard.** Canlı DAG grafiği, çalıştırma listesi, deneme geçmişi ve canlı log içeren görev inceleyici, iş akışı sürümleri, reddedilen döngüleri gösteren tanım editörü, dead-letter sayfası, iptal ve yeniden kuyruğa alma eylemleri ve koyu temayla React uygulaması.
 - **Operatör token'ı.** Tek bir bearer token, API'nin bütün route'larını ve dashboard girişini korur; sağlık kontrolleri açık kalır ([Authentication](docs/api.md#authentication)).
 
@@ -86,7 +86,7 @@ flowchart LR
   REAP --> T2
   W1 & W2 & W3 -- "claim (SKIP LOCKED), heartbeat, complete" --> T2
   W1 & W2 & W3 -- logs --> T3
-  T2 -- "LISTEN / NOTIFY" --> SSE
+  T2 -- "event outbox" --> SSE
   SCH -- "attempts exhausted" --> T4
   Control -.-> OTEL
   Workers -.-> OTEL
@@ -111,7 +111,7 @@ sequenceDiagram
   R->>DB: state=READY, attempt+1, available_at=now()+backoff(attempt)
   W2->>DB: claim (SKIP LOCKED) gets the task with a new lease_token
   W2->>DB: complete WHERE lease_token = new token (old token writes are rejected)
-  DB-->>R: NOTIFY task_changed → SSE → dashboard turns node green
+  DB-->>R: outbox row task.state_changed → SSE → dashboard turns node green
 ```
 
 Yürütme durumunu değiştiren bütün SQL `common` modülündedir; yeniden deneme politikası, lease reaper ve dead-letter'dan yeniden kuyruğa alma da orada bir kez uygulanır. Böylece API ve worker'lar, bir hata nerede tespit edilirse edilsin ona aynı anlamı verir. Modelin tamamı [docs/execution-model.md](docs/execution-model.md) dosyasında, arkasındaki kararlar [docs/adr/](docs/adr/) klasöründe.

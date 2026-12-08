@@ -24,11 +24,65 @@ they depend far more on the host and on Docker than on Flowyard itself.
 
 | Workers | Slots | Tasks | Wall (s) | First claim after (s) | Tasks/s | Tasks/s from first claim | Tasks/s, 16 runs | Queue wait p50 / p99 (ms) | Claim latency p50 / p99 (ms) |
 |---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| 1 | 8 | 2000 | 6.90 | 0.50 | **290** | 312 | **284** | 3680 / 6832 | 199 / 199 |
-| 2 | 16 | 2000 | 6.81 | 0.42 | **294** | 313 | **280** | 3576 / 6722 | 189 / 199 |
-| 4 | 32 | 2000 | 6.86 | 0.39 | **291** | 309 | **280** | 3570 / 6741 | 10 / 187 |
-| 8 | 64 | 2000 | 6.72 | 0.18 | **297** | 306 | **290** | 3334 / 6510 | 6 / 162 |
-| 16 | 128 | 2000 | 6.81 | 0.16 | **294** | 300 | **296** | 3249 / 6505 | 7 / 124 |
+| 1 | 8 | 2000 | 4.58 | 1.77 | **436** | 710 | **624** | 3419 / 4564 | 199 / 199 |
+| 2 | 16 | 2000 | 2.64 | 0.86 | **757** | 1123 | **636** | 1681 / 2622 | 176 / 199 |
+| 4 | 32 | 2000 | 1.88 | 0.19 | **1065** | 1188 | **600** | 1134 / 1855 | 13 / 193 |
+| 8 | 64 | 2000 | 2.74 | 0.79 | **731** | 1026 | **619** | 1804 / 2705 | 6 / 188 |
+| 16 | 128 | 2000 | 2.05 | 0.16 | **973** | 1054 | **557** | 967 / 1950 | 6 / 131 |
+
+This is the run after [ADR 0005](adr/0005-event-delivery-without-per-row-notify.md) (event outbox instead of
+`NOTIFY`). A 2,000-task run now lasts 2 to 5 s, so the start delay of idle workers (*first claim after*, up to
+1.8 s) and the timing of single polls move these figures by tens of percent from run to run; the 8,000-task runs
+below are steadier.
+
+### Before and after ADR 0005
+
+[ADR 0005](adr/0005-event-delivery-without-per-row-notify.md) replaced `pg_notify` in the event triggers with an
+unlogged outbox table that the API polls. Same machine, settings and script; "before" is the run after ADR 0004.
+
+| Workers | Tasks/s before | Tasks/s after | From first claim, before | From first claim, after | 16 runs, before | 16 runs, after |
+|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 290 | 436 | 312 | 710 | 284 | 624 |
+| 2 | 294 | 757 | 313 | 1123 | 280 | 636 |
+| 4 | 291 | 1065 | 309 | 1188 | 280 | 600 |
+| 8 | 297 | 731 | 306 | 1026 | 290 | 619 |
+| 16 | 294 | 973 | 300 | 1054 | 296 | 557 |
+
+Longer runs of 8,000 `echo` tasks (`--tasks 8000 --parallel-runs 0 --chain 0 --no-recovery`), two runs each:
+
+| Workers | Tasks/s | Tasks/s from first claim |
+|---:|---:|---:|
+| 1 | 557, 606 | 659, 671 |
+| 8 | 639, 716 | 680, 769 |
+| 8, one `/events` stream open | 783 | 852 |
+
+An open stream that receives every event (41,006 in that run) does not slow the workers down: its cost is one
+poll every 20 ms on the API's own connection.
+
+Where the busy connections wait, sampled from `pg_stat_activity` every 50 ms during the 8-worker run of 8,000
+tasks (205 samples, 33 busy connections per sample on average, against about 55 before):
+
+| Wait event | After ADR 0004 | After ADR 0005 |
+|---|---:|---:|
+| `Lock:object` (`pg_database`, the `NOTIFY` queue lock) | 96 % | 0 |
+| `LWLock:WALWrite` (waiting for a WAL flush another backend does, group commit) | - | 41.3 % |
+| None (on CPU) | - | 38.9 % |
+| `Lock:transactionid` (a row lock) | 0.1 % | 9.1 % |
+| `Client:ClientRead` | - | 3.4 % |
+| `LWLock:BufferContent` | - | 3.3 % |
+| `IO:WALSync` | 1.7 % | 2.6 % |
+| `Lock:extend` (`event_outbox`) | - | 0.2 % |
+
+The notification queue lock is gone and throughput rose 1.5x (1 worker) to 3.7x (4 workers) on the 2,000-task
+runs, 2.5x at 8 workers. It does not keep growing with the worker count: on the steadier 8,000-task runs 8 workers
+reach 1.05x to 1.3x of one worker. The next limit is the WAL flush. Every task still commits four or five times
+synchronously (claim, `attempt N started`, completion, `attempt N succeeded`, and the run's finish check), and
+commits now share flushes (group commit, `LWLock:WALWrite`) instead of queueing for the lock one by one; under Docker
+Desktop a flush is slow. Next come CPU (8 worker JVMs and PostgreSQL share 12 logical CPUs) and row-lock waits.
+
+Committing the standalone log lines with `synchronous_commit = off` (ADR 0005, stage 2) was measured and left
+out: 629 and 655 tasks/s with 1 worker, 703 and 463 with 8, i.e. no gain beyond the noise of these runs, below
+the 10 % the ADR required.
 
 ### Before and after ADR 0004
 
@@ -62,7 +116,7 @@ is not reached.
 
 | Lease / heartbeat / reaper | Sleep task (ms) | Kill to lease expiry (s) | Kill to reclaimed (s) | Kill to run SUCCEEDED (s) | Attempts |
 |---|---:|---:|---:|---:|---:|
-| 30s / 10s / 5s | 15000 | 26.6 | 29.0 | 44.0 | 2 |
+| 30s / 10s / 5s | 15000 | 26.5 | 28.7 | 43.7 | 2 |
 
 ## Method
 
@@ -108,18 +162,19 @@ that row: about 59 of 64 busy connections waited on `Lock:tuple`. A success now 
 direct children, and the run is finished by a separate statement after the commit, so completions of independent
 tasks no longer wait for each other.
 
-The ceiling did not move, because a second serialisation point sits right behind the first. Every claim,
-completion and log line changes rows with an event trigger, so its transaction issues `NOTIFY`. PostgreSQL lets
-only one transaction at a time hold the notification queue lock, from just before its commit until its commit
-record has been flushed to the WAL. With the run lock gone, 96 % of the busy connections wait for that lock
-(`Lock:object` on `pg_database`), and notifying commits go through one at a time, each waiting for its own WAL
-flush. A task costs four of them (the claim, the `attempt N started` log line, the completion and the
-`attempt N succeeded` log line), about 1,200 per second at 300 tasks/s on this host, whatever the worker count.
+The ceiling then moved to the event triggers. Every claim, completion and log line changed rows with a trigger
+that called `pg_notify`, and PostgreSQL lets only one transaction at a time hold the notification queue lock, from
+just before its commit until its commit record has been flushed to the WAL: 96 % of the busy connections waited for
+it, and throughput stayed near 290 tasks/s for any worker count. ADR 0005 removed `NOTIFY` from every transaction:
+the triggers insert into an unlogged outbox table that the API reads with a snapshot cursor, so commits group at the
+WAL flush again.
 
-Removing it is a separate decision that ADR 0004 leaves open: publish events from an outbox table tailed by the
-API instead of `pg_notify` inside the worker's transactions, and write best-effort log lines with
-`synchronous_commit = off`. Tasks that do real work (tens of milliseconds or more) complete fewer times per second
-per slot and stay below this ceiling with more workers.
+What limits throughput now is the WAL flush itself (41 % of the busy connections wait for a flush in progress)
+and CPU. Each task costs four or five synchronous commits; on this host, with the database in a Docker Desktop VM,
+that ends near 600 to 800 tasks/s for long runs whatever the worker count. Tasks that do real work (tens of
+milliseconds or more) complete fewer times per second per slot and stay below this ceiling with more workers. Fewer
+commits per task (for example writing the `attempt N started` line in the claim transaction) or a faster WAL
+device would be the next levers; turning off synchronous commit for the log lines alone did not help measurably.
 
 ## Caveats
 

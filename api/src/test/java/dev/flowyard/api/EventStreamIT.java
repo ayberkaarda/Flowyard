@@ -6,7 +6,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.zaxxer.hikari.HikariConfig;
 import com.zaxxer.hikari.HikariDataSource;
-import dev.flowyard.api.events.PgEventListener;
+import dev.flowyard.api.events.OutboxEventReader;
 import dev.flowyard.worker.exec.ClaimLoop;
 import dev.flowyard.worker.exec.TaskRunner;
 import dev.flowyard.worker.exec.TaskStore;
@@ -78,7 +78,7 @@ class EventStreamIT {
     private ObjectMapper mapper;
 
     @Autowired
-    private PgEventListener listener;
+    private OutboxEventReader listener;
 
     @Autowired
     private DataSource dataSource;

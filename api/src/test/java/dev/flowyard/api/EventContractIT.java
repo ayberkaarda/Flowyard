@@ -1,0 +1,153 @@
+package dev.flowyard.api;
+
+import static org.assertj.core.api.Assertions.assertThat;
+
+import com.fasterxml.jackson.databind.JsonNode;
+import dev.flowyard.api.events.OutboxEventReader;
+import java.time.Duration;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.UUID;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.test.web.server.LocalServerPort;
+import org.springframework.http.HttpStatus;
+import org.springframework.jdbc.core.JdbcTemplate;
+
+/**
+ * The event contract after the move from {@code NOTIFY} to the outbox (ADR 0005): for every event type the published
+ * name and the JSON fields equal the documented ones (golden payloads, {@code docs/api.md}), including the cut error
+ * and the {@code truncated} log line; and no {@code NOTIFY} is left in the schema.
+ */
+class EventContractIT extends PostgresIT {
+
+    @Autowired
+    private JdbcTemplate jdbc;
+
+    @Autowired
+    private OutboxEventReader reader;
+
+    @LocalServerPort
+    private int port;
+
+    @BeforeEach
+    void awaitReader() throws InterruptedException {
+        long deadline = System.nanoTime() + Duration.ofSeconds(20).toNanos();
+        while (!reader.isListening() && System.nanoTime() < deadline) {
+            Thread.sleep(20);
+        }
+        assertThat(reader.isListening()).isTrue();
+    }
+
+    private static List<String> fields(JsonNode data) {
+        List<String> fields = new ArrayList<>();
+        data.fieldNames().forEachRemaining(fields::add);
+        return fields;
+    }
+
+    @Test
+    void everyEventTypeCarriesItsDocumentedFields() throws Exception {
+        String name = uniqueName("contract");
+        assertThat(postJson("/workflows", """
+                {"name": "%s", "tasks": [{"key": "a", "handler": "echo"}]}""".formatted(name)).getStatusCode())
+                .isEqualTo(HttpStatus.CREATED);
+
+        try (SseTestClient stream = new SseTestClient(port, "/events", mapper)) {
+            stream.awaitConnected();
+            UUID runId = UUID.fromString(json(postJson("/workflows/" + name + "/runs", "{}")).path("id").asText());
+            UUID a = jdbc.queryForObject("SELECT id FROM task_instance WHERE run_id = ? AND task_key = 'a'",
+                    UUID.class, runId);
+            String longError = "e".repeat(1_500);
+            String longLine = "l".repeat(3_000);
+
+            jdbc.update("UPDATE task_instance SET state = 'RUNNING', attempt = 1, worker_id = 'w1', "
+                    + "lease_until = now() + interval '30 seconds' WHERE id = ?", a);
+            jdbc.update("UPDATE task_instance SET lease_until = now() + interval '40 seconds' WHERE id = ?", a);
+            jdbc.update("INSERT INTO task_log (task_instance_id, attempt, level, message) VALUES (?, 1, 'INFO', ?)",
+                    a, "short line");
+            jdbc.update("INSERT INTO task_log (task_instance_id, attempt, level, message) VALUES (?, 1, 'WARN', ?)",
+                    a, longLine);
+            jdbc.update("UPDATE task_instance SET state = 'READY', worker_id = NULL, lease_until = NULL, "
+                    + "error = ? WHERE id = ?", longError, a);
+            jdbc.update("UPDATE run SET state = 'CANCELLED', finished_at = now() WHERE id = ?", runId);
+
+            stream.await(Duration.ofSeconds(10), e -> e.name().equals("run.finished")
+                    && e.data().path("runId").asText().equals(runId.toString()));
+            List<SseTestClient.Event> mine = stream.events().stream()
+                    .filter(e -> e.data().path("runId").asText().equals(runId.toString())).toList();
+            assertThat(mine).extracting(SseTestClient.Event::name).containsExactly("run.state_changed",
+                    "task.state_changed", "task.lease_renewed", "task.log", "task.log", "task.state_changed",
+                    "run.state_changed", "run.finished");
+
+            JsonNode created = mine.get(0).data();
+            assertThat(fields(created)).containsExactly("runId", "state", "previousState", "ts");
+            assertThat(created.path("previousState").isNull()).isTrue();
+
+            JsonNode running = mine.get(1).data();
+            assertThat(fields(running)).containsExactly("runId", "taskId", "taskKey", "state", "previousState",
+                    "attempt", "workerId", "leaseUntil", "availableAt", "error", "ts");
+            assertThat(running.path("taskId").asText()).isEqualTo(a.toString());
+            assertThat(running.path("taskKey").asText()).isEqualTo("a");
+            assertThat(running.path("state").asText()).isEqualTo("RUNNING");
+            assertThat(running.path("previousState").asText()).isEqualTo("READY");
+            assertThat(running.path("attempt").asInt()).isEqualTo(1);
+            assertThat(running.path("workerId").asText()).isEqualTo("w1");
+            assertThat(running.path("leaseUntil").asText()).matches("\\d{4}-\\d\\d-\\d\\dT\\d\\d:\\d\\d:\\d\\d\\.\\d{3}Z");
+            assertThat(running.path("error").isNull()).isTrue();
+            assertThat(running.path("ts").asText()).matches("\\d{4}-\\d\\d-\\d\\dT\\d\\d:\\d\\d:\\d\\d\\.\\d{3}Z");
+
+            assertThat(fields(mine.get(2).data())).containsExactly("runId", "taskId", "taskKey", "workerId",
+                    "leaseUntil", "ts");
+
+            JsonNode shortLog = mine.get(3).data();
+            assertThat(fields(shortLog)).containsExactly("runId", "taskId", "taskKey", "id", "attempt", "ts",
+                    "level", "message", "truncated");
+            assertThat(shortLog.path("message").asText()).isEqualTo("short line");
+            assertThat(shortLog.path("level").asText()).isEqualTo("INFO");
+            assertThat(shortLog.path("truncated").asBoolean()).isFalse();
+            JsonNode longLog = mine.get(4).data();
+            assertThat(longLog.path("message").asText()).isEqualTo("l".repeat(2_000));
+            assertThat(longLog.path("truncated").asBoolean()).isTrue();
+            assertThat(longLog.path("id").asLong()).isGreaterThan(shortLog.path("id").asLong());
+
+            JsonNode retry = mine.get(5).data();
+            assertThat(retry.path("state").asText()).isEqualTo("READY");
+            assertThat(retry.path("previousState").asText()).isEqualTo("RUNNING");
+            assertThat(retry.path("error").asText()).isEqualTo("e".repeat(1_000));
+
+            JsonNode cancelled = mine.get(6).data();
+            assertThat(fields(cancelled)).containsExactly("runId", "state", "previousState", "ts");
+            assertThat(cancelled.path("state").asText()).isEqualTo("CANCELLED");
+            JsonNode finished = mine.get(7).data();
+            assertThat(fields(finished)).containsExactly("runId", "state", "ts");
+            assertThat(finished.path("ts").asText()).isEqualTo(cancelled.path("ts").asText());
+
+            // Every event of the run came through the outbox; the hub numbers them in delivery order.
+            for (int i = 1; i < mine.size(); i++) {
+                assertThat(mine.get(i).id()).isGreaterThan(mine.get(i - 1).id());
+            }
+        }
+    }
+
+    @Test
+    void noNotifyIsLeftInTheSchema() {
+        Integer notifying = jdbc.queryForObject("""
+                SELECT count(*) FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
+                WHERE n.nspname = current_schema() AND p.prosrc ILIKE '%pg_notify%'""", Integer.class);
+        assertThat(notifying).isZero();
+        Integer outboxWriters = jdbc.queryForObject("""
+                SELECT count(*) FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
+                WHERE n.nspname = current_schema() AND p.prosrc ILIKE '%INSERT INTO event_outbox%'""", Integer.class);
+        assertThat(outboxWriters).isEqualTo(3);
+
+        String name = uniqueName("no-notify");
+        postJson("/workflows", """
+                {"name": "%s", "tasks": [{"key": "a", "handler": "echo"}]}""".formatted(name));
+        UUID runId = UUID.fromString(json(postJson("/workflows/" + name + "/runs", "{}")).path("id").asText());
+        jdbc.update("UPDATE run SET state = 'CANCELLED', finished_at = now() WHERE id = ?", runId);
+        assertThat(jdbc.queryForObject("SELECT pg_notification_queue_usage()", Double.class)).isZero();
+        assertThat(jdbc.queryForObject("SELECT relpersistence::text FROM pg_class WHERE relname = 'event_outbox'",
+                String.class)).isEqualTo("u");
+    }
+}

@@ -3,7 +3,7 @@ package dev.flowyard.api;
 import static org.assertj.core.api.Assertions.assertThat;
 
 import com.fasterxml.jackson.databind.JsonNode;
-import dev.flowyard.api.events.PgEventListener;
+import dev.flowyard.api.events.OutboxEventReader;
 import dev.flowyard.common.execution.ExecutionSql;
 import java.time.Duration;
 import java.util.HashMap;
@@ -30,7 +30,7 @@ class RunCancelIT extends PostgresIT {
     private DataSource dataSource;
 
     @Autowired
-    private PgEventListener listener;
+    private OutboxEventReader listener;
 
     @LocalServerPort
     private int port;

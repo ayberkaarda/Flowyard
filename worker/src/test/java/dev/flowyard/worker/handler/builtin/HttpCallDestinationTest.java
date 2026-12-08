@@ -240,6 +240,49 @@ class HttpCallDestinationTest {
     }
 
     @Test
+    void socketTimeoutsSurfaceAsTheTimeoutOfTheExchange() throws Exception {
+        HttpServer slow = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        slow.setExecutor(java.util.concurrent.Executors.newVirtualThreadPerTaskExecutor());
+        slow.start();
+        slow.createContext("/slow-headers", exchange -> {
+            try {
+                Thread.sleep(3000);
+            } catch (InterruptedException ignored) {
+                // Client gave up.
+            }
+            exchange.close();
+        });
+        slow.createContext("/slow-body", exchange -> {
+            exchange.sendResponseHeaders(200, 0);
+            try {
+                exchange.getResponseBody().write("{\"partial\":".getBytes(StandardCharsets.UTF_8));
+                exchange.getResponseBody().flush();
+                Thread.sleep(3000);
+            } catch (InterruptedException | IOException ignored) {
+                // Client gave up.
+            }
+            exchange.close();
+        });
+        // The overall-deadline watchdog fires far too late here: the socket read timeout must end the exchange.
+        HttpCallHandler socketOnly = new HttpCallHandler(
+                new HttpDestinationPolicy(List.of(), List.of("127.0.0.1/32"), java.net.InetAddress::getAllByName),
+                5, mapper, 1024, 60_000);
+        try {
+            for (String path : List.of("/slow-headers", "/slow-body")) {
+                long start = System.nanoTime();
+                assertThatThrownBy(() -> socketOnly.handle(context(
+                        "{\"url\": \"%s%s\", \"timeoutMillis\": 400}".formatted(base(slow), path))))
+                        .as(path)
+                        .isInstanceOf(java.net.http.HttpTimeoutException.class)
+                        .hasMessageContaining("timed out after 400 ms");
+                assertThat(System.nanoTime() - start).as(path).isLessThan(2_000_000_000L);
+            }
+        } finally {
+            slow.stop(0);
+        }
+    }
+
+    @Test
     void redirectsAreLimited() {
         redirect(allowed, "/loop", 302, "/loop");
         assertThatThrownBy(() -> loopbackAllowed().handle(context("{\"url\": \"%s/loop\"}".formatted(base(allowed)))))
