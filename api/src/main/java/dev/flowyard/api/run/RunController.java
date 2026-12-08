@@ -34,10 +34,13 @@ class RunController {
     record WorkflowRef(UUID id, String name, int version) {
     }
 
-    /** {@code key} and {@code taskKey} carry the same value ({@code taskKey} matches the event payloads). */
+    /**
+     * {@code key} and {@code taskKey} carry the same value ({@code taskKey} matches the event payloads). Input and
+     * output are not part of the run payload (they can be large); {@code GET /tasks/{id}} serves them.
+     */
     record TaskResponse(UUID id, String key, String taskKey, String handler, String state, int attempt,
             int maxAttempts, OffsetDateTime availableAt, OffsetDateTime leaseUntil, String workerId,
-            String idempotencyKey, JsonNode input, JsonNode output, String error, OffsetDateTime createdAt,
+            String idempotencyKey, boolean hasOutput, String error, OffsetDateTime createdAt,
             OffsetDateTime updatedAt, OffsetDateTime startedAt, OffsetDateTime finishedAt) {
     }
 
@@ -71,6 +74,12 @@ class RunController {
         UUID id = service.create(name, body.version(), body.params());
         URI location = UriComponentsBuilder.fromPath("/runs/{id}").buildAndExpand(id).toUri();
         return ResponseEntity.created(location).body(toResponse(service.get(id)));
+    }
+
+    /** Cancels a run that has not finished: 200 with the cancelled run, 409 when it already finished. */
+    @PostMapping("/runs/{id}/cancel")
+    RunResponse cancel(@PathVariable UUID id) {
+        return toResponse(service.cancel(id));
     }
 
     @GetMapping("/runs/{id}")
@@ -111,7 +120,6 @@ class RunController {
     private TaskResponse toTask(TaskRow t) {
         return new TaskResponse(t.id(), t.taskKey(), t.taskKey(), t.handler(), t.state(), t.attempt(),
                 t.maxAttempts(), t.availableAt(), t.leaseUntil(), t.workerId(), t.idempotencyKey(),
-                json.tree(t.input()), json.tree(t.output()), t.error(), t.createdAt(), t.updatedAt(), t.startedAt(),
-                t.finishedAt());
+                t.hasOutput(), t.error(), t.createdAt(), t.updatedAt(), t.startedAt(), t.finishedAt());
     }
 }
