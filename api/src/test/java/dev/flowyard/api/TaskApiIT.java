@@ -3,7 +3,7 @@ package dev.flowyard.api;
 import static org.assertj.core.api.Assertions.assertThat;
 
 import com.fasterxml.jackson.databind.JsonNode;
-import dev.flowyard.api.events.PgEventListener;
+import dev.flowyard.api.events.OutboxEventReader;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.temporal.ChronoUnit;
@@ -24,7 +24,7 @@ class TaskApiIT extends PostgresIT {
     private JdbcTemplate jdbc;
 
     @Autowired
-    private PgEventListener listener;
+    private OutboxEventReader listener;
 
     @Autowired
     private PlatformTransactionManager transactions;

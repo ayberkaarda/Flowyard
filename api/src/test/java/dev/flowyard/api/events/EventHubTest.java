@@ -18,7 +18,8 @@ class EventHubTest {
     @BeforeEach
     void start() {
         hub = new EventHub(new EventsProperties(true, Duration.ofSeconds(15), 4, 3, Duration.ofMillis(100),
-                Duration.ofSeconds(1), Duration.ofSeconds(10)));
+                Duration.ofSeconds(1), Duration.ofMillis(20), Duration.ofMillis(500), Duration.ofSeconds(30),
+                Duration.ofSeconds(10), 10_000, 10));
         hub.start();
     }
 

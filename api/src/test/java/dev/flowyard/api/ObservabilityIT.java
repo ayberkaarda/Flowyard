@@ -145,6 +145,10 @@ class ObservabilityIT extends PostgresIT {
                 .contains("flowyard_retries_scheduled_total{kind=\"LEASE_EXPIRED\"}")
                 .contains("flowyard_sse_subscribers")
                 .contains("flowyard_events_published_total")
+                .contains("flowyard_events_poll_seconds_bucket")
+                .contains("flowyard_events_batch_size_bucket")
+                .contains("flowyard_events_resync_total")
+                .contains("flowyard_events_outbox_oldest_seconds")
                 .contains("http_server_requests_seconds_bucket")
                 .contains("jvm_memory_used_bytes");
         assertThat(getRaw(managementPort.port(), "/actuator/health", null).statusCode()).isEqualTo(404);
