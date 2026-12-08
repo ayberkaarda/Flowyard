@@ -138,8 +138,9 @@ append lines to the next attempt's log. A success keeps the token, so the worker
 ## Completion and promotion
 
 A successful completion takes no run lock ([ADR 0004](adr/0004-completion-without-run-lock.md)), so
-completions of independent tasks of one run do not wait for each other. It is one transaction of three
-statements:
+completions of independent tasks of one run do not wait for each other. The one exception is the completion of a
+fan-out source, which takes it first ([Fan-out materialisation](#fan-out-materialisation)). It is one transaction
+of three statements:
 
 1. lock the task's own row and all of its direct children, in ascending `id`, in one statement
    (`SELECT ... ORDER BY id FOR NO KEY UPDATE`);
@@ -153,15 +154,17 @@ parent `SUCCEEDED` and promotes. That is why the promotion is a separate stateme
 After the commit the worker checks, in its own statement, whether every task of the run has succeeded and if
 so marks the run `SUCCEEDED` with `finished_at`. Inside the transaction two last finishers would each still
 see the other running; after the commit the later one sees both. The check is skipped when the task has
-children (they cannot have succeeded yet). A worker that dies between the commit and the check leaves the
+children, static ones or fan-out children it just created (they cannot have succeeded yet). A worker that dies
+between the commit and the check leaves the
 run `RUNNING` with all tasks done; the safety sweep finishes it within one sweep interval. A failure is
 handled by the retry policy below.
 
-Lock order, for every writer: the run row first (only last-attempt failure, cancel, requeue and the sweep take
-it), then task rows of the run in ascending `id` in one locking statement, and single-row writers (heartbeat,
-release, retry, log line, finish check) hold nothing else while they wait. The claim uses `SKIP LOCKED` and
-never waits. No transaction asks for the run row while holding a task row, or for a lower `id` than one it
-holds, so no wait cycle can form. Both the worker and the API check at startup that their transactions run at
+Lock order, for every writer: the run row first (only last-attempt failure, cancel, requeue, the sweep and a
+completion that materialises a fan-out take it), then task rows of the run in ascending `id` in one locking
+statement (later statements change only those rows, the run row, or rows the transaction inserted itself), and
+single-row writers (heartbeat, release, retry, log line, finish check) hold nothing else while they wait. The
+claim uses `SKIP LOCKED` and never waits. No transaction asks for the run row while holding a task row, or for a
+lower `id` than one it holds, so no wait cycle can form. Both the worker and the API check at startup that their transactions run at
 READ COMMITTED, which the promotion argument needs: a wrong level stops startup. A database that cannot be
 reached yet is retried with backoff (1, 2, 4, 8 s); if it is still unreachable the process starts and checks again
 in the background every 10 s until the database answers, and exits with status 1 if the level is wrong then. The
@@ -173,6 +176,60 @@ registration, is READ COMMITTED itself).
 Each attempt writes `attempt N started on worker W` and its outcome to `task_log`; handlers add their own
 lines through the context logger. Log writes are best effort: a line that cannot be written (after retries)
 is dropped with a warning and never fails the task.
+
+## Fan-out materialisation
+
+A task that is the source of a fan-out ([workflow-definition.md](workflow-definition.md#fan-out-and-fan-in),
+[ADR 0006](adr/0006-dynamic-fan-out.md)) carries the fan-outs on its row (`task_instance.fan_out`, written at run
+creation with the limits in force then). Its claim returns them, and its success creates the children in the same
+transaction, so there is no state in which the source has succeeded and its children do not exist:
+
+0. **Plan, before any transaction** (`FanOutPlanner`, pure): read the array at `path` from the output, render each
+   child's key (`resize[3]`), input and idempotency key. No array, more than `maxItems` items, a rendered input
+   over `max-input-bytes` or with a NUL character, or a missing item member fails the attempt (`HANDLER_ERROR`,
+   message `fan-out 'resize': ...`) under the normal retry policy; a deterministic problem ends in the dead-letter
+   queue, where a requeue starts the source over.
+1. Lock the run row.
+2. Lock the source and its direct children in ascending `id` (unchanged; the joins are among them through the
+   structural edge `from -> join` created with the run).
+3. The fenced update to `SUCCEEDED`, which also sets `fan_out_expanded_at`. No row: lease lost, roll back, nothing
+   created.
+4. Per fan-out, three statements whatever the item count: insert the children (`READY`, `attempt` 0, the
+   template's handler and retry settings, the source's trace context, `fan_out_key`/`fan_out_index`), insert the
+   edges (`source -> child`, `child -> join`), insert one `run.graph_extended` row into the event outbox; plus a
+   log line on the source (`fan-out 'resize': 12 tasks created`).
+5. Promote the children of the source (unchanged): it sees the new edges, so a join with at least one child stays
+   `PENDING`; with an empty list it becomes `READY` here.
+6. Commit, then the finish check, skipped when the task has a static child or created at least one.
+
+A transient error retries the whole transaction. A crash or error after step 3 rolls everything back: the source
+stays `RUNNING`, no child, edge or event exists, and the reaper or the worker's failure path takes over as for any
+lost completion. Two completions of one source (a stale lease and the current one) serialize on the run row; the
+second finds the fence gone and creates nothing.
+
+Children are born `READY` with one parent that succeeded in the same commit and are ordinary tasks from then on:
+claim, heartbeat, retry, dead letter, reaper, cancel and requeue treat them like any task. A join is promoted by the
+last child to succeed (children of one fan-out with a join therefore complete one at a time, serialized on the
+join's row); a `DEAD` child makes the joins `UPSTREAM_FAILED` and the run `FAILED`, and its requeue turns them back
+to `PENDING`. A database check (`ck_task_instance_fan_out_expanded`) refuses to mark a source `SUCCEEDED` without
+`fan_out_expanded_at`, so a worker that does not materialise (one from before this change) fails loudly instead of
+promoting a join over children that were never created. Upgrade workers before registering a fan-out.
+
+**Why the run lock.** Cancel, requeue and the sweep lock "every open row of the run" and then update them. Without
+the run lock a cancel could lock the run's rows while the source's completion is uncommitted, and its update (a new
+snapshot) would then also change the children that completion committed, rows it never locked, taking their locks
+late and in scan order. A worker that claimed such a child meanwhile and completes it holds the child and waits
+for the join, which the cancel locked: a deadlock the ascending-`id` rule cannot prevent, because the rows did not
+exist when the cancel ordered its locks. With the run lock first, the path that creates rows and the paths that
+lock all open rows are serialized by the run row: either the cancel runs first (the completion then waits holding
+nothing, and its fenced update matches no row) or it locks after the children are committed and locks them in
+order. The completion asks for the run row while holding no task row, so the order above is intact. Completions of
+children, joins and every task without a fan-out stay lock-free.
+
+**Fan-in.** When a join is claimed, the worker loads the outputs of its fan-outs' children (in index order, without
+locks: the join is `RUNNING`, so every child has succeeded) and hands them to the handler as `TaskContext.fanIn`;
+the built-in `collect` returns them. Above `max-fan-in-bytes` (stamped on the join at run creation) the outputs are
+left out and marked `truncated`.
 
 ## Retry policy
 
@@ -277,7 +334,8 @@ Races are closed by the locks. A claim that locks a `READY` task first wins the 
 re-reads the row (now `RUNNING`) and cancels it, fencing out the new attempt. A completion, failure or reaper pass
 that comes second waits for the task row and finds the task no longer `RUNNING` with its token (`LEASE_LOST`,
 nothing written). A completion that comes first has already promoted its children; the cancel re-reads them and
-cancels them too. The safety
+cancels them too; a fan-out source's completion and a cancel serialize on the run row, so the cancel either comes
+first (nothing is created) or locks and cancels every child the completion created. The safety
 sweep only touches `RUNNING` runs and `PENDING` tasks, so it never re-opens a cancelled run, and a dead-letter requeue
 refuses tasks of a cancelled run.
 
@@ -322,7 +380,9 @@ The API runs a sweep every `flowyard.scheduler.sweep-interval` (default 5 s,
 propagate `UPSTREAM_FAILED` below `DEAD` tasks, promote `PENDING` tasks whose parents have all succeeded,
 and finish the run (`FAILED` if a task is `DEAD`, `SUCCEEDED` if all tasks succeeded). Every statement is
 idempotent, so the sweep only repairs cases a worker missed (for example a worker that died between its
-completion commit and the run finish check) and a run finished by either side changes state once.
+completion commit and the run finish check) and a run finished by either side changes state once. A run in the
+middle of a fan-out has nothing to repair: the sweep sees only committed rows and edges, and children exist only
+together with their source's success.
 
 The work per pass is bounded. One query selects only runs that have something to repair: a `PENDING` task
 whose parents all succeeded or one of whose parents failed, or a `RUNNING` run that is complete or has a
@@ -348,7 +408,8 @@ and streams the events to clients as server-sent events
 event, a retry one `RUNNING -> READY` event with the error. On a state change a trigger also sets the
 task's `updated_at` to `clock_timestamp()` (overriding the `now()` of the SQL above, which is the transaction
 start) and keeps `started_at` and `finished_at` from it; a run's `finished_at` and a log line's `ts` use the same
-clock, and every event's `ts` is that row value. Event names, payloads and delivery are documented in [api.md](api.md#event-stream-get-events).
+clock, and every event's `ts` is that row value. The one event not written by a trigger is
+`run.graph_extended`: the materialising completion inserts it explicitly, one row per fan-out. Event names, payloads and delivery are documented in [api.md](api.md#event-stream-get-events).
 
 ## Worker settings
 
@@ -395,7 +456,8 @@ by themselves.
 ## Tests
 
 Execution behaviour is covered by Testcontainers integration tests in `worker` (claim, fencing, retries,
-dead letters, heartbeats, reaper) and `api` (endpoints). `KillWorkerContainerIT` in `api` runs the API in
+dead letters, heartbeats, reaper, completion locking, fan-out materialisation in `FanOutIT`) and `api`
+(endpoints). `KillWorkerContainerIT` in `api` runs the API in
 process and two real worker processes in containers (`eclipse-temurin:21-jre` with the worker boot jar),
 kills the worker that runs a long task with `SIGKILL` and asserts that the other worker takes it over within
 lease + reaper interval and that the run succeeds. It is tagged `container` and runs in the `containerTest`

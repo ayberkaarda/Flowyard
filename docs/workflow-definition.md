@@ -2,7 +2,8 @@
 
 A workflow is a JSON document describing a DAG of tasks. Register it with `POST /workflows`;
 start it with `POST /workflows/{name}/runs`. A complete 15-task example lives in
-[`examples/etl-15.json`](../examples/etl-15.json).
+[`examples/etl-15.json`](../examples/etl-15.json); fan-out examples in `examples/fanout-*.json` (see
+[Fan-out and fan-in](#fan-out-and-fan-in)).
 
 ```json
 {
@@ -24,14 +25,15 @@ start it with `POST /workflows/{name}/runs`. A complete 15-task example lives in
 | `name` | yes | Workflow name, `[A-Za-z0-9][A-Za-z0-9._-]{0,99}` (used in URLs). |
 | `tasks` | yes | At least one task, at most `max-tasks` (see [Limits](#limits)). |
 | `tasks[].key` | yes | Unique within the workflow, same pattern as `name`. |
-| `tasks[].handler` | yes | Handler that executes the task. Built-ins: `sleep`, `http.call`, `fail.randomly`, `echo`. |
+| `tasks[].handler` | yes | Handler that executes the task. Built-ins: `sleep`, `http.call`, `fail.randomly`, `echo`, `collect`. |
 | `tasks[].dependsOn` | no | Keys of tasks that must succeed first, at most `max-depends-on`. Omitted or empty means a root task. |
 | `tasks[].input` | no | Any JSON value, passed to the handler unchanged (see [Built-in handlers](#built-in-handlers)), at most `max-input-bytes` when serialized. |
 | `tasks[].maxAttempts` | no | 1 to 100, default 3. Executions before the task is dead-lettered; every failed attempt before the last is retried after a backoff. |
 | `tasks[].backoffMillis` | no | 0 to 3,600,000, default 1000. Base of the retry backoff. |
 | `tasks[].maxBackoffMillis` | no | 0 to 3,600,000, default 60000. Cap of the retry backoff. The delay after attempt `n` is drawn uniformly from `[0, min(maxBackoffMillis, backoffMillis * 2^n)]`. |
 | `tasks[].timeoutMillis` | no | 1 to 86,400,000, default 3,600,000 (one hour). An attempt running longer is interrupted and counts as a failed attempt. |
-| `tasks[].idempotencyKey` | no | Template rendered once per run. Placeholders: `{runId}`, `{workflow}`, `{taskKey}`. Default `{runId}:{taskKey}`. |
+| `tasks[].idempotencyKey` | no | Template rendered once per run. Placeholders: `{runId}`, `{workflow}`, `{taskKey}`; a fan-out task also `{index}`. Default `{runId}:{taskKey}`. |
+| `tasks[].fanOut` | no | Makes the entry a fan-out template: `{from, path, maxItems}`, see [Fan-out and fan-in](#fan-out-and-fan-in). |
 
 Unknown fields are rejected, so a typo such as `depends_on` fails loudly instead of being ignored.
 
@@ -46,6 +48,7 @@ and the task's idempotency key, and can write lines to the task log.
 | `echo` | Any JSON value. | The input, unchanged. |
 | `sleep` | `millis`: integer, 0 to 3,600,000 (required). | `{"sleptMillis": n}` |
 | `fail.randomly` | `p`: failure probability 0.0 to 1.0 (default 0.5). | `{"failed": false}`; fails with `RandomFailureException` otherwise. |
+| `collect` | Ignored. Meant for a join of a fan-out. | `{"<fanOutKey>": {"count": n, "outputs": [...]}}`: the children's outputs in index order, for every fan-out the task depends on (`{}` for other tasks). Fails the attempt when the outputs exceed `max-fan-in-bytes`. |
 | `http.call` | `url` (required, http/https, public addresses only unless allowed, see below); `method` (default `GET`); `body` (a string is sent as-is, any other JSON value as `application/json`); `headers` (object of strings; `Host`, `Connection`, `Content-Length`, `Expect`, `Upgrade`, `Transfer-Encoding`, `TE`, `Trailer`, `Keep-Alive` and `Proxy-*` are refused, as are control characters in values); `timeoutMillis` (default 10000, at most 300000, covers the whole exchange including redirects and the response body). | `{"status": n, "body": ...}`: the body as JSON when it parses, otherwise text. A body that is not valid UTF-8 or contains a NUL character is stored as base64 with `"bodyEncoding": "base64"`; JSON whose strings contain NUL is kept as raw text. Bodies over `flowyard.worker.http-max-response-bytes` (default 1 MiB) are cut to that size, stored as text (or base64) and marked `"truncated": true`. |
 
 `http.call` sends the idempotency key as an `Idempotency-Key` header and treats a status of 400 or above as
@@ -108,6 +111,98 @@ Headers depend on the origin (scheme, host and port):
 
 How tasks are claimed, executed and completed is described in [execution-model.md](execution-model.md).
 
+## Fan-out and fan-in
+
+A task can produce a list, and the engine then creates one child task per item while the run is going on, plus
+any number of joins that wait for all of them ([ADR 0006](adr/0006-dynamic-fan-out.md)).
+
+```json
+{
+  "name": "thumbnails",
+  "tasks": [
+    { "key": "list",    "handler": "echo", "input": { "items": [ { "name": "a.png", "millis": 300 } ] } },
+    { "key": "resize",  "handler": "sleep", "fanOut": { "from": "list", "path": "$.items", "maxItems": 50 },
+      "input": { "millis": "${item.millis}" }, "maxAttempts": 3 },
+    { "key": "collect", "handler": "collect", "dependsOn": ["resize"] },
+    { "key": "publish", "handler": "echo", "dependsOn": ["collect"], "input": { "message": "done" } }
+  ]
+}
+```
+
+- **The fan-out entry** (`resize`) is a template, not a task: it has no row of its own. Its `handler`, `input`,
+  retry settings, `timeoutMillis` and `idempotencyKey` describe each child. It has no `dependsOn`; its only
+  parent is `fanOut.from`.
+- **The source** (`list`) is an ordinary task. When it succeeds, the children are created in the same
+  transaction as its success: one `READY` task per item of the array at `path` in its output, keyed
+  `resize[0]`, `resize[1]`, ... in item order. A source can feed several fan-outs.
+- **A join** is any ordinary task that lists the fan-out key in `dependsOn` (`collect`). It becomes `READY` when
+  the source and every child have succeeded; with an empty list, as soon as the source has. Zero, one or several
+  joins per fan-out are allowed, and a join may also depend on ordinary tasks and on other fan-outs.
+- A child that ends `DEAD` makes every join `UPSTREAM_FAILED` and the run `FAILED`; its siblings still finish.
+  Requeueing it from the dead-letter queue turns the joins back to `PENDING`.
+- A source output without an array at `path`, with more than `maxItems` items, or whose items do not fit the
+  template (a missing member, an input over `max-input-bytes` or with a NUL character) fails the source's
+  attempt with a message such as `fan-out 'resize': $.items holds 1200 items; the limit is 50`, under the normal
+  retry policy. No children exist until a valid list has been stored.
+
+| Field | Required | Meaning |
+|---|---|---|
+| `fanOut.from` | yes | Key of the task whose output holds the items. Must be an ordinary task (not another fan-out). |
+| `fanOut.path` | no | Where the array is in that output: `$` (default, the output itself) or `$.a.b`. Members match `[A-Za-z0-9_-]{1,64}`, at most 8. No wildcards, filters or indexes. |
+| `fanOut.maxItems` | no | 1 to `max-fan-out-items`, default 100 (or the limit, when lower). More items fail the source attempt. |
+
+Stored definitions have `path` and `maxItems` filled in, and `dependsOn: []`.
+
+### Substitution in the template `input`
+
+Only string values are templates, never object keys. Substitution is one pass: the inserted text is never
+scanned again.
+
+| Form | Result |
+|---|---|
+| `"${item}"`, `"${item.a.b}"`, `"${index}"` (the whole string) | The value with its JSON type: an object stays an object, `300` stays a number. `${index}` is the zero-based position. |
+| `"https://example.org/img/${item.name}"` (inside a longer string) | The value as text; it must be a string, number or boolean. |
+| `"$${item}"` | The literal text `${item}`. |
+| Any other `${...}`, or a `${` without `}` | Validation error (`INVALID_FIELD`). |
+
+A member the item does not have, or an object, array or `null` inside a longer string, fails the source attempt;
+nothing is silently replaced by `null` or `""`. `${...}` in the `input` of an ordinary task is plain text.
+
+Child idempotency keys follow the fan-out's template, with `{taskKey}` rendered as the child key and `{index}` as
+its position; a fan-out template must contain one of them (`INVALID_FIELD` otherwise, since every child would
+get the same key): the default `{runId}:{taskKey}` gives `6f0c...:resize[3]`, unique per child and stable across
+retries (the children are derived once, from the stored output).
+
+**Untrusted lists.** The item list comes from a handler output, which may be a remote server's response
+(`http.call`). It decides how many children exist (up to `maxItems`) and what their inputs contain, never their
+handler, retry settings or keys. A template such as `"url": "${item.url}"` lets that response pick the hosts the
+worker calls; the [destination policy](#httpcall-destinations-and-redirects) still applies to every child, but
+headers written in the template (an `Authorization` value) would be sent to a host the response chose.
+**Substitute into the path or the body, not into the host, when the source is not trusted.**
+
+### Fan-in
+
+A join's handler receives, besides its own `input`, the outputs of the children of every fan-out it depends on
+(`fanIn`, loaded by the worker when the attempt starts):
+
+```json
+{"resize": {"count": 2, "truncated": false,
+            "items": [{"index": 0, "taskId": "...", "output": {"sleptMillis": 300}},
+                      {"index": 1, "taskId": "...", "output": {"sleptMillis": 120}}]}}
+```
+
+When the serialized outputs of all its fan-outs together exceed `max-fan-in-bytes`, every `output` is left out
+and `truncated` is `true`; `collect` then fails. Data does not flow between ordinary tasks.
+
+### Restrictions
+
+- A fan-out has no `dependsOn` (a child with a second parent could miss its promotion); make the source depend
+  on those tasks instead.
+- No nested fan-out: `fanOut.from` cannot name another fan-out (`NESTED_FAN_OUT`).
+- The cycle check treats a fan-out as a task depending on `from`, so `list -> resize -> collect -> list` is a
+  `CYCLE`.
+- No failure tolerance: a join runs only when every child succeeded.
+
 ## Validation
 
 All problems are collected and returned together as `400` with `application/problem+json`
@@ -125,6 +220,13 @@ All problems are collected and returned together as `400` with `application/prob
 | `MISSING_DEPENDENCY` | task 'b' depends on unknown task 'ghost' |
 | `SELF_DEPENDENCY` | task 'b' depends on itself |
 | `CYCLE` | dependency cycle: a -> b -> c -> a |
+| `NESTED_FAN_OUT` | `tasks[2].fanOut.from`: fan-out 'd' takes its items from fan-out 'c'; a fan-out source must be an ordinary task |
+
+Fan-out entries add these rules, reported with the codes above: `fanOut.from` missing, blank or not a valid key,
+`path` outside the grammar, `maxItems` out of range, a non-empty `dependsOn` on a fan-out, an unknown `${...}`
+placeholder in its `input`, `{index}` in the `idempotencyKey` of an ordinary task, and any fan-out while
+`max-fan-out-items` is 0 are `INVALID_FIELD`; `from` naming an unknown task or the fan-out itself is
+`MISSING_DEPENDENCY` / `SELF_DEPENDENCY`.
 
 Cycles are found with Kahn's algorithm; the tasks it cannot order are then searched for the actual
 loops. Arrows follow execution order (`a -> b` means `b` depends on `a`) and each cycle starts at the
@@ -159,11 +261,25 @@ Set under `flowyard.limits` (or the matching `FLOWYARD_LIMITS_*` environment var
 | `max-body-bytes` | 1048576 | Any request body. Larger bodies get `413` problem+json (`urn:flowyard:problem:payload-too-large`) before parsing. |
 | `max-tasks` | 10000 | Tasks per workflow. |
 | `max-depends-on` | 100 | Entries in one task's `dependsOn`. |
-| `max-edges` | 50000 | Dependencies summed over all tasks, i.e. `task_edge` rows per run. |
-| `max-input-bytes` | 65536 | Serialized size of one task's `input`. |
+| `max-edges` | 50000 | Worst-case `task_edge` rows per run: dependencies summed over all tasks, plus `maxItems x (1 + joins)` per fan-out. |
+| `max-input-bytes` | 65536 | Serialized size of one task's `input`; also of each rendered fan-out child input (the item size limit). |
+| `max-fan-out-items` | 1000 | Upper bound of `fanOut.maxItems`. `0` rejects every definition with a fan-out. |
+| `max-run-tasks` | 10000 | Worst-case `task_instance` rows per run: ordinary tasks plus the sum of `maxItems` over all fan-outs. |
+| `max-fan-in-bytes` | 1048576 | Sum of the serialized child outputs handed to a join. |
 
 Except for the body size, exceeding a limit is a `LIMIT_EXCEEDED` violation in the usual `400`
 response. Graph checks (missing references, cycles) are skipped when the dependency limits are exceeded.
+
+One source's success writes all of its fan-outs' children in one transaction, so its worst-case size is
+`maxItems x max-input-bytes` per fan-out (64 MB with the defaults of 1,000 items and 64 KiB inputs) plus the
+`run.graph_extended` event (about 150 bytes per child). Lower `fanOut.maxItems` in the definition, or
+`max-fan-out-items` and `max-input-bytes` on the server, to make that transaction smaller.
+
+The fan-out bounds are static: a registered definition can never grow a run beyond `max-run-tasks` rows and
+`max-edges` edges, whatever its sources return. Run creation applies the limits in force then: `maxItems` is
+clamped to `max-fan-out-items`, and a definition whose bound no longer fits is refused with `400` naming the
+limit. The effective `maxItems`, `max-input-bytes` and `max-fan-in-bytes` are stored with the run's tasks, so
+workers need no limit settings.
 
 ## Errors
 
@@ -176,7 +292,7 @@ loses a version race after retries gives `409`; anything unexpected gives `500` 
 
 Definitions are stored per name with an increasing `version`, with defaults filled in
 (`dependsOn: []`, `maxAttempts: 3`, `backoffMillis: 1000`, `maxBackoffMillis: 60000`,
-`timeoutMillis: 3600000`).
+`timeoutMillis: 3600000`, and a fan-out's `path` and `maxItems`).
 
 - Posting a new name creates version 1 (`201 Created`).
 - Posting an existing name with a different definition creates the next version (`201 Created`).
@@ -195,7 +311,7 @@ READ COMMITTED; a unique-key conflict on `(name, version)` is retried up to thre
 | `GET /workflows/{name}` | `{name, latest, versions: [{id, version, createdAt}]}`, newest version first |
 | `GET /workflows/{name}/versions/{version}` | One stored version |
 | `POST /workflows/{name}/runs` | Optional body `{"params": {...}, "version": 2}`; `201` with the run graph, `Location: /runs/{id}` |
-| `GET /runs/{id}` | Run, `taskCounts`, `tasks` (definition order) and `edges` (`{parent, child}`) |
+| `GET /runs/{id}` | Run, `taskCounts`, `tasks` (definition order, fan-out children at their fan-out's position), `edges` (`{parent, child, fanOut}`) and `fanOuts` (see [api.md](api.md#fan-out-in-get-runsid)) |
 | `GET /runs?page=0&size=20&workflow=name` | Recent runs, newest first, `size` at most 100 |
 | `GET /dlq?page=0&size=20` | Dead-lettered tasks, newest first (see [execution-model.md](execution-model.md#dead-letter-queue)) |
 | `POST /dlq/{taskId}/requeue` | Requeues a dead-lettered task; `409` if it is not in the dead-letter queue |
@@ -206,5 +322,8 @@ In one transaction the API inserts the run as `RUNNING`, one `task_instance` per
 dependencies `READY` with `available_at = now()`, all others `PENDING`, `attempt = 0`,
 `max_attempts`, backoff, timeout and `input` from the definition, idempotency key rendered) and then one `task_edge`
 row per dependency. `attempt = 0` means "never started"; each claim by a worker increments it.
+A fan-out entry gets no row: its source row carries the fan-out (with the limits in force stamped on it), and
+every join gets the structural edge `from -> join` (once, also when the join lists `from` itself) and the list of
+fan-outs it collects. A join always starts `PENDING`.
 A run always uses the definition version it was created from, so registering a
 new version never changes runs that already exist.

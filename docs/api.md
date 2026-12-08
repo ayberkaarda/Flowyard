@@ -58,7 +58,7 @@ every (re)connect. A client that can send headers may also call `GET /events` wi
 | `GET /workflows/{name}/versions/{v}` | One stored version |
 | `POST /workflows/{name}/runs` | Optional body `{"params": {...}, "version": 2}`; `201` with the run (as `GET /runs/{id}`) |
 | `GET /runs?page=0&size=20&workflow=` | `{items: [{id, workflowName, workflowVersion, state, createdAt, finishedAt, taskCounts}], page, size, total}`, newest first, `size` at most 100 |
-| `GET /runs/{id}` | `{id, workflow: {id, name, version}, state, params, createdAt, finishedAt, taskCounts, tasks, edges}` |
+| `GET /runs/{id}` | `{id, workflow: {id, name, version}, state, params, createdAt, finishedAt, taskCounts, tasks, edges, fanOuts}` |
 | `POST /runs/{id}/cancel` | `200` with the cancelled run (as `GET /runs/{id}`); `409` when the run already finished, `404` when unknown |
 | `GET /tasks/{id}` | Task detail with `attempts` |
 | `GET /tasks/{id}/logs?afterId=&limit=` | `{items: [{id, attempt, ts, level, message}], nextAfterId}` |
@@ -73,13 +73,13 @@ every (re)connect. A client that can send headers may also call `GET /events` wi
 
 ### Tasks in `GET /runs/{id}`
 
-`tasks` are in definition order; `edges` are `{parent, child}` task keys; `taskCounts` maps state to count.
+`tasks` are in definition order; `edges` are `{parent, child, fanOut}` task keys; `taskCounts` maps state to count.
 
 ```json
 {"id": "6f0c...", "key": "load", "taskKey": "load", "handler": "echo", "state": "RUNNING",
  "attempt": 1, "maxAttempts": 3, "availableAt": "...", "leaseUntil": "...", "workerId": "worker-1",
  "idempotencyKey": "...", "hasOutput": false, "error": null,
- "createdAt": "...", "updatedAt": "...", "startedAt": "...", "finishedAt": null}
+ "createdAt": "...", "updatedAt": "...", "startedAt": "...", "finishedAt": null, "fanOut": null}
 ```
 
 Task `input` and `output` are not part of the run: outputs can be large (an HTTP response body), and the run is
@@ -91,9 +91,54 @@ latest attempt); `finishedAt` is set when it reaches `SUCCEEDED`, `DEAD`, `CANCE
 cleared when it leaves that state again (a dead-letter requeue). A database trigger maintains both and sets
 `updatedAt` to `clock_timestamp()` on every state change, so the three agree with the event timestamps.
 
+### Fan-out in `GET /runs/{id}`
+
+A run of a workflow with a fan-out ([workflow-definition.md](workflow-definition.md#fan-out-and-fan-in),
+[ADR 0006](adr/0006-dynamic-fan-out.md)) grows while it runs: when the source task succeeds, its children are
+added. The same shape is returned by `POST /workflows/{name}/runs` and `POST /runs/{id}/cancel`:
+
+```json
+{"id": "6f0c...", "workflow": {"id": "...", "name": "thumbnails", "version": 1}, "state": "RUNNING",
+ "taskCounts": {"SUCCEEDED": 1, "READY": 2, "PENDING": 2},
+ "tasks": [
+   {"id": "a1...", "key": "list", "taskKey": "list", "handler": "echo", "state": "SUCCEEDED", "fanOut": null},
+   {"id": "b1...", "key": "resize[0]", "taskKey": "resize[0]", "handler": "sleep", "state": "READY",
+    "fanOut": {"key": "resize", "index": 0}},
+   {"id": "b2...", "key": "resize[1]", "taskKey": "resize[1]", "handler": "sleep", "state": "READY",
+    "fanOut": {"key": "resize", "index": 1}},
+   {"id": "c1...", "key": "collect", "taskKey": "collect", "handler": "collect", "state": "PENDING", "fanOut": null},
+   {"id": "d1...", "key": "publish", "taskKey": "publish", "handler": "echo", "state": "PENDING", "fanOut": null}],
+ "edges": [
+   {"parent": "list", "child": "resize[0]", "fanOut": null},
+   {"parent": "list", "child": "resize[1]", "fanOut": null},
+   {"parent": "list", "child": "collect", "fanOut": "resize"},
+   {"parent": "resize[0]", "child": "collect", "fanOut": null},
+   {"parent": "resize[1]", "child": "collect", "fanOut": null},
+   {"parent": "collect", "child": "publish", "fanOut": null}],
+ "fanOuts": [
+   {"key": "resize", "from": "list", "path": "$.items", "handler": "sleep", "maxAttempts": 3, "maxItems": 50,
+    "joins": ["collect"], "expanded": true, "count": 2}]}
+```
+
+(Task objects shortened; every field above stays.)
+
+- `tasks[].fanOut`: `null` for a task of the definition, `{key, index}` for a fan-out child (key `<fanOut>[<index>]`).
+  Fan-out entries themselves are never in `tasks`; they are in `fanOuts`.
+- `tasks` order: definition order, the children of a fan-out at the position of its definition entry, ascending
+  `index`. `edges` are ordered by child, then parent, with the same positions.
+- `edges[].fanOut`: the fan-out key on a *structural edge* (`from -> join`, present from run creation and never
+  removed; it orders the join after the source before the children exist), otherwise `null`. An edge that is also
+  an explicit dependency carries `null`. Clients do not draw structural edges and treat a missing field as `null`.
+- `fanOuts`: one entry per fan-out of the definition, in definition order; `[]` without any. `expanded` is `false`
+  and `count` `null` until the source has succeeded; then `true` and the number of children (`0` for an empty
+  list). `maxItems` is the value in force for this run. `joins` are the tasks that depend on the fan-out.
+- `taskCounts` counts rows, so it grows when a fan-out expands (also in `GET /runs`).
+- `GET /tasks/{id}` adds `fanOut` with the same meaning.
+
 ### `GET /tasks/{id}`
 
-The task fields above plus `runId`, `input`, `output`, and `attempts`, one entry per attempt number that wrote log lines:
+The task fields above (including `fanOut`) plus `runId`, `input`, `output`, and `attempts`, one entry per attempt
+number that wrote log lines:
 
 ```json
 {"attempts": [
@@ -223,6 +268,7 @@ connection open and a dead client is noticed.
 | `task.log` | `{runId, taskId, taskKey, id, attempt, ts, level, message, truncated}` |
 | `run.state_changed` | `{runId, state, previousState, ts}`; also on run creation, with `previousState: null` |
 | `run.finished` | `{runId, state, ts}`: sent right after a `run.state_changed` to `SUCCEEDED`, `FAILED` or `CANCELLED` |
+| `run.graph_extended` | `{runId, fanOut, source, joins, count, handler, maxAttempts, tasks: [{id, key, index, idempotencyKey}], ts}`: a fan-out was materialised, see below |
 | `stream.resync` | `{ts}`: the server's event reader reconnected or fell behind and events may have been lost; reload |
 | `chaos.injected` | `{id, kind, target, seconds, ts}`: a chaos action was accepted ([chaos.md](chaos.md)); no `runId`, so every stream receives it |
 
@@ -236,6 +282,29 @@ timestamp column, so their `ts` is `clock_timestamp()` at the change; `stream.re
 the whole line is available from `GET /tasks/{id}/logs`. A retry is a single `RUNNING -> READY` change with the error set; tasks
 created with a run (roots `READY`, the rest `PENDING`) produce no task events, so load `GET /runs/{id}` first and
 apply events on top.
+
+### `run.graph_extended`
+
+Sent once per fan-out when its source succeeds and its children are created (also with `count: 0`):
+
+```
+event: run.graph_extended
+data: {"runId":"6f0c...","fanOut":"resize","source":"list","joins":["collect"],"count":2,"handler":"sleep",
+       "maxAttempts":3,"tasks":[{"id":"b1...","key":"resize[0]","index":0,"idempotencyKey":"6f0c...:resize[0]"},
+       {"id":"b2...","key":"resize[1]","index":1,"idempotencyKey":"6f0c...:resize[1]"}],"ts":"2026-12-09T10:15:30.123Z"}
+```
+
+- `tasks` are in index order. Each is a new task in state `READY`, `attempt` 0, `maxAttempts` and `handler` from the
+  event, `availableAt`, `createdAt` and `updatedAt` equal to `ts`, everything else `null`, `fanOut: {key, index}`.
+- The edges added are exactly `source -> task.key` for every task and `task.key -> join` for every task and every
+  entry of `joins`; they are not listed.
+- `ts` is `clock_timestamp()` when the event row is written, not earlier than any child's `updatedAt`.
+- Order: it is written by the transaction that completes the source, after the source's `task.state_changed` to
+  `SUCCEEDED` and before a join's `PENDING -> READY` of an empty fan-out. Every event of a child comes from a later
+  transaction and arrives later. A client that holds a snapshot taken before the extension and missed the event
+  sees a `task.state_changed` for an unknown task: it should reload the run.
+- No other event changes: children produce `task.state_changed`, `task.lease_renewed` and `task.log` like any task,
+  and their creation itself has no task event.
 
 There is no replay: `Last-Event-ID` is ignored. A client that reconnects (EventSource does so by itself) should
 reload the run, as it should after `stream.resync`.
