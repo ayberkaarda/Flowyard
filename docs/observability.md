@@ -56,6 +56,10 @@ meters. All histograms publish buckets (`_bucket`, `_count`, `_sum`), so quantil
 | `flowyard_retries_scheduled_total{kind}` | counter | Retries scheduled by the shared retry policy, by failure kind. The API counts `LEASE_EXPIRED` (reaper); workers count `HANDLER_ERROR` and `ATTEMPT_TIMEOUT`. Sum over jobs for the total. |
 | `flowyard_sse_subscribers` | gauge | Open event streams (`GET /events`). |
 | `flowyard_events_published_total` | counter | Events handed to the event stream fan-out. |
+| `flowyard_events_poll_seconds` | histogram | Duration of one event outbox poll; recorded only while streams are open (every 20 ms then). |
+| `flowyard_events_batch_size` | histogram | Outbox rows delivered by one poll. |
+| `flowyard_events_resync_total` | counter | `stream.resync` events sent: the event reader reconnected (connection lost, database restarted) or did not poll for half the cleanup interval. |
+| `flowyard_events_outbox_oldest_seconds` | gauge | Age of the oldest `event_outbox` row, refreshed by every cleaner pass (10 s). Stays near the 30 s retention; growth means the cleaner is not keeping up or did not run. |
 
 The three database gauges are refreshed in the background, never on a scrape (a scrape only reads memory), on two
 schedules so the frequent refresh stays cheap however long the history grows:
