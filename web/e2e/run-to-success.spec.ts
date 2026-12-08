@@ -9,7 +9,7 @@ function deterministicEtl(name: string) {
   return {
     name,
     tasks: [
-      { key: 'extract-orders', handler: 'http.call', input: { method: 'GET', url: 'http://api:8080/actuator/health' }, maxAttempts: 5 },
+      { key: 'extract-orders', maxAttempts: 5, ...sleep(500) },
       { key: 'extract-customers', ...sleep(400) },
       { key: 'extract-products', ...sleep(300) },
       { key: 'validate-orders', handler: 'echo', dependsOn: ['extract-orders'], input: { message: 'orders schema ok' } },
