@@ -25,7 +25,8 @@ public class RunRepository {
 
     public record TaskRow(UUID id, String taskKey, String handler, String state, int attempt, int maxAttempts,
             OffsetDateTime availableAt, OffsetDateTime leaseUntil, String workerId, String idempotencyKey,
-            String input, String output, String error, OffsetDateTime updatedAt) {
+            String input, String output, String error, OffsetDateTime createdAt, OffsetDateTime updatedAt,
+            OffsetDateTime startedAt, OffsetDateTime finishedAt) {
     }
 
     public record EdgeRow(String parentKey, String childKey) {
@@ -100,7 +101,7 @@ public class RunRepository {
         return jdbc.sql("""
                         SELECT id, task_key, handler, state, attempt, max_attempts, available_at, lease_until,
                                worker_id, idempotency_key, input::text AS input, output::text AS output, error,
-                               updated_at
+                               created_at, updated_at, started_at, finished_at
                         FROM task_instance WHERE run_id = :runId""")
                 .param("runId", runId)
                 .query(TaskRow.class)

@@ -1,12 +1,21 @@
 <!doctype html>
-<html lang="en" data-theme="dark">
+<html lang="en">
   <head>
     <meta charset="UTF-8" />
     <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <meta name="color-scheme" content="dark" />
-    <meta name="theme-color" content="#0c0f13" />
+    <meta name="color-scheme" content="light dark" />
+    <meta name="theme-color" content="#FFFFFF" />
     <title>Flowyard</title>
+    <script>
+      // Apply the stored theme before first paint so the page never flashes the other palette.
+      try {
+        if (localStorage.getItem('flowyard.theme') === 'dark') {
+          document.documentElement.setAttribute('data-theme', 'dark');
+          document.querySelector('meta[name="theme-color"]').setAttribute('content', '#0F1115');
+        }
+      } catch (e) {}
+    </script>
   </head>
   <body>
     <div id="root"></div>
