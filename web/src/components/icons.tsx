@@ -69,6 +69,14 @@ const ICON_PATHS = {
   plus: <path d="M8 3v10M3 8h10" />,
   chevronDown: <path d="M4 6l4 4 4-4" />,
   chevronUp: <path d="M4 10l4-4 4 4" />,
+  fan: (
+    <>
+      <path d="M2.6 8h3.6" />
+      <path d="M6.2 8c2.4 0 2.6-4.2 6.6-4.2" />
+      <path d="M6.2 8h6.6" />
+      <path d="M6.2 8c2.4 0 2.6 4.2 6.6 4.2" />
+    </>
+  ),
   heartbeat: <path d="M1.5 8.5h3l1.6-3.5 3 7 1.7-3.5h3.7" />,
   bolt: <path d="M9.5 1 3 9h4.5L6 15l7-8.5H8.5z" />,
   retry: (

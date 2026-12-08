@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Link, useNavigate, useParams, useSearchParams } from 'react-router';
 import { ApiError } from '../api/client';
 import { describeError } from '../api/errors';
@@ -11,6 +11,7 @@ import { clock, elapsedClock, shortId } from '../domain/format';
 import { DISPLAY_STATES, DISPLAY_STATE_META, displayStateOf, isTerminalRunState, runStateMeta } from '../domain/taskState';
 import { ChaosPanel } from '../features/chaos/ChaosPanel';
 import { DagView } from '../features/dag/DagView';
+import { openedGroups, toggleGroup } from '../features/dag/expandedGroups';
 import { CancelRunButton } from '../features/run/CancelRun';
 import { LiveLog } from '../features/run/LiveLog';
 import { runNarrative } from '../features/run/narrative';
@@ -86,6 +87,15 @@ export function RunDetailPage() {
   const terminal = data ? isTerminalRunState(data.state) : false;
   const now = useNow(250, !!data && !terminal);
 
+  const [opened, setOpened] = useState(() => ({ runId, groups: openedGroups(runId) }));
+  const groups = opened.runId === runId ? opened.groups : openedGroups(runId);
+  const onToggleGroup = useCallback(
+    (fanOutKey: string) => {
+      setOpened({ runId, groups: toggleGroup(runId, fanOutKey) });
+    },
+    [runId],
+  );
+
   const requested = params.get('task');
   const selected = data && requested ? (data.tasks.find((t) => t.key === requested) ?? null) : null;
 
@@ -115,10 +125,13 @@ export function RunDetailPage() {
       select(null);
       requestAnimationFrame(() => {
         const node = [...document.querySelectorAll<HTMLElement>('[data-task-key]')].find((el) => el.dataset.taskKey === key);
-        node?.focus();
+        // A child inside a closed group has no stop of its own: focus the group instead.
+        const fanOut = data?.tasks.find((t) => t.key === key)?.fanOut?.key;
+        const group = fanOut ? [...document.querySelectorAll<HTMLElement>('button[data-fanout-key]')].find((el) => el.dataset.fanoutKey === fanOut) : undefined;
+        (node ?? group)?.focus();
       });
     },
-    [select],
+    [select, data],
   );
 
   useEffect(() => {
@@ -217,7 +230,16 @@ export function RunDetailPage() {
           </h2>
           <p>{story.body}</p>
         </div>
-        <DagView tasks={data.tasks} edges={data.edges} selectedKey={selected?.key ?? null} onSelect={onSelect} now={now} />
+        <DagView
+          tasks={data.tasks}
+          edges={data.edges}
+          fanOuts={data.fanOuts}
+          expanded={groups}
+          onToggleGroup={onToggleGroup}
+          selectedKey={selected?.key ?? null}
+          onSelect={onSelect}
+          now={now}
+        />
         <Legend run={data} now={now} />
       </section>
 

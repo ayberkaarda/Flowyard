@@ -1,8 +1,8 @@
-import { useState } from 'react';
+import { Fragment, useState } from 'react';
 import { Link } from 'react-router';
 import { describeError } from '../../api/errors';
-import { useRequeue, useTask } from '../../api/queries';
-import type { AttemptSummary, RunDetail, RunTask } from '../../api/types';
+import { useRequeue, useTask, useWorkflowVersion } from '../../api/queries';
+import type { AttemptSummary, RunDetail, RunFanOut, RunTask } from '../../api/types';
 import { compactJson } from '../../components/json';
 import { Icon } from '../../components/icons';
 import { useToast } from '../../components/toastContext';
@@ -10,7 +10,10 @@ import { StateChip, StateDot } from '../../components/ui';
 import { attemptNo, clock, secondsLeft, shortId } from '../../domain/format';
 import { DISPLAY_STATE_META, displayStateOf } from '../../domain/taskState';
 import { backoffSecondsLeft, leaseView } from '../../lease/lease';
+import { summarizeChildren } from '../dag/graphView';
+import { StateBar } from '../dag/StateBar';
 import { attemptSpanMs, outcomeView, seconds } from './attempts';
+import { childItemPath, fanInOf, parentsOf } from './fanOutInfo';
 
 function LeaseBlock({ task, now }: { task: RunTask; now: number }) {
   const lease = leaseView(task, now);
@@ -105,6 +108,84 @@ function AttemptList({ attempts, task, now }: { attempts: AttemptSummary[]; task
   );
 }
 
+/** For a fan-out child: which item it is, where it came from, and the template it was rendered from. */
+function ChildBlock({ run, task, fanOut }: { run: RunDetail; task: RunTask; fanOut: RunFanOut | undefined }) {
+  const index = task.fanOut?.index ?? 0;
+  const key = task.fanOut?.key ?? '';
+  const siblings = run.tasks.filter((t) => t.fanOut?.key === key).length;
+  const count = Math.max(fanOut?.count ?? 0, siblings);
+  return (
+    <div className="fanblock" data-testid="fan-out-item">
+      <div className="disp fanblock__num">[{index}]</div>
+      <div className="fanblock__text">
+        <b>
+          item {index} of {count}, counted from 0
+        </b>
+        <span>
+          {fanOut ? (
+            <>
+              from the output of <b>{fanOut.from}</b> at <span className="mono">{childItemPath(fanOut.path, index)}</span>
+            </>
+          ) : (
+            <>
+              a child of fan-out <b>{key}</b>
+            </>
+          )}
+        </span>
+      </div>
+    </div>
+  );
+}
+
+/** For a join: how many of the children it waits for are in, per fan-out. */
+function FanInBlock({ run, task, now }: { run: RunDetail; task: RunTask; now: number }) {
+  const fanIns = fanInOf(run, task.key);
+  if (fanIns.length === 0) return null;
+  return (
+    <>
+      {fanIns.map(({ fanOut, children }) => {
+        if (!fanOut.expanded) {
+          // A blocked or cancelled join already says why it will not run.
+          if (task.state !== 'PENDING') return null;
+          return (
+            <div key={fanOut.key} className="callout" data-testid="fan-in">
+              <b>Waits for {fanOut.key}</b>
+              <span>
+                {fanOut.from} has not returned its items yet. The children appear in the graph once it succeeds, and this task runs after the
+                last of them.
+              </span>
+            </div>
+          );
+        }
+        const summary = summarizeChildren(children, now);
+        const done = summary.counts.succeeded ?? 0;
+        const total = children.length;
+        const dead = summary.counts.dead ?? 0;
+        return (
+          <div key={fanOut.key} className="fanblock" data-testid="fan-in">
+            <div className="disp fanblock__num">
+              {done}
+              <span className="stat__of">/{total}</span>
+            </div>
+            <div className="fanblock__text" style={{ flex: '1 1 auto' }}>
+              <b>
+                {total === 0
+                  ? `${fanOut.key} returned no items`
+                  : done === total
+                    ? `outputs of ${fanOut.key} in, handed over in index order`
+                    : dead > 0
+                      ? `${dead} of ${fanOut.key}'s children dead; requeue to carry on`
+                      : `children of ${fanOut.key} in so far`}
+              </b>
+              {total > 0 && <StateBar counts={summary.counts} />}
+            </div>
+          </div>
+        );
+      })}
+    </>
+  );
+}
+
 function RequeueConfirm({ task, run, onDone }: { task: RunTask; run: RunDetail; onDone: () => void }) {
   const requeue = useRequeue();
   const toast = useToast();
@@ -149,7 +230,11 @@ export function TaskInspector({ run, task, now, onClose }: { run: RunDetail; tas
   const detail = useTask(task.id);
   const [confirming, setConfirming] = useState(false);
   const display = displayStateOf(task, now);
-  const parents = run.edges.filter((e) => e.child === task.key).map((e) => run.tasks.find((t) => t.key === e.parent)).filter((t): t is RunTask => !!t);
+  const parents = parentsOf(run, task.key, now);
+  const fanOut = task.fanOut ? run.fanOuts.find((f) => f.key === task.fanOut?.key) : undefined;
+  const definition = useWorkflowVersion(task.fanOut ? run.workflow.name : null, task.fanOut ? run.workflow.version : null);
+  const template = task.fanOut ? definition.data?.definition.tasks.find((t) => t.key === task.fanOut?.key)?.input : undefined;
+  const fanIns = fanInOf(run, task.key);
   const backoff = backoffSecondsLeft(task.availableAt, now);
   const attempts = detail.data?.attempts ?? [];
   const idempotencyKey = detail.data?.idempotencyKey ?? task.idempotencyKey;
@@ -172,6 +257,8 @@ export function TaskInspector({ run, task, now, onClose }: { run: RunDetail; tas
           {task.workerId && task.state === 'RUNNING' && <> · on {task.workerId}</>} · attempt {Math.max(task.attempt, 1)} of {task.maxAttempts}
         </p>
       </div>
+
+      {task.fanOut && <ChildBlock run={run} task={task} fanOut={fanOut} />}
 
       {display === 'running' && <LeaseBlock task={task} now={now} />}
 
@@ -217,12 +304,14 @@ export function TaskInspector({ run, task, now, onClose }: { run: RunDetail; tas
         </div>
       )}
 
-      {display === 'pending' && (
+      {display === 'pending' && fanIns.length === 0 && (
         <div className="callout">
           <b>Waiting for its inputs</b>
           <span>It becomes ready once every task it depends on has succeeded.</span>
         </div>
       )}
+
+      <FanInBlock run={run} task={task} now={now} />
 
       {task.error && display !== 'succeeded' && <pre className="err">{task.error}</pre>}
 
@@ -237,8 +326,16 @@ export function TaskInspector({ run, task, now, onClose }: { run: RunDetail; tas
         )}
         {detail.data?.input !== undefined && detail.data.input !== null && (
           <>
-            <dt>Input</dt>
-            <dd className="mono">{compactJson(detail.data.input)}</dd>
+            <dt>{task.fanOut ? 'Rendered input' : 'Input'}</dt>
+            <dd className="mono" data-testid="task-input">
+              {compactJson(detail.data.input)}
+            </dd>
+          </>
+        )}
+        {template !== undefined && template !== null && (
+          <>
+            <dt>Template</dt>
+            <dd className="mono">{compactJson(template)}</dd>
           </>
         )}
         {display === 'succeeded' && detail.data?.output !== undefined && detail.data.output !== null && (
@@ -247,14 +344,24 @@ export function TaskInspector({ run, task, now, onClose }: { run: RunDetail; tas
             <dd className="mono">{compactJson(detail.data.output)}</dd>
           </>
         )}
+        {fanIns.map(({ fanOut: f, children }) => (
+          <Fragment key={`fan-${f.key}`}>
+            <dt>Fans in</dt>
+            <dd>
+              <b style={{ fontWeight: 600 }}>{f.key}</b> ·{' '}
+              {f.expanded ? `${String(children.length)} ${children.length === 1 ? 'child' : 'children'} of ${f.from}` : `the items of ${f.from}`} at{' '}
+              <span className="mono">{f.path}</span>
+            </dd>
+          </Fragment>
+        ))}
         {parents.length > 0 && (
           <>
             <dt>Depends on</dt>
             <dd style={{ display: 'flex', flexWrap: 'wrap', gap: '6px 14px' }}>
               {parents.map((p) => (
                 <span key={p.key} style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
-                  <StateDot state={displayStateOf(p, now)} size={22} ring={2} glyph={11} />
-                  {p.key}
+                  <StateDot state={p.state} size={22} ring={2} glyph={11} />
+                  {p.label}
                 </span>
               ))}
             </dd>
