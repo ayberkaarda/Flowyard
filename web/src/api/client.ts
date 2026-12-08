@@ -9,13 +9,16 @@ export class ApiError extends Error {
   readonly status: number;
   readonly problem: Problem | null;
   readonly contentType: string;
+  /** Seconds from a Retry-After header (429 and 503 answers), when the API sent one. */
+  readonly retryAfter: number | null;
 
-  constructor(status: number, problem: Problem | null, contentType: string) {
+  constructor(status: number, problem: Problem | null, contentType: string, retryAfter: number | null = null) {
     super(problem?.detail ?? problem?.title ?? `Request failed with status ${status}`);
     this.name = 'ApiError';
     this.status = status;
     this.problem = problem;
     this.contentType = contentType;
+    this.retryAfter = retryAfter;
   }
 }
 
@@ -45,6 +48,15 @@ function toProblem(body: unknown): Problem | null {
     detail: typeof o.detail === 'string' ? o.detail : undefined,
     violations,
   };
+}
+
+/** Retry-After in seconds; the HTTP-date form is turned into seconds from now. */
+export function retryAfterSeconds(header: string | null, now = Date.now()): number | null {
+  if (!header) return null;
+  const trimmed = header.trim();
+  if (/^\d+$/.test(trimmed)) return Number(trimmed);
+  const at = Date.parse(trimmed);
+  return Number.isNaN(at) ? null : Math.max(0, Math.ceil((at - now) / 1000));
 }
 
 interface RequestOptions {
@@ -81,7 +93,7 @@ async function request(path: string, init: RequestInit, options: RequestOptions 
     if ((response.status === 502 || response.status === 503 || response.status === 504) && body === null) {
       throw new NetworkError(new Error(`status ${response.status}`));
     }
-    throw new ApiError(response.status, toProblem(body), contentType.split(';')[0] ?? '');
+    throw new ApiError(response.status, toProblem(body), contentType.split(';')[0] ?? '', retryAfterSeconds(response.headers.get('Retry-After')));
   }
   return body;
 }
