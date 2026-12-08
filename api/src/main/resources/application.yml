@@ -33,3 +33,9 @@ management:
 # Accepted handler names: flowyard.handlers.known replaces the built-ins (sleep, http.call, fail.randomly, echo)
 # when set; flowyard.handlers.additional extends the effective set. Environment variables:
 # FLOWYARD_HANDLERS_KNOWN / FLOWYARD_HANDLERS_ADDITIONAL (comma-separated).
+
+# Safety sweep re-applying child promotion and run completion (FLOWYARD_SCHEDULER_SWEEP_INTERVAL).
+flowyard:
+  scheduler:
+    enabled: true
+    sweep-interval: ${FLOWYARD_SCHEDULER_SWEEP_INTERVAL:5s}
