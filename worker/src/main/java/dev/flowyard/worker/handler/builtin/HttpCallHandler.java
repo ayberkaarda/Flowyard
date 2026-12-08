@@ -13,6 +13,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.net.InetAddress;
 import java.net.URI;
+import java.net.SocketTimeoutException;
 import java.net.URISyntaxException;
 import java.net.UnknownHostException;
 import java.net.http.HttpTimeoutException;
@@ -33,6 +34,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.regex.Pattern;
+import org.apache.hc.client5.http.ConnectTimeoutException;
 import org.apache.hc.client5.http.DnsResolver;
 import org.apache.hc.client5.http.classic.methods.HttpUriRequestBase;
 import org.apache.hc.client5.http.config.ConnectionConfig;
@@ -95,6 +97,7 @@ public class HttpCallHandler implements Handler, AutoCloseable {
     private final int maxRedirects;
     private final ObjectMapper mapper;
     private final int maxResponseBytes;
+    private final long watchdogSlackMillis;
 
     @Autowired
     public HttpCallHandler(HttpCallProperties properties, ObjectMapper mapper,
@@ -104,6 +107,16 @@ public class HttpCallHandler implements Handler, AutoCloseable {
     }
 
     HttpCallHandler(HttpDestinationPolicy policy, int maxRedirects, ObjectMapper mapper, int maxResponseBytes) {
+        this(policy, maxRedirects, mapper, maxResponseBytes, 0);
+    }
+
+    /**
+     * {@code watchdogSlackMillis} delays the overall-deadline watchdog behind the socket timeouts; tests use it to
+     * make a socket timeout, not the watchdog, end the exchange.
+     */
+    HttpCallHandler(HttpDestinationPolicy policy, int maxRedirects, ObjectMapper mapper, int maxResponseBytes,
+            long watchdogSlackMillis) {
+        this.watchdogSlackMillis = watchdogSlackMillis;
         if (maxResponseBytes < 1) {
             throw new IllegalArgumentException("flowyard.worker.http-max-response-bytes must be positive");
         }
@@ -202,18 +215,36 @@ public class HttpCallHandler implements Handler, AutoCloseable {
             if (request != null) {
                 request.cancel();
             }
-        }, CompletableFuture.delayedExecutor(timeout, TimeUnit.MILLISECONDS));
+        }, CompletableFuture.delayedExecutor(timeout + watchdogSlackMillis, TimeUnit.MILLISECONDS));
         String call = method + " " + url;
         try {
             return exchange(context, uri, method, body, headers, deadline, current, expired, call, timeout);
         } catch (IOException e) {
-            if (expired.get() && !(e instanceof HttpTimeoutException)) {
-                throw new HttpTimeoutException(call + " timed out after " + timeout + " ms");
-            }
-            throw e;
+            throw asTimeout(e, expired, deadline, call + " timed out after " + timeout + " ms");
         } finally {
             watchdog.cancel(false);
         }
+    }
+
+    /**
+     * Every way the exchange can run out of time (connect timeout, socket read timeout, the overall-deadline
+     * watchdog cancelling the request, reading the body) surfaces as one {@link HttpTimeoutException} with the same
+     * message, whichever timer happens to fire first. Other I/O errors are returned unchanged.
+     */
+    private static IOException asTimeout(IOException error, AtomicBoolean expired, long deadline, String message) {
+        if (error instanceof HttpTimeoutException) {
+            return error;
+        }
+        boolean timedOut = expired.get() || System.nanoTime() - deadline >= 0;
+        for (Throwable t = error; t != null && !timedOut; t = t.getCause() == t ? null : t.getCause()) {
+            timedOut = t instanceof SocketTimeoutException || t instanceof ConnectTimeoutException;
+        }
+        if (!timedOut) {
+            return error;
+        }
+        HttpTimeoutException timeout = new HttpTimeoutException(message);
+        timeout.initCause(error);
+        return timeout;
     }
 
     private JsonNode exchange(TaskContext context, URI start, String startMethod, byte[] startBody,
@@ -229,6 +260,8 @@ public class HttpCallHandler implements Handler, AutoCloseable {
             HttpUriRequestBase request = new HttpUriRequestBase(method, uri);
             long remaining = Math.max(1, TimeUnit.NANOSECONDS.toMillis(deadline - System.nanoTime()));
             request.setConfig(RequestConfig.custom()
+                    // Every timer of the hop ends at the call's deadline, so none can report a different limit.
+                    .setConnectTimeout(Timeout.ofMilliseconds(Math.min(remaining, 10_000)))
                     .setResponseTimeout(Timeout.ofMilliseconds(remaining))
                     .setConnectionRequestTimeout(Timeout.ofMilliseconds(remaining))
                     .setRedirectsEnabled(false)
@@ -268,7 +301,7 @@ public class HttpCallHandler implements Handler, AutoCloseable {
                     uri = next;
                     continue;
                 }
-                Body received = readBody(response.getEntity(), expired, call, timeout);
+                Body received = readBody(response.getEntity(), expired, deadline, call, timeout);
                 context.log().info("HTTP " + status + ", " + received.bytes().length + " bytes"
                         + (received.truncated() ? " (truncated)" : ""));
                 if (status >= 400) {
@@ -391,7 +424,8 @@ public class HttpCallHandler implements Handler, AutoCloseable {
     }
 
     /** Reads at most {@code maxResponseBytes}; the watchdog cancels the exchange when the deadline passes. */
-    private Body readBody(HttpEntity entity, AtomicBoolean expired, String call, long timeout) throws IOException {
+    private Body readBody(HttpEntity entity, AtomicBoolean expired, long deadline, String call, long timeout)
+            throws IOException {
         if (entity == null) {
             return new Body(new byte[0], false);
         }
@@ -414,10 +448,7 @@ public class HttpCallHandler implements Handler, AutoCloseable {
             }
             return new Body(out.toByteArray(), truncated);
         } catch (IOException e) {
-            if (expired.get()) {
-                throw new HttpTimeoutException(call + " timed out after " + timeout + " ms while reading the body");
-            }
-            throw e;
+            throw asTimeout(e, expired, deadline, call + " timed out after " + timeout + " ms while reading the body");
         }
     }
 
