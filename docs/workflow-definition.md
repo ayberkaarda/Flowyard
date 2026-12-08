@@ -8,7 +8,7 @@ start it with `POST /workflows/{name}/runs`. A complete 15-task example lives in
 {
   "name": "nightly-report",
   "tasks": [
-    { "key": "fetch",   "handler": "http.call", "input": { "method": "GET", "url": "http://api:8080/actuator/health" } },
+    { "key": "fetch",   "handler": "http.call", "input": { "method": "GET", "url": "https://example.org/" } },
     { "key": "wait",    "handler": "sleep",     "input": { "millis": 500 } },
     { "key": "publish", "handler": "echo",      "dependsOn": ["fetch", "wait"], "maxAttempts": 5,
       "idempotencyKey": "{workflow}:{runId}:{taskKey}", "backoffMillis": 500, "maxBackoffMillis": 10000,
@@ -46,11 +46,65 @@ and the task's idempotency key, and can write lines to the task log.
 | `echo` | Any JSON value. | The input, unchanged. |
 | `sleep` | `millis`: integer, 0 to 3,600,000 (required). | `{"sleptMillis": n}` |
 | `fail.randomly` | `p`: failure probability 0.0 to 1.0 (default 0.5). | `{"failed": false}`; fails with `RandomFailureException` otherwise. |
-| `http.call` | `url` (required, http/https); `method` (default `GET`); `body` (a string is sent as-is, any other JSON value as `application/json`); `headers` (object of strings); `timeoutMillis` (default 10000, at most 300000, covers the whole exchange including the response body). | `{"status": n, "body": ...}`: the body as JSON when it parses, otherwise text. Bodies over `flowyard.worker.http-max-response-bytes` (default 1 MiB) are cut to that size, stored as text and marked `"truncated": true`. |
+| `http.call` | `url` (required, http/https, public addresses only unless allowed, see below); `method` (default `GET`); `body` (a string is sent as-is, any other JSON value as `application/json`); `headers` (object of strings; `Host`, `Connection`, `Content-Length`, `Expect`, `Upgrade`, `Transfer-Encoding`, `TE`, `Trailer`, `Keep-Alive` and `Proxy-*` are refused, as are control characters in values); `timeoutMillis` (default 10000, at most 300000, covers the whole exchange including redirects and the response body). | `{"status": n, "body": ...}`: the body as JSON when it parses, otherwise text. A body that is not valid UTF-8 or contains a NUL character is stored as base64 with `"bodyEncoding": "base64"`; JSON whose strings contain NUL is kept as raw text. Bodies over `flowyard.worker.http-max-response-bytes` (default 1 MiB) are cut to that size, stored as text (or base64) and marked `"truncated": true`. |
 
 `http.call` sends the idempotency key as an `Idempotency-Key` header and treats a status of 400 or above as
 a failure. `fail.randomly` draws from an injected random source; set `flowyard.worker.random-seed`
 (`FLOWYARD_WORKER_RANDOM_SEED`) on a worker to make its sequence reproducible.
+
+### http.call destinations and redirects
+
+A workflow definition chooses the URL, so the worker refuses destinations inside its own network unless an
+operator allows them. Refused by default, by the address the host name resolves to:
+
+- unspecified (`0.0.0.0/8`, `::`), loopback (`127.0.0.0/8`, `::1`);
+- private (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `fc00::/7`, `fec0::/10`);
+- link-local (`169.254.0.0/16`, including cloud metadata at `169.254.169.254`, and `fe80::/10`);
+- shared address space / CGNAT (`100.64.0.0/10`), `192.0.0.0/24`, `198.18.0.0/15`, `240.0.0.0/4` and
+  broadcast, multicast (`224.0.0.0/4`, `ff00::/8`);
+- IPv6 addresses that embed one of these IPv4 addresses (IPv4-mapped, IPv4-compatible, IPv4-translated /
+  SIIT `::ffff:0:0/96`, NAT64 `64:ff9b::/96`, 6to4 `2002::/16`, ISATAP interface identifiers
+  `::0:5efe:a.b.c.d` and `::200:5efe:a.b.c.d`);
+- local-use NAT64 (`64:ff9b:1::/48`) and Teredo (`2001::/32`), refused outright. NAT64 prefixes chosen by
+  a network operator cannot be recognised; on networks that use one, block that prefix at the network level.
+
+A host name with several addresses is refused when any of them is refused. The check is made inside the
+HTTP client's DNS resolution, on the very addresses the connection is then opened to, so a name cannot
+resolve to a public address for the check and to an internal one for the connection (DNS rebinding).
+Alternative spellings (`2130706433`, `127.1`, `[::ffff:7f00:1]`) resolve to the same addresses and are
+refused the same way. The error names the host, the address and the settings that would allow it:
+
+```
+http.call to localhost blocked: it resolves to 127.0.0.1, loopback address; allow it with
+flowyard.worker.http.allow-hosts (FLOWYARD_WORKER_HTTP_ALLOW_HOSTS) or flowyard.worker.http.allow-cidrs
+(FLOWYARD_WORKER_HTTP_ALLOW_CIDRS)
+```
+
+Operators opt specific internal targets in on the worker:
+
+| Property | Environment | Meaning |
+|---|---|---|
+| `flowyard.worker.http.allow-hosts` | `FLOWYARD_WORKER_HTTP_ALLOW_HOSTS` | Comma-separated host names (or IP literals) matched exactly, case-insensitively, against the URL host; any address they resolve to is allowed. |
+| `flowyard.worker.http.allow-cidrs` | `FLOWYARD_WORKER_HTTP_ALLOW_CIDRS` | Comma-separated addresses or CIDR ranges (`10.20.0.0/16`, `fd00::/8`, `127.0.0.1`) that may be reached although they are not public. |
+| `flowyard.worker.http.max-redirects` | `FLOWYARD_WORKER_HTTP_MAX_REDIRECTS` | Redirects followed per call (default 5, at most 20). |
+
+Both lists are empty by default. Allow as little as possible: an allowed host can be called with any method,
+path and body by anyone who can submit a workflow.
+
+Redirects (`301`, `302`, `303`, `307`, `308`) are followed by the handler itself, up to `max-redirects`
+(more fail the attempt with `too many redirects`), and every hop is checked against the destination
+policy again. `303`, and `301`/`302` after a method other than `GET` or `HEAD`, continue as `GET` without a
+body; `307` and `308` keep method and body within the origin. Refused, failing the attempt:
+
+- a redirect from `https` to `http` (the request and the response would travel in clear text);
+- a `307` or `308` that would send the request body to another origin (without a body it is followed).
+
+Headers depend on the origin (scheme, host and port):
+
+- redirects within the origin of the original URL keep every header;
+- once a redirect leaves that origin, only `Accept`, `Accept-Language`, `User-Agent` and, while a body is
+  still sent, `Content-Type` go on. Every other header set by the task, including `Authorization`,
+  `Cookie` and `Idempotency-Key`, is dropped for the rest of the call.
 
 How tasks are claimed, executed and completed is described in [execution-model.md](execution-model.md).
 

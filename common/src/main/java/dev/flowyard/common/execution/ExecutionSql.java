@@ -5,10 +5,14 @@ package dev.flowyard.common.execution;
  * dead-letter requeue). Statements use named
  * parameters ({@code :name}) so both sides can run them through Spring's {@code JdbcClient}.
  *
- * <p>Meaning of {@code task_instance.attempt}: the number of times the task has been claimed. Run creation stores
- * {@code 0} ("never started"); every claim increments it, so a handler always sees {@code attempt >= 1} and the
- * value identifies the execution that wrote a log line or a result. A manual requeue from the dead-letter queue
- * resets it to {@code 0}.
+ * <p>Meaning of {@code task_instance.attempt}: the number of counted attempts, including the one running now. Run
+ * creation stores {@code 0} ("never started"); every claim increments it, so a handler always sees
+ * {@code attempt >= 1} and the value identifies the execution that wrote a log line or a result. An attempt that
+ * ends without failing (a release on shutdown or while the database is unreachable, a claim whose reply was lost)
+ * takes its increment back ({@link #RELEASE}, {@link #RELEASE_UNKNOWN_CLAIMS}), so only real failures (handler
+ * error, timeout, an outcome that cannot be stored, an expired lease) spend the budget and a stored
+ * {@code attempt} never exceeds {@code max_attempts}. A manual requeue from the dead-letter queue resets it to
+ * {@code 0}.
  *
  * <p>Lock order: every transaction that changes more than one row of a run first locks the run row
  * ({@link #LOCK_RUN}) and only then task rows. The claim and the lease renewal touch a single task row and never
@@ -20,11 +24,19 @@ public final class ExecutionSql {
     }
 
     /**
-     * Claims up to {@code :limit} READY tasks in one statement. The inner {@code FOR UPDATE SKIP LOCKED} makes
-     * concurrent claimers skip each other's rows instead of blocking or double-delivering; each claimed row gets a
-     * fresh lease token. Parameters: {@code workerId}, {@code leaseMillis}, {@code limit}.
+     * Claims up to {@code :limit} READY tasks in one statement. The {@code FOR UPDATE SKIP LOCKED} makes concurrent
+     * claimers skip each other's rows instead of blocking or double-delivering; each claimed row gets a fresh lease
+     * token. The candidates are picked in a {@code MATERIALIZED} CTE, which PostgreSQL evaluates exactly once, so the
+     * {@code LIMIT} holds whatever plan is chosen (an {@code IN (subquery)} may be re-scanned by a semi-join and
+     * claim more rows than asked for). Parameters: {@code workerId}, {@code leaseMillis}, {@code limit}.
      */
     public static final String CLAIM = """
+            WITH candidates AS MATERIALIZED (
+                SELECT id FROM task_instance
+                WHERE state = 'READY' AND available_at <= now()
+                ORDER BY available_at
+                LIMIT :limit
+                FOR UPDATE SKIP LOCKED)
             UPDATE task_instance t
             SET state = 'RUNNING',
                 worker_id = :workerId,
@@ -32,15 +44,12 @@ public final class ExecutionSql {
                 lease_until = now() + :leaseMillis * interval '1 millisecond',
                 attempt = t.attempt + 1,
                 updated_at = now()
-            WHERE t.id IN (
-                SELECT id FROM task_instance
-                WHERE state = 'READY' AND available_at <= now()
-                ORDER BY available_at
-                FOR UPDATE SKIP LOCKED
-                LIMIT :limit)
+            FROM candidates c
+            WHERE t.id = c.id AND t.state = 'READY'
             RETURNING t.id, t.run_id, t.task_key, t.handler, t.attempt, t.max_attempts, t.lease_token,
                       t.idempotency_key, t.input::text AS input, t.timeout_ms AS timeout_millis,
-                      (SELECT r.params::text FROM run r WHERE r.id = t.run_id) AS params""";
+                      (SELECT r.params::text FROM run r WHERE r.id = t.run_id) AS params,
+                      t.release_count AS releases""";
 
     /**
      * Serializes completions of one run, so two parents finishing concurrently cannot both miss the promotion of
@@ -65,14 +74,50 @@ public final class ExecutionSql {
             WHERE id = :id AND lease_token = :leaseToken AND state = 'RUNNING'""";
 
     /**
-     * Fenced release on shutdown: the task goes back to READY for another worker. Parameters: {@code id},
-     * {@code leaseToken}.
+     * Fenced release of an attempt that did not fail (shutdown, a database outage while recording the outcome, a
+     * stale claim): the task goes back to READY for another worker and the claim's increment of {@code attempt} is
+     * taken back, so the release does not spend the retry budget. Parameters: {@code id}, {@code leaseToken}.
      */
     public static final String RELEASE = """
             UPDATE task_instance
             SET state = 'READY', available_at = now(), lease_until = NULL, lease_token = NULL, worker_id = NULL,
+                attempt = GREATEST(attempt - 1, 0), updated_at = now()
+            WHERE id = :id AND lease_token = :leaseToken AND state = 'RUNNING'""";
+
+    /**
+     * Fenced release after the outcome could not be recorded because the database failed: like {@link #RELEASE}
+     * the attempt is taken back, but {@code release_count} goes up and the task waits {@code :delayMillis} before
+     * it can be claimed again. Workers stop releasing once {@code release_count} reaches their limit and record a
+     * counted failure instead. Parameters: {@code id}, {@code leaseToken}, {@code delayMillis}.
+     */
+    public static final String RELEASE_UNRECORDED = """
+            UPDATE task_instance
+            SET state = 'READY', available_at = now() + :delayMillis * interval '1 millisecond', lease_until = NULL,
+                lease_token = NULL, worker_id = NULL, attempt = GREATEST(attempt - 1, 0),
+                release_count = release_count + 1, updated_at = now()
+            WHERE id = :id AND lease_token = :leaseToken AND state = 'RUNNING'""";
+
+    /**
+     * Fenced release that keeps the attempt counted: used when the attempt did fail but the failure itself could
+     * not be recorded. Parameters: {@code id}, {@code leaseToken}.
+     */
+    public static final String RELEASE_COUNTED = """
+            UPDATE task_instance
+            SET state = 'READY', available_at = now(), lease_until = NULL, lease_token = NULL, worker_id = NULL,
                 updated_at = now()
             WHERE id = :id AND lease_token = :leaseToken AND state = 'RUNNING'""";
+
+    /**
+     * Hands back tasks a worker claimed without knowing it: the claim committed but its reply was lost (connection
+     * reset, socket timeout). Every RUNNING task leased to {@code :workerId} that is not in {@code :held} (a
+     * PostgreSQL uuid array literal of the tasks the worker is running) goes back to READY with the attempt taken
+     * back; the handler never started. Parameters: {@code workerId}, {@code held}.
+     */
+    public static final String RELEASE_UNKNOWN_CLAIMS = """
+            UPDATE task_instance
+            SET state = 'READY', available_at = now(), lease_until = NULL, lease_token = NULL, worker_id = NULL,
+                attempt = GREATEST(attempt - 1, 0), updated_at = now()
+            WHERE worker_id = :workerId AND state = 'RUNNING' AND NOT (id = ANY (CAST(:held AS uuid[])))""";
 
     /**
      * Promotes the PENDING children of one task whose parents have all SUCCEEDED. Parameters: {@code runId},
@@ -134,6 +179,14 @@ public final class ExecutionSql {
             INSERT INTO task_log (task_instance_id, attempt, level, message)
             VALUES (:taskId, :attempt, :level, :message)""";
 
+    /**
+     * Number of live leases held under a worker id; a worker starting with an id that already holds some shares it
+     * with another process. Parameter: {@code workerId}.
+     */
+    public static final String LIVE_LEASES_OF_WORKER = """
+            SELECT count(*) FROM task_instance
+            WHERE worker_id = :workerId AND state = 'RUNNING' AND lease_until > now()""";
+
     // ---- Failed attempts: retry with backoff or dead-letter (AttemptFailures), run under LOCK_RUN. ----
 
     /**
@@ -155,7 +208,7 @@ public final class ExecutionSql {
     public static final String SCHEDULE_RETRY = """
             UPDATE task_instance
             SET state = 'READY', available_at = now() + :delayMillis * interval '1 millisecond', error = :error,
-                lease_until = NULL, lease_token = NULL, worker_id = NULL, updated_at = now()
+                lease_until = NULL, lease_token = NULL, worker_id = NULL, release_count = 0, updated_at = now()
             WHERE id = :id AND lease_token = :leaseToken AND state = 'RUNNING'""";
 
     /** Terminal failure after the last attempt. Parameters: {@code id}, {@code leaseToken}, {@code error}. */
@@ -206,7 +259,7 @@ public final class ExecutionSql {
     /** Gives a dead task a fresh start: attempt 0, READY now. Parameter: {@code taskId}. */
     public static final String REQUEUE_TASK = """
             UPDATE task_instance
-            SET state = 'READY', attempt = 0, available_at = now(), error = NULL, output = NULL,
+            SET state = 'READY', attempt = 0, release_count = 0, available_at = now(), error = NULL, output = NULL,
                 lease_until = NULL, lease_token = NULL, worker_id = NULL, updated_at = now()
             WHERE id = :taskId AND state = 'DEAD'""";
 

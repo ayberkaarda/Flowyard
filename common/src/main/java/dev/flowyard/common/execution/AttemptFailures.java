@@ -80,7 +80,7 @@ public final class AttemptFailures {
         int maxAttempts = ((Number) row.get().get("max_attempts")).intValue();
         long base = ((Number) row.get().get("backoff_base_ms")).longValue();
         long cap = ((Number) row.get().get("backoff_cap_ms")).longValue();
-        String message = truncate(error == null || error.isBlank() ? kind.name() : error);
+        String message = storable(error == null || error.isBlank() ? kind.name() : error);
 
         if (number < maxAttempts) {
             long delay;
@@ -126,8 +126,17 @@ public final class AttemptFailures {
                 .param("taskId", taskId)
                 .param("attempt", attempt)
                 .param("level", level)
-                .param("message", truncate(message))
+                .param("message", storable(message))
                 .update();
+    }
+
+    /**
+     * Text as it may be stored in {@code error}, {@code dead_letter.last_error} and {@code task_log}: control
+     * characters escaped ({@link LogText#clean}), so it can neither forge log lines nor contain a NUL that the
+     * database rejects, then cut to {@link #MAX_ERROR_CHARS}.
+     */
+    public static String storable(String text) {
+        return truncate(LogText.clean(text));
     }
 
     public static String truncate(String text) {

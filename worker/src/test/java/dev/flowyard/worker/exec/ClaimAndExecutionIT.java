@@ -179,7 +179,8 @@ class ClaimAndExecutionIT extends ExecutionIT {
         assertThat(row.get("state")).isEqualTo("READY");
         assertThat(row.get("lease_token")).isNull();
         assertThat(row.get("worker_id")).isNull();
-        assertThat(row.get("attempt")).isEqualTo(1);
+        // A release is not a failure: the claim's attempt is taken back.
+        assertThat(row.get("attempt")).isEqualTo(0);
         assertThat(runState(runId)).isEqualTo("RUNNING");
     }
 

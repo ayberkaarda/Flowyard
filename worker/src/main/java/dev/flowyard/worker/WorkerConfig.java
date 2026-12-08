@@ -8,14 +8,14 @@ import dev.flowyard.worker.exec.TaskRunner;
 import dev.flowyard.worker.exec.TaskStore;
 import dev.flowyard.worker.handler.Handler;
 import dev.flowyard.worker.handler.HandlerRegistry;
-import java.net.http.HttpClient;
-import java.time.Duration;
+import dev.flowyard.worker.handler.builtin.HttpCallProperties;
 import java.util.List;
 import java.util.Random;
 import java.util.random.RandomGenerator;
 import javax.sql.DataSource;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.jdbc.core.simple.JdbcClient;
@@ -23,6 +23,7 @@ import org.springframework.transaction.support.TransactionTemplate;
 
 /** Wires the handler registry and the claim loop. */
 @Configuration(proxyBeanMethods = false)
+@EnableConfigurationProperties(HttpCallProperties.class)
 class WorkerConfig {
 
     private static final Logger log = LoggerFactory.getLogger(WorkerConfig.class);
@@ -63,14 +64,6 @@ class WorkerConfig {
     @Bean
     RandomGenerator taskRandom(WorkerProperties properties) {
         return properties.randomSeed() == null ? new Random() : new Random(properties.randomSeed());
-    }
-
-    @Bean
-    HttpClient taskHttpClient() {
-        return HttpClient.newBuilder()
-                .connectTimeout(Duration.ofSeconds(10))
-                .followRedirects(HttpClient.Redirect.NORMAL)
-                .build();
     }
 
     /** The shared retry policy; its jitter source is separate from {@code taskRandom} so seeding stays useful. */

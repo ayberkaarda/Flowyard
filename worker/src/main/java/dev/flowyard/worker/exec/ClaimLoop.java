@@ -1,7 +1,11 @@
 package dev.flowyard.worker.exec;
 
+import dev.flowyard.common.execution.LogText;
 import java.time.Duration;
 import java.util.List;
+import java.util.Set;
+import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -17,6 +21,10 @@ import org.slf4j.LoggerFactory;
  * {@code pollInterval}, doubling up to {@code maxPollInterval} while the queue stays empty; any claimed task resets
  * the wait. {@link #stop} stops claiming, waits up to {@code shutdownGrace} for in-flight tasks and then interrupts
  * the rest, releasing their leases so another worker can take them.
+ *
+ * <p>A claim call that fails may still have committed. Before claiming again the loop hands back every task leased
+ * to this worker that it is not running ({@link TaskStore#releaseUnknownClaims}), without spending an attempt. A
+ * claim that returns more rows than requested runs only as many as there are free slots and hands the rest back.
  */
 public class ClaimLoop {
 
@@ -34,7 +42,10 @@ public class ClaimLoop {
     private final Semaphore slots;
     private final CountDownLatch stopSignal = new CountDownLatch(1);
     private final ExecutorService executor;
+    /** Tasks this worker is running; anything else leased to it is a claim whose reply was lost. */
+    private final Set<UUID> held = ConcurrentHashMap.newKeySet();
     private volatile boolean abandoning;
+    private boolean unknownClaimsPending;
     private volatile Thread loopThread;
 
     public ClaimLoop(TaskStore store, TaskRunner runner, String workerId, Settings settings) {
@@ -51,9 +62,28 @@ public class ClaimLoop {
         if (loopThread != null) {
             throw new IllegalStateException("claim loop already started");
         }
+        warnIfWorkerIdInUse();
         loopThread = Thread.ofVirtual().name("claim-loop-" + workerId).start(this::loop);
         log.info("Claim loop started for worker {} (concurrency {}, lease {})", workerId, settings.concurrency(),
                 settings.leaseDuration());
+    }
+
+    /**
+     * Worker ids must be unique: a worker hands back every task leased to its id that it is not running (after a
+     * lost claim reply), so two processes sharing an id could hand back each other's live tasks. A live lease under
+     * this id at startup means another process (or a previous one whose leases have not expired yet) uses it.
+     */
+    private void warnIfWorkerIdInUse() {
+        try {
+            long live = store.liveLeases(workerId);
+            if (live > 0) {
+                log.warn("worker id '{}' already holds {} live lease(s): another process may be using the same id. "
+                        + "Worker ids must be unique (FLOWYARD_WORKER_ID); tasks of a previous process with this id "
+                        + "are reclaimed once their leases expire", workerId, live);
+            }
+        } catch (RuntimeException e) {
+            log.debug("Could not check whether worker id {} is in use: {}", workerId, LogText.clean(e.getMessage()));
+        }
     }
 
     public boolean isRunning() {
@@ -65,8 +95,22 @@ public class ClaimLoop {
     }
 
     private void loop() {
+        try {
+            claimUntilStopped();
+        } finally {
+            if (unknownClaimsPending) {
+                releaseUnknownClaims();
+            }
+        }
+    }
+
+    private void claimUntilStopped() {
         long idleMillis = settings.pollInterval().toMillis();
         while (!stopping()) {
+            if (unknownClaimsPending && !releaseUnknownClaims()) {
+                idleMillis = idle(idleMillis);
+                continue;
+            }
             int free;
             try {
                 // Wait for a free slot without interrupts: interrupting JDBC I/O could lose a claimed batch.
@@ -83,19 +127,33 @@ public class ClaimLoop {
                 return;
             }
             List<ClaimedTask> claimed;
+            // The lease runs from the moment the claim is sent: the database may set lease_until any time after.
+            long claimedAt = System.nanoTime();
             try {
                 claimed = store.claim(workerId, free, settings.leaseDuration());
             } catch (RuntimeException e) {
                 slots.release(free);
-                log.warn("Claim failed for worker {}: {}", workerId, e.getMessage());
+                // The claim may have committed although its reply was lost: hand such tasks back before going on.
+                unknownClaimsPending = true;
+                log.warn("Claim failed for worker {}: {}", workerId, LogText.clean(e.getMessage()));
                 idleMillis = idle(idleMillis);
                 continue;
             }
-            slots.release(free - claimed.size());
-            for (ClaimedTask task : claimed) {
-                executor.execute(() -> execute(task));
+            List<ClaimedTask> toRun = claimed;
+            if (claimed.size() > free) {
+                // Never expected (the claim statement is limited), but running them would exceed the concurrency
+                // and releasing a negative number of permits would kill this loop.
+                log.error("Worker {} asked for {} tasks but the claim returned {}; handing the extra ones back",
+                        workerId, free, claimed.size());
+                toRun = claimed.subList(0, free);
+                claimed.subList(free, claimed.size()).forEach(this::releaseExtra);
             }
-            if (claimed.isEmpty()) {
+            slots.release(free - toRun.size());
+            for (ClaimedTask task : toRun) {
+                held.add(task.id());
+                executor.execute(() -> execute(task, claimedAt));
+            }
+            if (toRun.isEmpty()) {
                 idleMillis = idle(idleMillis);
             } else {
                 idleMillis = settings.pollInterval().toMillis();
@@ -103,12 +161,40 @@ public class ClaimLoop {
         }
     }
 
-    private void execute(ClaimedTask task) {
+    private void releaseExtra(ClaimedTask task) {
         try {
-            runner.run(task, () -> abandoning);
+            if (!store.release(task)) {
+                log.warn("Extra task {} ({}) was no longer leased to worker {}", task.id(), task.taskKey(), workerId);
+            }
+        } catch (RuntimeException e) {
+            log.error("Could not hand back extra task {} ({}); it stays RUNNING until its lease expires", task.id(),
+                    task.taskKey(), e);
+        }
+    }
+
+    /** Hands back claims whose reply was lost; {@code false} when that failed and must be tried again. */
+    private boolean releaseUnknownClaims() {
+        try {
+            int released = store.releaseUnknownClaims(workerId, Set.copyOf(held));
+            if (released > 0) {
+                log.warn("Worker {} handed back {} task(s) claimed by a call whose reply was lost", workerId,
+                        released);
+            }
+            unknownClaimsPending = false;
+            return true;
+        } catch (RuntimeException e) {
+            log.warn("Worker {} could not check for lost claims yet: {}", workerId, LogText.clean(e.getMessage()));
+            return false;
+        }
+    }
+
+    private void execute(ClaimedTask task, long claimedAt) {
+        try {
+            runner.run(task, claimedAt, () -> abandoning);
         } catch (RuntimeException e) {
             log.error("Unexpected error while running task {} ({})", task.id(), task.taskKey(), e);
         } finally {
+            held.remove(task.id());
             slots.release();
         }
     }

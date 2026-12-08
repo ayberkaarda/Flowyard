@@ -6,10 +6,13 @@ import dev.flowyard.common.execution.AttemptFailures.Outcome;
 import dev.flowyard.common.execution.ExecutionSql;
 import dev.flowyard.common.execution.FailureKind;
 import java.time.Duration;
+import java.util.Collection;
 import java.util.List;
 import java.util.Random;
+import java.util.UUID;
 import java.util.function.BooleanSupplier;
 import java.util.function.Supplier;
+import java.util.stream.Collectors;
 import org.springframework.dao.TransientDataAccessException;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.transaction.support.TransactionTemplate;
@@ -92,12 +95,52 @@ public class TaskStore {
                 new FailedAttempt(task.runId(), task.id(), task.leaseToken()), kind, error, false)));
     }
 
-    /** Hands the task back as READY without counting a failure (shutdown, out of memory). */
+    /**
+     * Hands the task back as READY without spending an attempt (shutdown, a database outage while recording the
+     * outcome, a claim that came back too late to run).
+     */
     public boolean release(ClaimedTask task) {
         return withRetry(() -> jdbc.sql(ExecutionSql.RELEASE)
                 .param("id", task.id())
                 .param("leaseToken", task.leaseToken())
                 .update() == 1);
+    }
+
+    /**
+     * Hands the task back after its outcome could not be recorded because the database failed: the attempt is
+     * taken back, {@code release_count} goes up and the task waits {@code delay} before it can run again.
+     */
+    public boolean releaseUnrecorded(ClaimedTask task, Duration delay) {
+        return withRetry(() -> jdbc.sql(ExecutionSql.RELEASE_UNRECORDED)
+                .param("id", task.id())
+                .param("leaseToken", task.leaseToken())
+                .param("delayMillis", delay.toMillis())
+                .update() == 1);
+    }
+
+    /** Live leases held under {@code workerId}. */
+    public long liveLeases(String workerId) {
+        return jdbc.sql(ExecutionSql.LIVE_LEASES_OF_WORKER).param("workerId", workerId).query(Long.class).single();
+    }
+
+    /** Hands the task back as READY and keeps the attempt counted: it failed, but the failure could not be stored. */
+    public boolean releaseCounted(ClaimedTask task) {
+        return withRetry(() -> jdbc.sql(ExecutionSql.RELEASE_COUNTED)
+                .param("id", task.id())
+                .param("leaseToken", task.leaseToken())
+                .update() == 1);
+    }
+
+    /**
+     * Hands back every task leased to {@code workerId} that is not in {@code held}: claims that committed although
+     * their reply never reached the worker. Returns the number of tasks handed back.
+     */
+    public int releaseUnknownClaims(String workerId, Collection<UUID> held) {
+        String array = held.stream().map(UUID::toString).collect(Collectors.joining(",", "{", "}"));
+        return jdbc.sql(ExecutionSql.RELEASE_UNKNOWN_CLAIMS)
+                .param("workerId", workerId)
+                .param("held", array)
+                .update();
     }
 
     /**
@@ -110,7 +153,7 @@ public class TaskStore {
                 .param("leaseToken", task.leaseToken())
                 .param("attempt", task.attempt())
                 .param("level", level)
-                .param("message", AttemptFailures.truncate(message))
+                .param("message", AttemptFailures.storable(message))
                 .update() == 1);
     }
 
