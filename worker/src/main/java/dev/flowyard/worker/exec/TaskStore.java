@@ -13,6 +13,9 @@ import java.util.UUID;
 import java.util.function.BooleanSupplier;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.dao.DataAccessResourceFailureException;
 import org.springframework.dao.TransientDataAccessException;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.transaction.support.TransactionTemplate;
@@ -23,6 +26,8 @@ import org.springframework.transaction.support.TransactionTemplate;
  * result means the lease was lost and nothing was written.
  */
 public class TaskStore {
+
+    private static final Logger log = LoggerFactory.getLogger(TaskStore.class);
 
     private static final int WRITE_ATTEMPTS = 3;
 
@@ -61,28 +66,64 @@ public class TaskStore {
     }
 
     /**
-     * Stores the output, promotes children whose parents have all succeeded and finishes the run when every task
-     * succeeded, all in one transaction under the run lock.
+     * Stores the output and promotes the children whose parents have all succeeded, in one transaction that takes
+     * no run lock (ADR 0004): it locks the task's own row and its direct children in ascending id, writes the
+     * fenced success, then promotes in a separate statement whose snapshot postdates the child locks. After the
+     * transaction, the run is finished in its own statement when every task has succeeded
+     * ({@link #finishRunAfterCompletion}); that check is skipped only when this task has children, which cannot
+     * have succeeded yet.
      */
     public boolean succeed(ClaimedTask task, String outputJson) {
-        return withRetry(() -> Boolean.TRUE.equals(tx.execute(status -> {
-            jdbc.sql(ExecutionSql.LOCK_RUN).param("runId", task.runId()).query().listOfRows();
-            int updated = jdbc.sql(ExecutionSql.COMPLETE_SUCCEEDED)
-                    .param("id", task.id())
-                    .param("leaseToken", task.leaseToken())
-                    .param("output", outputJson)
-                    .update();
-            if (updated == 0) {
-                status.setRollbackOnly();
-                return false;
-            }
-            jdbc.sql(ExecutionSql.PROMOTE_CHILDREN)
-                    .param("runId", task.runId())
-                    .param("taskKey", task.taskKey())
-                    .update();
-            jdbc.sql(ExecutionSql.FINISH_RUN_IF_SUCCEEDED).param("runId", task.runId()).update();
-            return true;
-        })));
+        boolean[] hasChildren = {false};
+        boolean succeeded;
+        try {
+            succeeded = withRetry(() -> Boolean.TRUE.equals(tx.execute(status -> {
+                int locked = jdbc.sql(ExecutionSql.LOCK_COMPLETION)
+                        .param("runId", task.runId())
+                        .param("id", task.id())
+                        .param("taskKey", task.taskKey())
+                        .query().listOfRows().size();
+                int updated = jdbc.sql(ExecutionSql.COMPLETE_SUCCEEDED)
+                        .param("id", task.id())
+                        .param("leaseToken", task.leaseToken())
+                        .param("output", outputJson)
+                        .update();
+                if (updated == 0) {
+                    status.setRollbackOnly();
+                    return false;
+                }
+                hasChildren[0] = locked > 1;
+                jdbc.sql(ExecutionSql.PROMOTE_CHILDREN)
+                        .param("runId", task.runId())
+                        .param("taskKey", task.taskKey())
+                        .update();
+                return true;
+            })));
+        } catch (DataAccessResourceFailureException e) {
+            // The database is unreachable: a check now would only wait for it too; the sweep finishes the run.
+            throw e;
+        } catch (RuntimeException e) {
+            // The transaction reached the database and failed; whether an earlier try committed is unknown.
+            finishRunAfterCompletion(task.runId());
+            throw e;
+        }
+        if (!(succeeded && hasChildren[0])) {
+            finishRunAfterCompletion(task.runId());
+        }
+        return succeeded;
+    }
+
+    /**
+     * Marks the run SUCCEEDED when every task has succeeded, in its own autocommit statement issued after the
+     * completion transaction: the completion that commits last sees every other success here. Idempotent; retried
+     * on transient errors and otherwise left to the safety sweep, so it never changes the completion's result.
+     */
+    void finishRunAfterCompletion(UUID runId) {
+        try {
+            withRetry(() -> jdbc.sql(ExecutionSql.FINISH_RUN_IF_SUCCEEDED).param("runId", runId).update() >= 0);
+        } catch (RuntimeException e) {
+            log.warn("Could not check whether run {} finished; the safety sweep will: {}", runId, e.getMessage());
+        }
     }
 
     /**

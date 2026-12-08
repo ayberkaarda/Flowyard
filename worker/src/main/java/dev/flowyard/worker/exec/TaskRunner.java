@@ -72,9 +72,15 @@ public class TaskRunner {
     private final String workerId;
     private final Duration leaseDuration;
     private final Duration heartbeatInterval;
+    private final WorkerTelemetry telemetry;
 
     public TaskRunner(TaskStore store, HandlerRegistry handlers, ObjectMapper mapper, String workerId,
             Duration leaseDuration, Duration heartbeatInterval) {
+        this(store, handlers, mapper, workerId, leaseDuration, heartbeatInterval, WorkerTelemetry.noop());
+    }
+
+    public TaskRunner(TaskStore store, HandlerRegistry handlers, ObjectMapper mapper, String workerId,
+            Duration leaseDuration, Duration heartbeatInterval, WorkerTelemetry telemetry) {
         if (heartbeatInterval.isNegative() || heartbeatInterval.isZero()
                 || heartbeatInterval.multipliedBy(2).compareTo(leaseDuration) >= 0) {
             throw new IllegalArgumentException("heartbeat interval (" + heartbeatInterval
@@ -86,6 +92,11 @@ public class TaskRunner {
         this.workerId = workerId;
         this.leaseDuration = leaseDuration;
         this.heartbeatInterval = heartbeatInterval;
+        this.telemetry = telemetry;
+    }
+
+    WorkerTelemetry telemetry() {
+        return telemetry;
     }
 
     /** Runs a task claimed just now; see {@link #run(ClaimedTask, long, BooleanSupplier)}. */
@@ -105,6 +116,25 @@ public class TaskRunner {
      * handler is interrupted and the task released without spending an attempt.
      */
     public void run(ClaimedTask task, long claimedAt, BooleanSupplier abandoning) {
+        run(task, claimedAt, 0, abandoning);
+    }
+
+    /**
+     * As {@link #run(ClaimedTask, long, BooleanSupplier)}; {@code claimNanos} is how long the claim statement took
+     * (traced as the attempt's claim span, 0 when unknown). The attempt's span and duration end with its outcome.
+     */
+    public void run(ClaimedTask task, long claimedAt, long claimNanos, BooleanSupplier abandoning) {
+        WorkerTelemetry.Attempt attempt = telemetry.start(task, claimedAt, claimNanos);
+        String outcome = WorkerTelemetry.FAILED;
+        try {
+            outcome = execute(task, claimedAt, abandoning);
+        } finally {
+            attempt.end(outcome);
+        }
+    }
+
+    /** Runs the attempt and returns its outcome ({@link WorkerTelemetry} outcome values). */
+    private String execute(ClaimedTask task, long claimedAt, BooleanSupplier abandoning) {
         TaskLogger fenced = fencedLogger(task);
         String startLine = "attempt " + task.attempt() + " started on worker " + workerId;
         FutureTask<Void> startLogged = new FutureTask<>(() -> fenced.info(startLine), null);
@@ -116,9 +146,8 @@ public class TaskRunner {
         Optional<Handler> handler = handlers.find(task.handler());
         if (handler.isEmpty()) {
             awaitQuietly(startLogged);
-            recordFailure(task, FailureKind.HANDLER_ERROR,
+            return recordFailure(task, FailureKind.HANDLER_ERROR,
                     "no handler '" + task.handler() + "' is registered on worker " + workerId);
-            return;
         }
         TaskContext context;
         try {
@@ -126,24 +155,23 @@ public class TaskRunner {
                     task.idempotencyKey(), parse(task.input()), parseParams(task.params()), taskLog);
         } catch (JsonProcessingException e) {
             awaitQuietly(startLogged);
-            recordFailure(task, FailureKind.HANDLER_ERROR, AttemptFailures.describe(e));
-            return;
+            return recordFailure(task, FailureKind.HANDLER_ERROR, AttemptFailures.describe(e));
         }
         if (System.nanoTime() - (claimedAt + giveUpNanos()) >= 0) {
             // The claim is already as old as the lease allows (a stalled thread, a slow claim reply): running the
             // handler now could overlap with another worker once the reaper hands the task on.
             log.warn("Task {} ({}) was claimed {} ms ago; handing it back instead of starting it", task.id(),
                     task.taskKey(), TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - claimedAt));
-            releaseQuietly(task, "claim too old to start");
-            return;
+            return releaseQuietly(task, "claim too old to start");
         }
         Handler h = handler.get();
         FutureTask<JsonNode> work = new FutureTask<>(() -> h.handle(context));
         Thread handlerThread = Thread.ofVirtual().name("handler-" + workerId + "-" + task.taskKey()).start(work);
-        supervise(task, claimedAt, work, handlerThread, taskLog, startLogged, abandoning);
+        String outcome = supervise(task, claimedAt, work, handlerThread, taskLog, startLogged, abandoning);
         if (!abandoning.getAsBoolean()) {
             awaitHandlerExit(task, handlerThread);
         }
+        return outcome;
     }
 
     /** Give the lease up one heartbeat interval before it can expire. */
@@ -162,7 +190,7 @@ public class TaskRunner {
         }
     }
 
-    private void supervise(ClaimedTask task, long claimedAt, FutureTask<JsonNode> work, Thread handlerThread,
+    private String supervise(ClaimedTask task, long claimedAt, FutureTask<JsonNode> work, Thread handlerThread,
             TaskLogger taskLog, FutureTask<Void> startLogged, BooleanSupplier abandoning) {
         // Every clock starts at the claim: the lease the claim wrote, and the attempt, are that old already.
         long start = claimedAt;
@@ -181,13 +209,15 @@ public class TaskRunner {
             if (heartbeat != null && heartbeat.isDone()) {
                 try {
                     if (!heartbeat.get()) {
+                        telemetry.heartbeat("lost");
                         stopHandler(task, handlerThread);
-                        lostLease(task, "running");
-                        return;
+                        return lostLease(task, "running");
                     }
+                    telemetry.heartbeat("ok");
                     // Measured from the start of the call: the lease runs at least that long.
                     lastRenewal = heartbeatStarted;
                 } catch (ExecutionException failure) {
+                    telemetry.heartbeat("error");
                     Throwable cause = failure.getCause() == null ? failure : failure.getCause();
                     log.warn("Heartbeat of task {} ({}) failed: {}", task.id(), task.taskKey(),
                             LogText.clean(cause.getMessage()));
@@ -199,17 +229,15 @@ public class TaskRunner {
             if (now - attemptDeadline >= 0) {
                 stopHandler(task, handlerThread);
                 awaitQuietly(startLogged);
-                recordFailure(task, FailureKind.ATTEMPT_TIMEOUT,
+                return recordFailure(task, FailureKind.ATTEMPT_TIMEOUT,
                         "attempt timed out after " + task.timeoutMillis() + " ms");
-                return;
             }
             if (now - (lastRenewal + giveUpNanos) >= 0) {
                 // Time-based, whether or not a heartbeat call ever returns (a hung connection cannot stall this).
                 log.warn("Task {} ({}): lease not renewed for {} ms; giving it up before it expires", task.id(),
                         task.taskKey(), TimeUnit.NANOSECONDS.toMillis(now - lastRenewal));
                 stopHandler(task, handlerThread);
-                lostLease(task, "running");
-                return;
+                return lostLease(task, "running");
             }
             if (heartbeat == null && now - nextHeartbeat >= 0) {
                 heartbeatStarted = now;
@@ -224,8 +252,7 @@ public class TaskRunner {
                 JsonNode output = work.get(wait, TimeUnit.NANOSECONDS);
                 // Outcome lines follow the start line in the task log.
                 awaitQuietly(startLogged);
-                recordSuccess(task, output, taskLog);
-                return;
+                return recordSuccess(task, output, taskLog);
             } catch (TimeoutException e) {
                 // Loop: check the heartbeat, the deadlines and start the next heartbeat when due.
             } catch (ExecutionException e) {
@@ -238,16 +265,14 @@ public class TaskRunner {
                     throw fatal;
                 }
                 // Includes StackOverflowError and other errors raised by handler code: a failed attempt.
-                recordFailure(task, FailureKind.HANDLER_ERROR, AttemptFailures.describe(cause));
-                return;
+                return recordFailure(task, FailureKind.HANDLER_ERROR, AttemptFailures.describe(cause));
             } catch (InterruptedException e) {
                 // Shutdown gave up waiting for this task.
                 stopHandler(task, handlerThread);
                 Thread.interrupted();
                 log.warn("Releasing task {} ({}) on shutdown{}", task.id(), task.taskKey(),
                         abandoning.getAsBoolean() ? "" : " (interrupted)");
-                releaseQuietly(task, "shutdown");
-                return;
+                return releaseQuietly(task, "shutdown");
             }
         }
     }
@@ -275,43 +300,42 @@ public class TaskRunner {
         }
     }
 
-    private void recordSuccess(ClaimedTask task, JsonNode output, TaskLogger taskLog) {
+    private String recordSuccess(ClaimedTask task, JsonNode output, TaskLogger taskLog) {
         String outputJson;
         try {
             outputJson = output == null || output.isNull() || output.isMissingNode()
                     ? null : mapper.writeValueAsString(output);
         } catch (JsonProcessingException e) {
-            recordFailure(task, FailureKind.HANDLER_ERROR, AttemptFailures.describe(e));
-            return;
+            return recordFailure(task, FailureKind.HANDLER_ERROR, AttemptFailures.describe(e));
         }
         if (outputJson != null && containsNul(output)) {
-            recordFailure(task, FailureKind.HANDLER_ERROR, "output could not be stored: it contains a NUL character "
-                    + "(U+0000), which the database cannot store; encode binary data (for example as base64)");
-            return;
+            return recordFailure(task, FailureKind.HANDLER_ERROR, "output could not be stored: it contains a NUL "
+                    + "character (U+0000), which the database cannot store; encode binary data (for example as "
+                    + "base64)");
         }
         try {
-            if (store.succeed(task, outputJson)) {
+            String json = outputJson;
+            if (telemetry.db("complete", () -> store.succeed(task, json))) {
                 taskLog.info("attempt " + task.attempt() + " succeeded");
-            } else {
-                lostLease(task, "success");
+                return WorkerTelemetry.SUCCEEDED;
             }
+            return lostLease(task, "success");
         } catch (TransientDataAccessException | DataAccessResourceFailureException e) {
             log.error("Could not record success of task {} ({})", task.id(), task.taskKey(), e);
             if (task.releases() >= MAX_UNRECORDED_RELEASES) {
                 // Handed back often enough: a write that keeps failing must not re-run the task without bound.
-                recordFailure(task, FailureKind.HANDLER_ERROR, "outcome could not be recorded after "
+                return recordFailure(task, FailureKind.HANDLER_ERROR, "outcome could not be recorded after "
                         + (task.releases() + 1) + " executions: " + AttemptFailures.describe(rootCause(e)));
-                return;
             }
             // The database is failing, not the outcome at fault: hand the task back without spending an attempt,
             // after a growing delay.
-            releaseUnrecordedQuietly(task, unrecordedReleaseDelay(task.releases()));
+            return releaseUnrecordedQuietly(task, unrecordedReleaseDelay(task.releases()));
         } catch (RuntimeException e) {
             // The database rejects this outcome; releasing would only run the task again and again with the same
             // result. It is a failed attempt under the retry policy.
             log.warn("Output of task {} ({}) was rejected by the database: {}", task.id(), task.taskKey(),
                     LogText.clean(AttemptFailures.describe(e)));
-            recordFailure(task, FailureKind.HANDLER_ERROR,
+            return recordFailure(task, FailureKind.HANDLER_ERROR,
                     "output could not be stored: " + AttemptFailures.describe(rootCause(e)));
         }
     }
@@ -352,24 +376,29 @@ public class TaskRunner {
         return false;
     }
 
-    private void recordFailure(ClaimedTask task, FailureKind kind, String error) {
+    private String recordFailure(ClaimedTask task, FailureKind kind, String error) {
         // Clear a pending interrupt so the database writes below are not aborted.
         Thread.interrupted();
         String text = LogText.clean(error);
+        String failed = kind == FailureKind.ATTEMPT_TIMEOUT ? WorkerTelemetry.TIMEOUT : WorkerTelemetry.FAILED;
         try {
-            Outcome outcome = store.fail(task, kind, error);
+            Outcome outcome = telemetry.db("complete", () -> store.fail(task, kind, error));
             switch (outcome.result()) {
                 case RETRY_SCHEDULED -> log.info("Task {} ({}) attempt {}/{} failed ({}): {}; retry in {} ms",
                         task.id(), task.taskKey(), outcome.attempt(), outcome.maxAttempts(), kind, text,
                         outcome.delayMillis());
                 case DEAD -> log.warn("Task {} ({}) attempt {}/{} failed ({}): {}; moved to the dead-letter queue",
                         task.id(), task.taskKey(), outcome.attempt(), outcome.maxAttempts(), kind, text);
-                case LEASE_LOST -> lostLease(task, "failure");
+                case LEASE_LOST -> {
+                    return lostLease(task, "failure");
+                }
             }
+            return failed;
         } catch (RuntimeException e) {
             log.error("Could not record failure of task {} ({}): {}", task.id(), task.taskKey(), text, e);
             // The attempt did fail: it stays counted.
             releaseQuietly(task, "failure could not be recorded", true);
+            return failed;
         }
     }
 
@@ -388,43 +417,45 @@ public class TaskRunner {
         return Duration.ofMillis(Backoff.ceilingMillis(releases + 1, 250, 30_000));
     }
 
-    private void releaseUnrecordedQuietly(ClaimedTask task, Duration delay) {
+    private String releaseUnrecordedQuietly(ClaimedTask task, Duration delay) {
         Thread.interrupted();
         try {
             if (store.releaseUnrecorded(task, delay)) {
                 log.warn("Released task {} ({}, attempt {}) back to READY in {} ms: success could not be recorded "
                         + "(release {} of {})", task.id(), task.taskKey(), task.attempt(), delay.toMillis(),
                         task.releases() + 1, MAX_UNRECORDED_RELEASES);
-            } else {
-                lostLease(task, "release");
+                return WorkerTelemetry.RELEASED;
             }
+            return lostLease(task, "release");
         } catch (RuntimeException e) {
             log.error("Could not release task {} ({}); it stays RUNNING until its lease expires", task.id(),
                     task.taskKey(), e);
+            return WorkerTelemetry.RELEASED;
         }
     }
 
     /** Fenced release that never throws and takes the attempt back; see {@link #releaseQuietly(ClaimedTask, String, boolean)}. */
-    private void releaseQuietly(ClaimedTask task, String reason) {
-        releaseQuietly(task, reason, false);
+    private String releaseQuietly(ClaimedTask task, String reason) {
+        return releaseQuietly(task, reason, false);
     }
 
     /**
      * Fenced release that never throws; logs when the task stays RUNNING until its lease expires. With
      * {@code counted} the attempt keeps counting (it failed); otherwise it is taken back.
      */
-    private void releaseQuietly(ClaimedTask task, String reason, boolean counted) {
+    private String releaseQuietly(ClaimedTask task, String reason, boolean counted) {
         Thread.interrupted();
         try {
             if (counted ? store.releaseCounted(task) : store.release(task)) {
                 log.warn("Released task {} ({}, attempt {}) back to READY: {}", task.id(), task.taskKey(),
                         task.attempt(), reason);
-            } else {
-                lostLease(task, "release");
+                return WorkerTelemetry.RELEASED;
             }
+            return lostLease(task, "release");
         } catch (RuntimeException e) {
             log.error("Could not release task {} ({}); it stays RUNNING until its lease expires", task.id(),
                     task.taskKey(), e);
+            return WorkerTelemetry.RELEASED;
         }
     }
 
@@ -446,14 +477,16 @@ public class TaskRunner {
         };
     }
 
-    private void lostLease(ClaimedTask task, String outcome) {
+    /** Logs a lost lease and returns the outcome: {@code cancelled} when the run was cancelled, else {@code lost_lease}. */
+    private String lostLease(ClaimedTask task, String outcome) {
         if (cancelled(task)) {
             log.info("Task {} ({}, attempt {}) was cancelled; discarding {} result", task.id(), task.taskKey(),
                     task.attempt(), outcome);
-            return;
+            return WorkerTelemetry.CANCELLED;
         }
         log.warn("Lease lost for task {} ({}, attempt {}); discarding {} result", task.id(), task.taskKey(),
                 task.attempt(), outcome);
+        return WorkerTelemetry.LOST_LEASE;
     }
 
     /** Whether the fenced write failed because the run was cancelled (best effort: false when unknown). */

@@ -6,7 +6,8 @@ import java.util.UUID;
 import org.springframework.jdbc.core.simple.JdbcClient;
 
 /**
- * Manual requeue of a dead-lettered task. In one transaction under the run lock: the task restarts with
+ * Manual requeue of a dead-lettered task. In one transaction under the run lock, then the locks of every task of
+ * the run that has not succeeded (ascending id, {@link ExecutionSql#LOCK_OPEN_TASKS}): the task restarts with
  * {@code attempt = 0} as {@code READY} now, its dead-letter row is removed, its {@code UPSTREAM_FAILED}
  * descendants become {@code PENDING} again (unless another failed task still blocks them) and the run is
  * re-opened ({@code RUNNING}) when no other task of it is {@code DEAD}.
@@ -46,6 +47,8 @@ public final class DeadLetters {
         }
         UUID runId = (UUID) task.getFirst().get("run_id");
         jdbc.sql(ExecutionSql.LOCK_RUN).param("runId", runId).query().listOfRows();
+        // Task rows second, all open ones in ascending id: the requeue changes several of them.
+        jdbc.sql(ExecutionSql.LOCK_OPEN_TASKS).param("runId", runId).query().listOfRows();
         String runState = runState(runId);
         if ("CANCELLED".equals(runState)) {
             return new Requeue(Status.RUN_CANCELLED, runId, runState, null, null);

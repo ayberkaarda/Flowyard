@@ -1,0 +1,20 @@
+# Override for scripts/bench.sh, used with compose project "fybench" next to docker-compose.yml:
+#   docker compose -p fybench -f docker-compose.yml -f scripts/bench/compose.bench.yml up -d postgres api worker
+# Non-default host port, so the benchmark can run beside a default stack. The web service is not started.
+services:
+  postgres:
+    # Up to 16 workers x a pool of 17 connections, plus the API.
+    command: ["postgres", "-c", "max_connections=400"]
+
+  api:
+    ports: !override
+      - "127.0.0.1:${FYBENCH_API_PORT:-18080}:8080"
+
+  worker:
+    # A killed worker must stay dead: restarted with the same container (hostname and pid 1, so the same worker
+    # id) it would hand its tasks back at once and the recovery test would not measure the lease reaper.
+    restart: "no"
+    environment:
+      FLOWYARD_WORKER_CONCURRENCY: "${FYBENCH_WORKER_CONCURRENCY:-8}"
+      # The worker needs 2 x concurrency + 1 connections; keep 16 workers within max_connections.
+      FLOWYARD_DB_POOL_SIZE: "${FYBENCH_DB_POOL_SIZE:-17}"

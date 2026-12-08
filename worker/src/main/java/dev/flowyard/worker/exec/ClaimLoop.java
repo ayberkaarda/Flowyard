@@ -47,6 +47,7 @@ public class ClaimLoop {
     private volatile boolean abandoning;
     private boolean unknownClaimsPending;
     private volatile Thread loopThread;
+    private final WorkerTelemetry telemetry;
 
     public ClaimLoop(TaskStore store, TaskRunner runner, String workerId, Settings settings) {
         this.store = store;
@@ -56,6 +57,8 @@ public class ClaimLoop {
         this.slots = new Semaphore(settings.concurrency());
         this.executor = Executors.newThreadPerTaskExecutor(Thread.ofVirtual().name("task-" + workerId + "-", 0)
                 .factory());
+        this.telemetry = runner.telemetry();
+        telemetry.bindBusySlots(held::size);
     }
 
     public synchronized void start() {
@@ -139,6 +142,8 @@ public class ClaimLoop {
                 idleMillis = idle(idleMillis);
                 continue;
             }
+            long claimNanos = System.nanoTime() - claimedAt;
+            telemetry.claimed(claimNanos, claimed.size());
             List<ClaimedTask> toRun = claimed;
             if (claimed.size() > free) {
                 // Never expected (the claim statement is limited), but running them would exceed the concurrency
@@ -151,7 +156,7 @@ public class ClaimLoop {
             slots.release(free - toRun.size());
             for (ClaimedTask task : toRun) {
                 held.add(task.id());
-                executor.execute(() -> execute(task, claimedAt));
+                executor.execute(() -> execute(task, claimedAt, claimNanos));
             }
             if (toRun.isEmpty()) {
                 idleMillis = idle(idleMillis);
@@ -188,9 +193,9 @@ public class ClaimLoop {
         }
     }
 
-    private void execute(ClaimedTask task, long claimedAt) {
+    private void execute(ClaimedTask task, long claimedAt, long claimNanos) {
         try {
-            runner.run(task, claimedAt, () -> abandoning);
+            runner.run(task, claimedAt, claimNanos, () -> abandoning);
         } catch (RuntimeException e) {
             log.error("Unexpected error while running task {} ({})", task.id(), task.taskKey(), e);
         } finally {

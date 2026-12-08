@@ -20,11 +20,19 @@ server:
   port: ${PORT:8080}
   shutdown: graceful
 
+# Observability (docs/observability.md). The application port's actuator serves health and info only; the
+# Prometheus scrape is served on the management port, which has no authentication and must stay inside the
+# deployment's private network (never published on the host). A negative port disables it.
 management:
   endpoints:
     web:
       exposure:
         include: health,info
+  metrics:
+    distribution:
+      percentiles-histogram:
+        http.server.requests: true
+  # Trace export: on only when OTEL_EXPORTER_OTLP_ENDPOINT is set (see TracingEnvironment); off it is a no-op.
   endpoint:
     health:
       probes:
@@ -37,6 +45,14 @@ management:
 # Safety sweep re-applying child promotion and run completion, and the lease reaper that reclaims tasks of
 # workers that stopped heartbeating. Both run in this (single) API instance.
 flowyard:
+  management:
+    port: ${FLOWYARD_MANAGEMENT_PORT:9464}
+  # Gauges read from the database (tasks and runs by state, dead letters) are refreshed on these intervals, not on
+  # every scrape: active states and dead letters on refresh-interval (index-backed), terminal states (whose counts
+  # grow with the history) on terminal-refresh-interval (docs/observability.md#metrics).
+  metrics:
+    refresh-interval: ${FLOWYARD_METRICS_REFRESH_INTERVAL:5s}
+    terminal-refresh-interval: ${FLOWYARD_METRICS_TERMINAL_REFRESH_INTERVAL:60s}
   # Operator authentication (docs/api.md#authentication). The API refuses to start without a token of at least 24
   # characters unless FLOWYARD_ALLOW_ANONYMOUS=true is set (and no token is), which opens every route.
   security:

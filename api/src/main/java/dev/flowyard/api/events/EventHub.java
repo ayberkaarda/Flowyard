@@ -52,6 +52,11 @@ public class EventHub implements SmartLifecycle {
         return subscriptions.size();
     }
 
+    /** Events published since start (metrics). */
+    public long publishedCount() {
+        return sequence.get();
+    }
+
     /**
      * Hands an event to every matching subscriber without blocking. A subscriber whose queue is full is dropped:
      * its stream ends and the client reconnects (and should reload the state it shows).

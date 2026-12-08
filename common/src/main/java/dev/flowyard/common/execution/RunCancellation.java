@@ -17,6 +17,10 @@ import org.springframework.jdbc.core.simple.JdbcClient;
  * <p>A claim racing with the cancel cannot slip through: the claim locks the task row and the cancel waits for it,
  * then re-reads the row (now {@code RUNNING}) and cancels it too. Tasks that already finished keep their state.
  *
+ * <p>A run whose tasks have all succeeded but whose worker has not yet run the post-commit finish check (ADR 0004)
+ * is finished as {@code SUCCEEDED} by the cancel itself, which then reports {@link Status#ALREADY_FINISHED}: a
+ * cancelled run always has at least one task that did not succeed.
+ *
  * <p>{@link #cancel} must run inside a transaction.
  */
 public final class RunCancellation {
@@ -68,6 +72,11 @@ public final class RunCancellation {
         }
         List<Map<String, Object>> unfinished = jdbc.sql(LOCK_UNFINISHED_TASKS).param("runId", runId)
                 .query().listOfRows();
+        // Every unfinished task is locked now, so none can still succeed. A run whose last task committed its
+        // success before the worker's post-commit finish check ran is finished here instead of cancelled.
+        if (jdbc.sql(ExecutionSql.FINISH_RUN_IF_SUCCEEDED).param("runId", runId).update() > 0) {
+            return new Result(Status.ALREADY_FINISHED, "SUCCEEDED", 0);
+        }
         int cancelled = jdbc.sql(CANCEL_TASKS).param("runId", runId).update();
         for (Map<String, Object> task : unfinished) {
             if ("RUNNING".equals(task.get("state"))) {

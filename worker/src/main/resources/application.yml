@@ -21,6 +21,8 @@ spring:
     timeout-per-shutdown-phase: 45s
 
 flowyard:
+  management:
+    port: ${FLOWYARD_MANAGEMENT_PORT:9465}
   worker:
     id: ${FLOWYARD_WORKER_ID:}
     concurrency: ${FLOWYARD_WORKER_CONCURRENCY:8}
@@ -40,11 +42,19 @@ server:
   port: ${PORT:8081}
   shutdown: graceful
 
+# Observability (docs/observability.md). The application port's actuator serves health and info only; the
+# Prometheus scrape is served on the management port, which has no authentication and must stay inside the
+# deployment's private network (never published on the host). A negative port disables it.
 management:
   endpoints:
     web:
       exposure:
         include: health,info
+  metrics:
+    distribution:
+      percentiles-histogram:
+        http.server.requests: true
+  # Trace export: on only when OTEL_EXPORTER_OTLP_ENDPOINT is set (see TracingEnvironment); off it is a no-op.
   endpoint:
     health:
       probes:

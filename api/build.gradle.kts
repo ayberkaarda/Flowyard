@@ -19,11 +19,16 @@ dependencies {
     implementation("org.flywaydb:flyway-database-postgresql")
     // The event listener uses the driver's LISTEN/NOTIFY API (PGConnection).
     implementation("org.postgresql:postgresql")
+    // Metrics scraped by Prometheus on the management port; traces through Micrometer Tracing to OTLP.
+    implementation("io.micrometer:micrometer-registry-prometheus")
+    implementation("io.micrometer:micrometer-tracing-bridge-otel")
+    implementation("io.opentelemetry:opentelemetry-exporter-otlp")
 
     testImplementation("org.springframework.boot:spring-boot-starter-test")
     testImplementation("org.springframework.boot:spring-boot-testcontainers")
     testImplementation("org.testcontainers:junit-jupiter")
     testImplementation("org.testcontainers:postgresql")
+    testImplementation("io.opentelemetry:opentelemetry-sdk-testing")
     // In-process claim loops for end-to-end tests: the worker's classes only (its application.yml stays out).
     testImplementation(workerClasses)
     testRuntimeOnly("org.junit.platform:junit-platform-launcher")

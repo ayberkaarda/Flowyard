@@ -5,6 +5,7 @@ import dev.flowyard.api.run.RunRepository.EdgeRow;
 import dev.flowyard.api.run.RunRepository.NewTask;
 import dev.flowyard.api.run.RunRepository.RunRow;
 import dev.flowyard.api.run.RunRepository.RunSummaryRow;
+import dev.flowyard.api.observability.Tracing;
 import dev.flowyard.api.run.RunRepository.TaskRow;
 import dev.flowyard.api.web.BadRequestException;
 import dev.flowyard.api.web.ConflictException;
@@ -82,7 +83,8 @@ public class RunService {
                     json.write(task.input()), task.backoffMillis(), task.maxBackoffMillis(), task.timeoutMillis()));
             task.dependencies().forEach(parent -> edges.add(new EdgeRow(parent, task.key())));
         }
-        runs.insertTasks(runId, tasks);
+        // Workers continue the trace of this request: their task spans are children of the current span.
+        runs.insertTasks(runId, tasks, Tracing.currentTraceParent());
         runs.insertEdges(runId, edges);
         return runId;
     }

@@ -107,7 +107,13 @@ abstract class ExecutionIT {
 
     ClaimLoop startWorker(String workerId, ClaimLoop.Settings settings, Duration heartbeat,
             HandlerRegistry registry, TaskStore store) {
-        TaskRunner runner = new TaskRunner(store, registry, mapper, workerId, settings.leaseDuration(), heartbeat);
+        return startWorker(workerId, settings, heartbeat, registry, store, WorkerTelemetry.noop());
+    }
+
+    ClaimLoop startWorker(String workerId, ClaimLoop.Settings settings, Duration heartbeat,
+            HandlerRegistry registry, TaskStore store, WorkerTelemetry telemetry) {
+        TaskRunner runner = new TaskRunner(store, registry, mapper, workerId, settings.leaseDuration(), heartbeat,
+                telemetry);
         ClaimLoop loop = new ClaimLoop(store, runner, workerId, settings);
         loops.add(loop);
         loop.start();

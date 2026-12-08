@@ -13,8 +13,8 @@ import org.springframework.transaction.support.TransactionTemplate;
  * the same {@link AttemptFailures} policy as a handler failure: retry after backoff, or dead-letter when no
  * attempts are left.
  *
- * <p>Candidates are read without locks; each is then handled in its own transaction that re-checks, under the run
- * and task row locks, that the lease is still the one observed and still expired. A worker whose heartbeat lands
+ * <p>Candidates are read without locks; each is then handled in its own transaction that re-checks, under the task
+ * row lock (and the run lock on the last attempt), that the lease is still the one observed and still expired. A worker whose heartbeat lands
  * first keeps its task; one that heartbeats after the reaper finds its token gone and abandons the attempt.
  */
 public final class LeaseReaper {

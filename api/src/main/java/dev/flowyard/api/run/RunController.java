@@ -1,6 +1,7 @@
 package dev.flowyard.api.run;
 
 import com.fasterxml.jackson.databind.JsonNode;
+import dev.flowyard.api.observability.Tracing;
 import dev.flowyard.api.run.RunRepository.EdgeRow;
 import dev.flowyard.api.run.RunRepository.RunRow;
 import dev.flowyard.api.run.RunRepository.RunSummaryRow;
@@ -61,17 +62,21 @@ class RunController {
 
     private final RunService service;
     private final JsonSupport json;
+    private final Tracing tracing;
 
-    RunController(RunService service, JsonSupport json) {
+    RunController(RunService service, JsonSupport json, Tracing tracing) {
         this.service = service;
         this.json = json;
+        this.tracing = tracing;
     }
 
     @PostMapping("/workflows/{name}/runs")
     ResponseEntity<RunResponse> create(@PathVariable String name,
             @RequestBody(required = false) CreateRunRequest request) {
         CreateRunRequest body = request == null ? new CreateRunRequest(null, null) : request;
-        UUID id = service.create(name, body.version(), body.params());
+        // The span covers the whole transaction, commit included; its context is stored with every task.
+        UUID id = tracing.inSpan("run create", Map.of("flowyard.workflow.name", name),
+                () -> service.create(name, body.version(), body.params()));
         URI location = UriComponentsBuilder.fromPath("/runs/{id}").buildAndExpand(id).toUri();
         return ResponseEntity.created(location).body(toResponse(service.get(id)));
     }
