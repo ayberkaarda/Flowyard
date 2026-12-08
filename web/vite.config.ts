@@ -21,6 +21,8 @@ export default defineConfig({
     environment: 'jsdom',
     globals: true,
     setupFiles: ['./src/test/setup.ts'],
+    // Playwright specs in e2e/ run against a live stack with `pnpm e2e`, not here.
+    include: ['src/**/*.test.{ts,tsx}'],
     // Raw CSS is read by the palette contrast test.
     css: { include: [/tokens\.css/] },
   },
