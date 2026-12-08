@@ -1,0 +1,114 @@
+package dev.flowyard.api.run;
+
+import com.fasterxml.jackson.databind.JsonNode;
+import dev.flowyard.api.run.RunRepository.EdgeRow;
+import dev.flowyard.api.run.RunRepository.RunRow;
+import dev.flowyard.api.run.RunRepository.RunSummaryRow;
+import dev.flowyard.api.run.RunRepository.TaskRow;
+import dev.flowyard.api.web.BadRequestException;
+import dev.flowyard.api.web.JsonSupport;
+import java.net.URI;
+import java.time.OffsetDateTime;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.UUID;
+import org.springframework.http.ResponseEntity;
+import org.springframework.web.bind.annotation.GetMapping;
+import org.springframework.web.bind.annotation.PathVariable;
+import org.springframework.web.bind.annotation.PostMapping;
+import org.springframework.web.bind.annotation.RequestBody;
+import org.springframework.web.bind.annotation.RequestParam;
+import org.springframework.web.bind.annotation.RestController;
+import org.springframework.web.util.UriComponentsBuilder;
+
+@RestController
+class RunController {
+
+    static final int MAX_PAGE_SIZE = 100;
+
+    /** Optional body of {@code POST /workflows/{name}/runs}. */
+    record CreateRunRequest(JsonNode params, Integer version) {
+    }
+
+    record WorkflowRef(UUID id, String name, int version) {
+    }
+
+    record TaskResponse(UUID id, String key, String handler, String state, int attempt, int maxAttempts,
+            OffsetDateTime availableAt, OffsetDateTime leaseUntil, String workerId, String idempotencyKey,
+            JsonNode input, JsonNode output, String error, OffsetDateTime updatedAt) {
+    }
+
+    record EdgeResponse(String parent, String child) {
+    }
+
+    record RunResponse(UUID id, WorkflowRef workflow, String state, JsonNode params, OffsetDateTime createdAt,
+            OffsetDateTime finishedAt, Map<String, Integer> taskCounts, List<TaskResponse> tasks,
+            List<EdgeResponse> edges) {
+    }
+
+    record RunSummary(UUID id, String workflowName, int workflowVersion, String state, OffsetDateTime createdAt,
+            OffsetDateTime finishedAt, JsonNode taskCounts) {
+    }
+
+    record RunListResponse(List<RunSummary> items, int page, int size, long total) {
+    }
+
+    private final RunService service;
+    private final JsonSupport json;
+
+    RunController(RunService service, JsonSupport json) {
+        this.service = service;
+        this.json = json;
+    }
+
+    @PostMapping("/workflows/{name}/runs")
+    ResponseEntity<RunResponse> create(@PathVariable String name,
+            @RequestBody(required = false) CreateRunRequest request) {
+        CreateRunRequest body = request == null ? new CreateRunRequest(null, null) : request;
+        UUID id = service.create(name, body.version(), body.params());
+        URI location = UriComponentsBuilder.fromPath("/runs/{id}").buildAndExpand(id).toUri();
+        return ResponseEntity.created(location).body(toResponse(service.get(id)));
+    }
+
+    @GetMapping("/runs/{id}")
+    RunResponse get(@PathVariable UUID id) {
+        return toResponse(service.get(id));
+    }
+
+    @GetMapping("/runs")
+    RunListResponse list(@RequestParam(defaultValue = "0") int page, @RequestParam(defaultValue = "20") int size,
+            @RequestParam(required = false) String workflow) {
+        if (page < 0 || size < 1 || size > MAX_PAGE_SIZE) {
+            throw new BadRequestException("page must be >= 0 and size between 1 and " + MAX_PAGE_SIZE);
+        }
+        RunService.RunPage result = service.list(workflow, page, size);
+        return new RunListResponse(result.items().stream().map(this::toSummary).toList(),
+                result.page(), result.size(), result.total());
+    }
+
+    private RunSummary toSummary(RunSummaryRow row) {
+        JsonNode counts = row.taskCounts() == null ? json.tree("{}") : json.tree(row.taskCounts());
+        return new RunSummary(row.id(), row.workflowName(), row.workflowVersion(), row.state(), row.createdAt(),
+                row.finishedAt(), counts);
+    }
+
+    private RunResponse toResponse(RunService.RunGraph graph) {
+        RunRow run = graph.run();
+        Map<String, Integer> counts = new LinkedHashMap<>();
+        List<TaskResponse> tasks = graph.tasks().stream().map(this::toTask).toList();
+        tasks.forEach(t -> counts.merge(t.state(), 1, Integer::sum));
+        List<EdgeResponse> edges = graph.edges().stream()
+                .map((EdgeRow e) -> new EdgeResponse(e.parentKey(), e.childKey()))
+                .toList();
+        return new RunResponse(run.id(), new WorkflowRef(run.workflowDefId(), run.workflowName(),
+                run.workflowVersion()), run.state(), json.tree(run.params()), run.createdAt(), run.finishedAt(),
+                counts, tasks, edges);
+    }
+
+    private TaskResponse toTask(TaskRow t) {
+        return new TaskResponse(t.id(), t.taskKey(), t.handler(), t.state(), t.attempt(), t.maxAttempts(),
+                t.availableAt(), t.leaseUntil(), t.workerId(), t.idempotencyKey(), json.tree(t.input()),
+                json.tree(t.output()), t.error(), t.updatedAt());
+    }
+}
