@@ -46,6 +46,23 @@ export interface RunStateChanged {
   ts: string;
 }
 
+/** A fan-out was materialised: its children exist now, all READY at attempt 0. Sent once per fan-out. */
+export interface RunGraphExtended {
+  type: 'run.graph_extended';
+  runId: string;
+  /** The fan-out key. */
+  fanOut: string;
+  /** The task whose output held the items. */
+  source: string;
+  joins: string[];
+  count: number;
+  handler: string;
+  maxAttempts: number;
+  /** The new tasks in index order. Edges are implied: source -> task, task -> each join. */
+  tasks: { id: string; key: string; index: number; idempotencyKey: string | null }[];
+  ts: string;
+}
+
 export type ChaosKind = 'worker.kill' | 'database.stall';
 
 /** A chaos action the API carried out. It belongs to no run: the stream sends it to every listener. */
@@ -60,7 +77,7 @@ export interface ChaosInjected {
   ts: string;
 }
 
-export type FlowEvent = TaskStateChanged | TaskLeaseRenewed | TaskLog | RunStateChanged | ChaosInjected;
+export type FlowEvent = TaskStateChanged | TaskLeaseRenewed | TaskLog | RunStateChanged | RunGraphExtended | ChaosInjected;
 
 export const EVENT_NAMES = [
   'task.state_changed',
@@ -68,6 +85,7 @@ export const EVENT_NAMES = [
   'task.log',
   'run.state_changed',
   'run.finished',
+  'run.graph_extended',
   'chaos.injected',
 ] as const;
 
@@ -136,6 +154,23 @@ export function parseEvent(name: string, data: string): FlowEvent | null {
         level: s(o.level).toUpperCase() || 'INFO',
         message: s(o.message),
       };
+    case 'run.graph_extended': {
+      const fanOut = s(o.fanOut);
+      const source = s(o.source);
+      if (!fanOut || !source || !Array.isArray(o.tasks)) return null;
+      const tasks: RunGraphExtended['tasks'] = [];
+      for (const raw of o.tasks) {
+        const t = obj(raw);
+        const index = t.index;
+        if (!s(t.id) || !s(t.key) || typeof index !== 'number' || !Number.isInteger(index) || index < 0) return null;
+        tasks.push({ id: s(t.id), key: s(t.key), index, idempotencyKey: sn(t.idempotencyKey) });
+      }
+      tasks.sort((a, b) => a.index - b.index);
+      const joins = Array.isArray(o.joins) ? o.joins.filter((j): j is string => typeof j === 'string' && j !== '') : [];
+      const count = typeof o.count === 'number' && Number.isInteger(o.count) && o.count >= 0 ? o.count : tasks.length;
+      const maxAttempts = typeof o.maxAttempts === 'number' && o.maxAttempts > 0 ? o.maxAttempts : 1;
+      return { type: name, runId, fanOut, source, joins, count, handler: s(o.handler), maxAttempts, tasks, ts: s(o.ts) };
+    }
     case 'run.state_changed':
     case 'run.finished':
       if (!s(o.state)) return null;

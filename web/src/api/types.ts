@@ -25,11 +25,36 @@ export interface RunTask {
   finishedAt: string | null;
   /** Client-side: when the current lease was taken or last renewed (from the event stream). */
   leaseRenewedAt: string | null;
+  /** A materialised child of a fan-out: its fan-out key and item index. Null for a task of the definition. */
+  fanOut: TaskFanOut | null;
+}
+
+export interface TaskFanOut {
+  key: string;
+  index: number;
 }
 
 export interface RunEdge {
   parent: string;
   child: string;
+  /** The fan-out key on a structural edge (source -> join). Such an edge is never drawn. */
+  fanOut: string | null;
+}
+
+/** One fan-out template of the run's definition and whether its source has expanded it yet. */
+export interface RunFanOut {
+  key: string;
+  /** Key of the task whose output holds the items. */
+  from: string;
+  path: string;
+  handler: string;
+  maxAttempts: number;
+  maxItems: number;
+  /** Keys of the tasks that depend on the fan-out. */
+  joins: string[];
+  expanded: boolean;
+  /** Number of children once expanded, else null. */
+  count: number | null;
 }
 
 export interface RunDetail {
@@ -42,6 +67,7 @@ export interface RunDetail {
   taskCounts: Record<string, number>;
   tasks: RunTask[];
   edges: RunEdge[];
+  fanOuts: RunFanOut[];
 }
 
 export interface RunSummary {
@@ -75,10 +101,17 @@ export interface WorkflowDetail {
   versions: { id: string; version: number; createdAt: string }[];
 }
 
+export interface FanOutDefinition {
+  from: string;
+  path?: string;
+  maxItems?: number;
+}
+
 export interface WorkflowTaskDefinition {
   key: string;
   handler: string;
   dependsOn?: string[];
+  fanOut?: FanOutDefinition;
   input?: unknown;
   maxAttempts?: number;
   idempotencyKey?: string;
