@@ -28,6 +28,9 @@ services:
       # Lease reaper and safety sweep (see docs/execution-model.md).
       FLOWYARD_SCHEDULER_REAPER_INTERVAL: "5s"
       FLOWYARD_SCHEDULER_SWEEP_INTERVAL: "5s"
+      # Live event stream (GET /events, see docs/api.md).
+      FLOWYARD_EVENTS_KEEPALIVE: "15s"
+      FLOWYARD_EVENTS_QUEUE_CAPACITY: "1024"
     ports:
       - "8080:8080"
     depends_on:
