@@ -91,4 +91,28 @@ class TriggerSettingsTest {
         assertThat(new String(Base64.getDecoder().decode(SecretBox.DOCUMENTED_EXAMPLES.iterator().next()),
                 StandardCharsets.US_ASCII)).hasSize(32);
     }
+
+    /** Review findings: sub-millisecond timeouts truncate to 0 ("no timeout") or to equal values in SET LOCAL. */
+    @Test
+    void timeoutsAreValidatedInTheMillisecondsPostgresReceives() {
+        refused(p -> new P(p.enabled(), p.poll(), p.misfire(), p.minCron(), p.statement(), p.idle(),
+                Duration.ofNanos(500_000), p.retention(), p.maxBody(), p.key()), "firing-lock-timeout");
+        refused(p -> new P(p.enabled(), p.poll(), p.misfire(), p.minCron(), Duration.ofNanos(1_900_000), p.idle(),
+                Duration.ofNanos(1_500_000), p.retention(), p.maxBody(), p.key()), "firing-lock-timeout");
+        refused(p -> new P(p.enabled(), p.poll(), Duration.ofDays(60), p.minCron(), Duration.ofDays(30), p.idle(),
+                p.lock(), Duration.ofDays(60), p.maxBody(), p.key()), "between 1ms");
+    }
+
+    /** Review finding: the public example key is refused however it is spelled. */
+    @Test
+    void theExampleKeyIsRefusedWithAndWithoutPadding() {
+        String padded = SecretBox.DOCUMENTED_EXAMPLES.iterator().next();
+        String unpadded = padded.replace("=", "");
+        assertThat(Base64.getDecoder().decode(unpadded)).hasSize(32);
+        refused(p -> new P(p.enabled(), p.poll(), p.misfire(), p.minCron(), p.statement(), p.idle(), p.lock(),
+                p.retention(), p.maxBody(), unpadded), "example");
+        assertThatThrownBy(() -> SecretBox.parseKey(unpadded, "FLOWYARD_TRIGGERS_SECRET_KEY_PREVIOUS"))
+                .hasMessageContaining("example");
+        assertThatThrownBy(() -> new SecretBox(Replica.KEY, " " + padded + " ")).hasMessageContaining("example");
+    }
 }

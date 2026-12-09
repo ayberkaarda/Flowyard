@@ -113,10 +113,18 @@ public record TriggerProperties(
         if (firingIdleTimeout.compareTo(Duration.ofSeconds(1)) < 0) {
             throw new IllegalStateException("flowyard.triggers.firing-idle-timeout must be at least 1s");
         }
-        if (firingLockTimeout.compareTo(firingStatementTimeout) >= 0 || firingLockTimeout.isNegative()
-                || firingLockTimeout.isZero()) {
-            throw new IllegalStateException(
-                    "flowyard.triggers.firing-lock-timeout must be positive and below firing-statement-timeout");
+        // The values PostgreSQL receives are whole milliseconds (SET LOCAL ... = <ms>), and 0 means "no timeout":
+        // validate those, not the configured durations.
+        long statementMillis = firingStatementTimeout.toMillis();
+        long lockMillis = firingLockTimeout.toMillis();
+        if (statementMillis < 1 || statementMillis > Integer.MAX_VALUE
+                || firingIdleTimeout.toMillis() > Integer.MAX_VALUE) {
+            throw new IllegalStateException("flowyard.triggers.firing-statement-timeout and firing-idle-timeout must "
+                    + "be between 1ms and " + Integer.MAX_VALUE + "ms");
+        }
+        if (lockMillis < 1 || lockMillis >= statementMillis) {
+            throw new IllegalStateException("flowyard.triggers.firing-lock-timeout must be at least 1ms and below "
+                    + "firing-statement-timeout, in whole milliseconds");
         }
         if (maxTriggers < 1) {
             throw new IllegalStateException("flowyard.triggers.max-triggers must be at least 1");

@@ -56,10 +56,6 @@ public final class SecretBox {
             return null;
         }
         String trimmed = value.strip();
-        if (DOCUMENTED_EXAMPLES.contains(trimmed)) {
-            throw new IllegalStateException(setting + " is an example from the documentation; generate a key with "
-                    + "`openssl rand -base64 32`");
-        }
         byte[] key;
         try {
             key = Base64.getDecoder().decode(trimmed);
@@ -70,6 +66,13 @@ public final class SecretBox {
         if (key.length != 32) {
             throw new IllegalStateException(setting + " must be base64 of exactly 32 random bytes "
                     + "(`openssl rand -base64 32`); it decodes to " + key.length + " bytes");
+        }
+        // Compared as bytes: the same public key spelled with or without padding is the same key.
+        for (String example : DOCUMENTED_EXAMPLES) {
+            if (MessageDigest.isEqual(Base64.getDecoder().decode(example), key)) {
+                throw new IllegalStateException(setting + " is an example from the documentation; generate a key "
+                        + "with `openssl rand -base64 32`");
+            }
         }
         return key;
     }
