@@ -196,7 +196,7 @@ public class TriggerFiring {
                 firing = triggers.insertFiring(new NewFiring(id, "CATCH_UP", decision.scheduledFor(), null, "SKIPPED", decision.reason(),
                         decision.missedCount(), decision.capped(), null, epoch));
             } else {
-                Created created = createRun(row, staticParams(row), true);
+                Created created = createRun(row, staticParams(row), true, decision.source());
                 hooks.afterRunCreation(id, status);
                 triggers.moveCursor(id, decision.nextFireAt());
                 firing = triggers.insertFiring(new NewFiring(id, decision.source(), decision.scheduledFor(), null,
@@ -241,7 +241,7 @@ public class TriggerFiring {
                 params.setAll((ObjectNode) extraParams);
             }
             checkSize(params);
-            Created created = createRun(row, params, false);
+            Created created = createRun(row, params, false, "MANUAL");
             hooks.afterRunCreation(id, status);
             FiringRow firing = triggers.insertFiring(new NewFiring(id, "MANUAL", null, null, created.outcome(),
                     created.reason(), null, false, created.runId(), null));
@@ -297,7 +297,7 @@ public class TriggerFiring {
             ObjectNode params = PayloadMapping.apply(staticParams(row), delivery.parsedBody(), row.bodyParam(),
                     json.tree(row.mappings()));
             checkSize(params);
-            Created created = createRun(row, params, false);
+            Created created = createRun(row, params, false, "WEBHOOK");
             hooks.afterRunCreation(id, status);
             FiringRow firing = triggers.insertFiring(new NewFiring(id, "WEBHOOK", null, delivery.dedupeKey(),
                     created.outcome(), created.reason(), null, false, created.runId(), null));
@@ -416,13 +416,14 @@ public class TriggerFiring {
      * Creates the run inside one savepoint. Only {@link RunCreator} runs inside it; its refusal leaves the nested
      * template (which rolls back to the savepoint) and is caught here, outside the nested boundary.
      */
-    private Created createRun(TriggerRow row, ObjectNode params, boolean scheduled) {
+    private Created createRun(TriggerRow row, ObjectNode params, boolean scheduled, String source) {
         try {
             UUID runId = nested.execute(status -> {
                 if (scheduled && json.write(params).getBytes(StandardCharsets.UTF_8).length > limits.maxInputBytes()) {
                     throw new BadRequestException("params too large");
                 }
-                return runs.create(row.workflowName(), row.workflowVersion(), params);
+                return runs.create(row.workflowName(), row.workflowVersion(), params,
+                        RunCreator.Origin.trigger(row.id(), source));
             });
             return new Created(runId, null);
         } catch (BadRequestException | NotFoundException | InvalidWorkflowException e) {

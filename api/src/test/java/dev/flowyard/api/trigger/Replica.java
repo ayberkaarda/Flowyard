@@ -1,5 +1,8 @@
 package dev.flowyard.api.trigger;
 
+import dev.flowyard.api.history.CreationHistory;
+import dev.flowyard.api.history.HistoryProperties;
+
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import dev.flowyard.api.leader.TestDatabases.Db;
@@ -81,7 +84,8 @@ final class Replica {
         this.jdbc = new JdbcTemplate(dataSource);
         DataSourceTransactionManager transactions = new DataSourceTransactionManager(dataSource);
         WorkflowRepository workflowRepository = new WorkflowRepository(client);
-        RunCreator runs = new RunCreator(workflowRepository, new RunRepository(client, jdbc), json, limits);
+        RunCreator runs = new RunCreator(workflowRepository, new RunRepository(client, jdbc), json, limits,
+                new CreationHistory(client, HistoryProperties.defaults()));
         this.workflows = new WorkflowService(new WorkflowValidator(BuiltInHandlers.NAMES, limits.workflowLimits()),
                 workflowRepository, json, limits, transactions);
         this.triggers = new TriggerRepository(client);
