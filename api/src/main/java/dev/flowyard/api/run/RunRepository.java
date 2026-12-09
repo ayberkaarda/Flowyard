@@ -41,6 +41,11 @@ public class RunRepository {
     public record EdgeRow(String parentKey, String childKey) {
     }
 
+    /** The trigger that started a run (ADR 0008), read through the unique {@code run_id} of its firing. */
+    public record RunTriggerRow(UUID id, String name, String kind, long firingId, String source,
+            OffsetDateTime scheduledFor) {
+    }
+
     /**
      * A task row to insert. {@code fanOutJson}: the fan-outs a source materialises when it succeeds;
      * {@code fanInJson}: the fan-outs a join collects (ADR 0006). Both null for other tasks.
@@ -116,6 +121,15 @@ public class RunRepository {
                 .optional();
     }
 
+    public Optional<RunTriggerRow> findTrigger(UUID runId) {
+        return jdbc.sql("""
+                        SELECT d.id, d.name, d.kind, f.id AS firing_id, f.source, f.scheduled_for
+                        FROM trigger_firing f JOIN trigger_def d ON d.id = f.trigger_id WHERE f.run_id = :runId""")
+                .param("runId", runId)
+                .query(RunTriggerRow.class)
+                .optional();
+    }
+
     /** The tasks of a run without their input and output, which can be large (see GET /tasks/{id}). */
     public List<TaskRow> findTasks(UUID runId) {
         return jdbc.sql("""
@@ -148,6 +162,11 @@ public class RunRepository {
 
     /** Most recent runs first, optionally for one workflow name. */
     public List<RunSummaryRow> listRuns(String workflowName, int limit, long offset) {
+        return listRuns(workflowName, null, limit, offset);
+    }
+
+    /** Most recent runs first, optionally for one workflow name and one trigger (runs it started). */
+    public List<RunSummaryRow> listRuns(String workflowName, UUID triggerId, int limit, long offset) {
         return jdbc.sql("""
                         SELECT r.id, d.name AS workflow_name, d.version AS workflow_version, r.state,
                                r.created_at, r.finished_at,
@@ -155,10 +174,14 @@ public class RunRepository {
                                 FROM (SELECT state, count(*) AS n FROM task_instance
                                       WHERE run_id = r.id GROUP BY state) c) AS task_counts
                         FROM run r JOIN workflow_def d ON d.id = r.workflow_def_id
-                        WHERE CAST(:name AS text) IS NULL OR d.name = :name
+                        WHERE (CAST(:name AS text) IS NULL OR d.name = :name)
+                          AND (CAST(:trigger AS uuid) IS NULL OR r.id IN (
+                               SELECT f.run_id FROM trigger_firing f WHERE f.trigger_id = :trigger
+                                                                         AND f.run_id IS NOT NULL))
                         ORDER BY r.created_at DESC, r.id
                         LIMIT :limit OFFSET :offset""")
                 .param("name", workflowName)
+                .param("trigger", triggerId)
                 .param("limit", limit)
                 .param("offset", offset)
                 .query(RunSummaryRow.class)
@@ -166,10 +189,18 @@ public class RunRepository {
     }
 
     public long countRuns(String workflowName) {
+        return countRuns(workflowName, null);
+    }
+
+    public long countRuns(String workflowName, UUID triggerId) {
         return jdbc.sql("""
                         SELECT count(*) FROM run r JOIN workflow_def d ON d.id = r.workflow_def_id
-                        WHERE CAST(:name AS text) IS NULL OR d.name = :name""")
+                        WHERE (CAST(:name AS text) IS NULL OR d.name = :name)
+                          AND (CAST(:trigger AS uuid) IS NULL OR r.id IN (
+                               SELECT f.run_id FROM trigger_firing f WHERE f.trigger_id = :trigger
+                                                                         AND f.run_id IS NOT NULL))""")
                 .param("name", workflowName)
+                .param("trigger", triggerId)
                 .query(Long.class)
                 .single();
     }

@@ -58,10 +58,17 @@ class RunController {
             List<String> joins, boolean expanded, Integer count) {
     }
 
+    /** The trigger that started the run (ADR 0008); {@code scheduledFor} only for cron slots. */
+    record TriggerRef(UUID id, String name, String kind, long firingId, String source, String scheduledFor) {
+    }
+
     record RunResponse(UUID id, WorkflowRef workflow, String state, JsonNode params, OffsetDateTime createdAt,
             OffsetDateTime finishedAt, Map<String, Integer> taskCounts, List<TaskResponse> tasks,
-            List<EdgeResponse> edges, List<FanOutResponse> fanOuts) {
+            List<EdgeResponse> edges, List<FanOutResponse> fanOuts, TriggerRef trigger) {
     }
+
+    private static final java.time.format.DateTimeFormatter ISO = java.time.format.DateTimeFormatter
+            .ofPattern("uuuu-MM-dd'T'HH:mm:ss.SSS'Z'").withZone(java.time.ZoneOffset.UTC);
 
     record RunSummary(UUID id, String workflowName, int workflowVersion, String state, OffsetDateTime createdAt,
             OffsetDateTime finishedAt, JsonNode taskCounts) {
@@ -104,11 +111,11 @@ class RunController {
 
     @GetMapping("/runs")
     RunListResponse list(@RequestParam(defaultValue = "0") int page, @RequestParam(defaultValue = "20") int size,
-            @RequestParam(required = false) String workflow) {
+            @RequestParam(required = false) String workflow, @RequestParam(required = false) UUID trigger) {
         if (page < 0 || size < 1 || size > MAX_PAGE_SIZE) {
             throw new BadRequestException("page must be >= 0 and size between 1 and " + MAX_PAGE_SIZE);
         }
-        RunService.RunPage result = service.list(workflow, page, size);
+        RunService.RunPage result = service.list(workflow, trigger, page, size);
         return new RunListResponse(result.items().stream().map(this::toSummary).toList(),
                 result.page(), result.size(), result.total());
     }
@@ -131,9 +138,12 @@ class RunController {
                 .map(f -> new FanOutResponse(f.key(), f.from(), f.path(), f.handler(), f.maxAttempts(),
                         f.maxItems(), f.joins(), f.expanded(), f.count()))
                 .toList();
+        RunRepository.RunTriggerRow t = service.trigger(run.id());
+        TriggerRef trigger = t == null ? null : new TriggerRef(t.id(), t.name(), t.kind(), t.firingId(), t.source(),
+                t.scheduledFor() == null ? null : ISO.format(t.scheduledFor().toInstant()));
         return new RunResponse(run.id(), new WorkflowRef(run.workflowDefId(), run.workflowName(),
                 run.workflowVersion()), run.state(), json.tree(run.params()), run.createdAt(), run.finishedAt(),
-                counts, tasks, edges, fanOuts);
+                counts, tasks, edges, fanOuts, trigger);
     }
 
     private TaskResponse toTask(TaskRow t) {
