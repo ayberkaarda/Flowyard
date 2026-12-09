@@ -894,4 +894,15 @@ pruning fails test 17; a rate limit counted in memory fails test 13; firing on s
   scheduled unit of a trigger named `hold-*` once per process.
 - The secret cache is also invalidated on `trigger.changed` seen by the replica's event hub, which only reads the
   outbox while streams are open; otherwise the 5 s TTL and the reload-on-mismatch apply, as specified.
-
+- After review: under the lock the credential is verified before the receipt lookup (a known delivery's result is
+  disclosed only to a currently valid secret; a retry signed with a secret past its grace gets `401`); an unreadable
+  current secret is `key_mismatch` even when the previous one decrypts; signatures are compared against every
+  candidate before deciding.
+- After review: a signature mismatch reloads the cache entry once at any age (coalesced with a concurrent reload;
+  the pre-body throttle bounds it), instead of only entries older than 1 s.
+- After review: a loop pass pages through the due set by `(next_fire_at, id)` and yields after a time budget
+  (5 poll intervals, at least 5 s); the remainder is the next pass's work.
+- After review: freshness under the lock is compared in milliseconds; the minimum-interval analysis works in elapsed
+  time across each DST gap; firing timeouts are validated in the whole milliseconds sent to PostgreSQL; documented
+  example keys are compared as bytes; `flowyard_trigger_secrets_stale` is NaN until the term's first count; a
+  whitespace-only webhook body is `400`.

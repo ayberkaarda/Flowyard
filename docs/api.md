@@ -378,14 +378,16 @@ curl -X POST http://127.0.0.1:3000/api/hooks/$TRIGGER_ID -H 'Content-Type: appli
   (`fys_` + 43 characters) is shown once, at creation or rotation; a rotated secret stays valid for 24 h.
 - The timestamp must be within 5 minutes of the database clock. A delivery is identified by the hash of the signed
   bytes: the same timestamp and body again (a retry, or a copy signed with the other secret) answer `200` with the
-  first result and `"duplicate": true`; a sender that wants two runs of the same body uses a new timestamp.
+  first result and `"duplicate": true` when the retry is signed with a currently valid secret (otherwise `401`); a
+  sender that wants two runs of the same body uses a new timestamp.
 - Result: `202` `{"triggerId", "firingId", "outcome": "STARTED" | "FAILED", "runId", "reason", "duplicate": false}`.
   Errors (problem+json, nothing recorded): `401` for any authentication failure (unknown id, cron trigger, wrong or
   malformed signature, stale timestamp, unreadable secret; one identical body), `413` above 64 KiB, `415` when the
   body is not `application/json` or `*/*+json`, `400` for invalid JSON or U+0000, `409` when paused, `429` with
   `Retry-After` when `rateLimitPerMinute` is reached (counted cluster-wide; manual firings do not count) or when one
   replica receives more than 20 requests per second for a trigger, `503` with `Retry-After: 1` when the trigger is
-  busy. An empty body is JSON `null`.
+  busy. An empty body is JSON `null`; a whitespace-only body is `400`. A trigger whose current secret cannot be
+  decrypted answers `401` even to its previous secret.
 - Only the exact spelling `POST /hooks/<lower-case UUID>` is open (through the proxy: `/api/hooks/<id>` without a
   query string); any other verb or spelling needs the operator token and gets `404` or `405` (`403`/`404` from the
   proxy).

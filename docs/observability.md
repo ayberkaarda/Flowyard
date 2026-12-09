@@ -216,7 +216,7 @@ The API exports trigger metrics on its management port along with the other API 
 | `flowyard_trigger_fire_delay_seconds` | histogram | Delay from a scheduled slot to its firing. |
 | `flowyard_trigger_overdue_seconds` | gauge, leader only | Age of the oldest due cron slot; zero when none is overdue. |
 | `flowyard_triggers{kind,state}` | gauge, leader only | Enabled and paused triggers by kind. |
-| `flowyard_trigger_secrets_stale` | gauge, leader only | Webhook secrets still wrapped with a previous key; wait for zero before removing that key. |
+| `flowyard_trigger_secrets_stale` | gauge, leader only | Webhook secrets still wrapped with a previous key; wait for zero before removing that key. `NaN` (unknown) from the start of a leader term until that term has counted, so a new leader never shows a stale zero. |
 | `flowyard_webhook_requests_total{result}` | counter | Webhook requests by `result`: `accepted`, `failed`, `duplicate`, `unauthorized`, `key_mismatch`, `stale`, `too_large`, `bad_request`, `unsupported_media_type`, `paused`, `rate_limited`, `throttled` and `busy`. |
 
 The Grafana *Flowyard* dashboard has a **Triggers** row with firings per minute by outcome, p99 scheduled fire delay, overdue seconds and webhook requests by result. A sustained `flowyard_trigger_overdue_seconds` above 120 seconds can indicate that the trigger loop is falling behind; also check the API leader and loop pass metrics in the Control plane row.

@@ -105,7 +105,7 @@ const response = await fetch(`${process.env.FLOWYARD_URL}/api/hooks/${process.en
 console.log(response.status, await response.text());
 ```
 
-Up to four comma-separated `v1=` signatures are accepted. A delivery is identified by the hash of its timestamp and raw body, so retrying the same timestamp and body returns the original result as a duplicate. To intentionally start another run for identical content, use a fresh timestamp.
+Up to four comma-separated `v1=` signatures are accepted. A delivery is identified by the hash of its timestamp and raw body, so retrying the same timestamp and body returns the original result as a duplicate, as long as the retry is signed with a currently valid secret (a secret past its rotation grace gets `401`, not the stored result). To intentionally start another run for identical content, use a fresh timestamp. An empty body is JSON `null`; a body of only whitespace is `400`.
 
 ## Secret and wrapping-key rotation
 
@@ -122,7 +122,7 @@ Set the same key on every API replica. For wrapping-key rotation, deploy the new
 ## Limits
 
 - At most 1,000 triggers.
-- Cron interval is at least 10 seconds; each expression is checked exactly, not sampled.
+- Cron interval is at least 10 seconds; each expression is checked exactly, not sampled, in elapsed time: across a spring-forward gap, `01:59:55` and `03:00:00` are 5 seconds apart and refused.
 - Catch-up limit is 1–100, default 10. A large missed backlog is bounded; history reports when the missed count was capped.
 - Webhook body is at most 64 KiB and must be JSON with content type `application/json` or `*/*+json`.
 - A webhook timestamp is valid for five minutes; identical signed bytes are deduplicated.
