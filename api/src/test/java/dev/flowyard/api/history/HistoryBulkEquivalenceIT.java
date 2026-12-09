@@ -39,6 +39,7 @@ class HistoryBulkEquivalenceIT {
             String legacy = new String(getClass().getResourceAsStream("/history/row-trigger-task-states.sql")
                     .readAllBytes(), StandardCharsets.UTF_8);
             row.admin().execute("DROP TRIGGER task_instance_history_states ON task_instance");
+            row.admin().execute("DROP TRIGGER task_instance_history_state ON task_instance");
             row.admin().execute(legacy);
             Map<String, List<List<String>>> a = scenario(statement);
             Map<String, List<List<String>>> b = scenario(row);

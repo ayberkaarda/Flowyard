@@ -122,29 +122,86 @@ BEGIN
             nullif(current_setting('flowyard.history_cause', true), ''), p_ts, p_data);
 END $$;
 
--- TASK_STATE: one entry per task state change, written once per UPDATE statement from its transition tables (one
--- INSERT ... SELECT for all rows of a bulk cancel, requeue or promotion). The transaction's xid is read first, then the
--- ids are drawn row by row in ascending task id (the order of every multi-row lock of a run), while the statement's row
--- locks are held. Each entry carries the resulting row fields (NEW), the values written for the lease and availability,
--- and the attempt that ended (from OLD) with its outcome. The failure reason comes from the transaction-local setting
--- flowyard.history_failure, bound by the single-row failure statements of AttemptFailures; '' (a pooled connection
--- after a transaction that set it) counts as unset. V9's row trigger keeps writing the events, unchanged.
+-- TASK_STATE: one entry per task state change, with the resulting row fields (NEW), the values written for the lease
+-- and availability, and the attempt that ended (from OLD) with its outcome. The failure reason comes from the
+-- transaction-local setting flowyard.history_failure, bound by the single-row failure statements of AttemptFailures;
+-- '' (a pooled connection after a transaction that set it) counts as unset. V9's row trigger keeps writing the events.
 --
--- The function plans its join of the two transition tables once per session and reuses the plan. A plan made for the
--- single-row hot path is a nested loop, which is quadratic for a bulk statement (10,000 rows): the function therefore
--- runs with enable_nestloop off, so the join is a hash join at every size.
-CREATE FUNCTION flowyard_history_task_states() RETURNS trigger
+-- Two writers split the transitions by kind, so each change is recorded exactly once:
+--   * the bulk kinds (into PENDING, UPSTREAM_FAILED or CANCELLED, or out of PENDING or UPSTREAM_FAILED: promotions,
+--     cancel, upstream failure, requeue resets, sweep repairs) by a statement-level trigger from the statement's
+--     transition tables, one INSERT ... SELECT for all its rows, ids drawn in ascending task id;
+--   * every other change (claims, completions, retries, releases, dead letters, a requeued task) by a row trigger that
+--     fires only when the state changed: these statements change one row (a claim batch a few), and a heartbeat, which
+--     changes no state, records nothing and pays only the transition capture and an early exit.
+-- Both run at the end of the UPDATE that made the change, while its row locks are held, and read the transaction's xid
+-- before drawing an id (the UPDATE already gave the transaction its xid).
+CREATE FUNCTION flowyard_history_task_state() RETURNS trigger
     LANGUAGE plpgsql
-    SET enable_nestloop = off
 AS $$
 DECLARE
     tx      xid8;
-    cause   text;
     failure text;
 BEGIN
     tx := pg_current_xact_id();
+    IF OLD.state = 'RUNNING' THEN
+        failure := nullif(current_setting('flowyard.history_failure', true), '');
+    END IF;
+    INSERT INTO run_history_inbox (run_id, xid, id, kind, task_id, task_key, cause, ts, data)
+    VALUES (NEW.run_id, tx, nextval('run_history_inbox_id_seq'), 'TASK_STATE', NEW.id, NEW.task_key,
+            nullif(current_setting('flowyard.history_cause', true), ''), NEW.updated_at, jsonb_build_object(
+                'state', NEW.state,
+                'previousState', OLD.state,
+                'attempt', NEW.attempt,
+                'workerId', NEW.worker_id,
+                'error', left(NEW.error, 4000),
+                'errorTruncated', coalesce(char_length(NEW.error) > 4000, false),
+                'leaseUntil', flowyard_iso(NEW.lease_until),
+                'availableAt', flowyard_iso(NEW.available_at),
+                'attemptEnded', CASE WHEN OLD.state = 'RUNNING' THEN jsonb_build_object(
+                    'attempt', OLD.attempt,
+                    'workerId', OLD.worker_id,
+                    'outcome', CASE
+                        WHEN NEW.state = 'SUCCEEDED' THEN 'SUCCEEDED'
+                        WHEN NEW.state = 'READY' AND NEW.attempt < OLD.attempt THEN 'RELEASED'
+                        WHEN NEW.state = 'READY' AND failure IS NOT NULL THEN 'RETRY'
+                        WHEN NEW.state = 'READY' THEN 'ENDED_UNRECORDED'
+                        ELSE NEW.state END,
+                    'failure', CASE
+                        WHEN NEW.state = 'DEAD' THEN failure
+                        WHEN NEW.state = 'READY' AND NEW.attempt >= OLD.attempt THEN failure END) END));
+    RETURN NULL;
+END $$;
+
+CREATE TRIGGER task_instance_history_state
+    AFTER UPDATE ON task_instance
+    FOR EACH ROW
+    WHEN (OLD.state IS DISTINCT FROM NEW.state
+          AND NOT (NEW.state IN ('PENDING', 'UPSTREAM_FAILED', 'CANCELLED')
+                   OR OLD.state IN ('PENDING', 'UPSTREAM_FAILED')))
+EXECUTE FUNCTION flowyard_history_task_state();
+
+-- The statement trigger plans its join of the two transition tables once per session and reuses the plan; a plan made
+-- for a one-row statement is a nested loop, quadratic for 10,000 rows. Nested loops are therefore turned off for that
+-- one statement (and restored), and only once the statement holds a bulk-kind change.
+CREATE FUNCTION flowyard_history_task_states() RETURNS trigger
+    LANGUAGE plpgsql
+AS $$
+DECLARE
+    tx       xid8;
+    cause    text;
+    failure  text;
+    nestloop text;
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM changed_new WHERE state IN ('PENDING', 'UPSTREAM_FAILED', 'CANCELLED'))
+       AND NOT EXISTS (SELECT 1 FROM changed_old WHERE state IN ('PENDING', 'UPSTREAM_FAILED')) THEN
+        RETURN NULL;
+    END IF;
+    tx := pg_current_xact_id();
     cause := nullif(current_setting('flowyard.history_cause', true), '');
     failure := nullif(current_setting('flowyard.history_failure', true), '');
+    nestloop := current_setting('enable_nestloop');
+    PERFORM set_config('enable_nestloop', 'off', true);
     INSERT INTO run_history_inbox (run_id, xid, id, kind, task_id, task_key, cause, ts, data)
     SELECT c.run_id, tx, nextval('run_history_inbox_id_seq'), 'TASK_STATE', c.id, c.task_key, cause, c.updated_at,
            c.data
@@ -171,8 +228,10 @@ BEGIN
                              WHEN n.state = 'READY' AND n.attempt >= o.attempt THEN failure END) END) AS data
           FROM changed_new n JOIN changed_old o ON o.id = n.id
           WHERE o.state IS DISTINCT FROM n.state
+            AND (n.state IN ('PENDING', 'UPSTREAM_FAILED', 'CANCELLED') OR o.state IN ('PENDING', 'UPSTREAM_FAILED'))
           ORDER BY n.id
           OFFSET 0) c;
+    PERFORM set_config('enable_nestloop', nestloop, true);
     RETURN NULL;
 END $$;
 

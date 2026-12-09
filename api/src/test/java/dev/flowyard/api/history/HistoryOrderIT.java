@@ -197,7 +197,8 @@ class HistoryOrderIT {
     /** The append function evaluates the transaction's xid before it draws the id. */
     @Test
     void theInboxWritersTakeTheXidBeforeTheId() {
-        for (String function : List.of("flowyard_history_append", "flowyard_history_task_states")) {
+        for (String function : List.of("flowyard_history_append", "flowyard_history_task_state",
+                "flowyard_history_task_states")) {
             String body = db.jdbc.queryForObject("SELECT pg_get_functiondef(?::regproc)", String.class, function);
             int xid = body.indexOf("pg_current_xact_id()");
             int id = body.indexOf("nextval(");

@@ -166,7 +166,7 @@ class HistoryMigrationIT {
         }
         assertThat(writers).hasSize(1);
         assertThat(writers.getFirst()).endsWith("V14__run_history.sql");
-        // The two inbox writers: the append function (single entries) and the statement trigger of task states.
+        // The inbox writers: the append function and the row and statement triggers of task states.
         String v14 = Files.readString(Path.of("src/main/resources/db/migration/V14__run_history.sql"));
         List<String> owners = new java.util.ArrayList<>();
         for (int at = v14.indexOf("INSERT INTO run_history_inbox"); at >= 0;
@@ -174,6 +174,7 @@ class HistoryMigrationIT {
             int def = v14.lastIndexOf("CREATE FUNCTION ", at);
             owners.add(v14.substring(def + 16, v14.indexOf('(', def)));
         }
-        assertThat(owners).containsExactly("flowyard_history_append", "flowyard_history_task_states");
+        assertThat(owners).containsExactly("flowyard_history_append", "flowyard_history_task_state",
+                "flowyard_history_task_states");
     }
 }
