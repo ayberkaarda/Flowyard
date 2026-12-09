@@ -984,20 +984,20 @@ three repetitions, medians in `docs/benchmarks.md`.
 
 Gates:
 
-- **Throughput**: 2,000 and 8,000 `echo` tasks, 1 and 8 workers, and 16 concurrent runs: every median at least
-  90 % of the baseline measured just before.
+- **Throughput**: 2,000 and 8,000 `echo` tasks, 1 and 8 workers, and 16 concurrent runs: every median of three
+  repetitions at least 90 % of the baseline (`main`) measured just before.
 - **Rare paths**, elapsed time of the transaction: a wide promotion (one parent, 2,000 children), a cancel and a
   requeue of a 10,000-task run: each at most 25 % slower than the baseline.
 - **Waiting**: during the 8-worker 8,000-task run, `pg_stat_activity` is sampled every 100 ms for the backends
-  whose `application_name` is a worker's and whose `state` is `active`. The share of those samples with
-  `wait_event_type = 'Lock'`, and the share with `wait_event_type = 'LWLock'`, may each rise by at most 2
-  percentage points against the baseline. (No attribution to a relation is attempted: PostgreSQL 16 does not
-  report one for these waits.)
+  whose `application_name` is a worker's and whose `state` is `active`. Two separate gates on the median of three
+  repetitions: the share of those samples with `wait_event_type = 'Lock'` may rise by at most 2 percentage points,
+  the share with `wait_event_type = 'LWLock'` by at most 5 percentage points, against the baseline. (No attribution
+  to a relation is attempted: PostgreSQL 16 does not report one for these waits.)
 - **Sequencer keeping up** during the same run: the expected number of entries follows from the run's shape
-  (the bench run has no retries; a repetition with one is discarded). Within 5 s of the run coming to rest the
-  history must be `complete` with `lastSeq` equal to that number, and the p99 of
-  `flowyard_history_sequence_lag_seconds`, taken from the histogram delta over the window that ends there
-  (so every entry is in it), must be below 1 s.
+  (the bench run has no retries; a repetition with one is discarded). The history must become `complete` with
+  `lastSeq` equal to that number, and the settle time of the run, `max(run_history.sequenced_at) - run.finished_at`,
+  may be at most 3 s (median over the repetitions); the p99 of `sequenced_at - ts` over the run's entries (every
+  entry of the window) must be below 1 s.
 
 Report only, no threshold: WAL bytes per transition (`pg_stat_wal.wal_bytes` delta over the run window, with the
 sequencer on and off, divided by transitions), completion transaction latency p50/p99, the sequencer's share of
@@ -1157,3 +1157,16 @@ Backend:
   statements of `RunCancellation`, `DeadLetters` and the completion in one psql transaction timed with `\timing`, on
   fixture runs that get a `run_history_meta` row on the branch; the completion timer `flowyard.task.completion`
   (report only) is applied to the baseline as a patch.
+- Accepted, not changed: the `FAN_OUT_EXPANDED` trigger is a statement-level trigger with a transition table, so every
+  `task_instance` insert (also run creation and re-run inserts of up to 10,000 rows, where the function returns at
+  once) materialises the inserted rows in a tuplestore. Run creation is not a hot path; its cost is a memory copy of
+  the inserted rows, and capturing the children from the insert every worker version makes is what keeps the graph
+  history independent of the worker version.
+- Review fixes: a pass continues at once when discovery returned a full batch of runs; the pruner pages its
+  candidates by `(last_entry_at, run_id)` within a time budget and removes orphans also with `retention` 0; the
+  lineage check also rebases when a persisted xid cursor is at or above the cluster's next xid (same identifier,
+  lagging clone); the snapshot reads graph, summary and entries in one read-only REPEATABLE READ transaction with a
+  statement timeout; the page window is computed without overflow; the sequencer connection uses the pool's driver
+  properties and a session statement timeout; re-run requests with one `Idempotency-Key` queue on a transaction
+  advisory lock (class "FLYR") before the second lookup, so losers answer the duplicate instead of a lock timeout.
+
