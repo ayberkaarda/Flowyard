@@ -137,4 +137,17 @@ class CronScheduleTest {
         // A collision (a shifted time meeting a real one) is one slot, not a zero interval.
         assertThat(CronSchedule.parse("0 30 2,3 * * *", "Europe/Berlin").minInterval().seconds()).isEqualTo(3_600);
     }
+
+    /** Review finding: ordinary slots on both sides of a spring gap are closer in elapsed time than on the wall. */
+    @Test
+    void slotsOnBothSidesOfASpringGapAreMeasuredInElapsedTime() {
+        CronSchedule.MinInterval berlin = CronSchedule.parse("0,55 0,59 1,3 * * *", "Europe/Berlin").minInterval();
+        assertThat(berlin.seconds()).isEqualTo(5);
+        assertThat(berlin.describe()).isEqualTo("01:59:55 -> 03:00:00 is 5 s");
+        assertThat(CronSchedule.parse("0,55 0,59 1,3 * * *", "UTC").minInterval().seconds()).isEqualTo(55);
+        // Cross-checked against the real instants of 29 March 2026.
+        CronSchedule schedule = CronSchedule.parse("0,55 0,59 1,3 * * *", "Europe/Berlin");
+        List<Instant> slots = schedule.upcoming(Instant.parse("2026-03-29T00:59:00Z"), 2);
+        assertThat(Duration.between(slots.get(0), slots.get(1))).isEqualTo(Duration.ofSeconds(5));
+    }
 }

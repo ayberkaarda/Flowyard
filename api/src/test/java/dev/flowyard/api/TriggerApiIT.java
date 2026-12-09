@@ -213,6 +213,20 @@ class TriggerApiIT extends PostgresIT {
         assertThat(postJson("/triggers/preview", """
                 {"expression": "0 2 * * *", "timezone": "UTC", "count": 21}""").getStatusCode())
                 .isEqualTo(HttpStatus.BAD_REQUEST);
+        // Ordinary slots on both sides of a spring gap (review finding): 01:59:55 CET and 03:00:00 CEST are 5 s apart.
+        ResponseEntity<String> gap = postJson("/triggers/preview", """
+                {"expression": "0,55 0,59 1,3 * * *", "timezone": "Europe/Berlin"}""");
+        assertThat(gap.getStatusCode()).isEqualTo(HttpStatus.BAD_REQUEST);
+        assertThat(json(gap).path("detail").asText()).contains("01:59:55 -> 03:00:00 is 5 s");
+        assertThat(postJson("/triggers/preview", """
+                {"expression": "0,55 0,59 1,3 * * *", "timezone": "UTC"}""").getStatusCode()).isEqualTo(HttpStatus.OK);
+        String wf = workflow();
+        ResponseEntity<String> created = postJson("/triggers", """
+                {"name": "%s", "kind": "CRON", "workflow": {"name": "%s"},
+                 "cron": {"expression": "0,55 0,59 1,3 * * *", "timezone": "Europe/Berlin"}}"""
+                .formatted(uniqueName("gap"), wf));
+        assertThat(created.getStatusCode()).isEqualTo(HttpStatus.BAD_REQUEST);
+        assertThat(json(created).path("detail").asText()).startsWith("cron.expression: fires more often");
     }
 
     @Test

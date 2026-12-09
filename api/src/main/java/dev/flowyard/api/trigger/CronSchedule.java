@@ -269,9 +269,12 @@ public final class CronSchedule {
     }
 
     /**
-     * The day of a gap {@code [start, start + length)}: wall times inside it are shifted by {@code length}; the
-     * smallest non-zero distance between consecutive mapped times (zero is a collision, one slot) must also meet the
-     * bound. Times are seconds from the start of the day, the next day's times continue past 86,400.
+     * The day of a gap {@code [start, start + length)}, in elapsed seconds from the start of the day (by the offset
+     * before the gap): a time before or inside the gap keeps its value (a time inside is shifted forward by the gap on
+     * the wall clock, which is the same instant), a time after the gap is {@code length} seconds earlier than its wall
+     * time. Consecutive mapped times must also meet the bound unless they are equal (a collision is one slot); this
+     * covers ordinary slots on both sides of the gap ({@code 01:59:55 -> 03:00:00} is 5 s in a one-hour gap at
+     * 02:00). The next day's times continue past 86,400.
      */
     private static MinInterval gapInterval(int[] times, int start, int length, MinInterval best) {
         TreeSet<Integer> mapped = new TreeSet<>();
@@ -279,11 +282,15 @@ public final class CronSchedule {
         for (int day = 0; day < 2; day++) {
             for (int time : times) {
                 int t = time + day * SECONDS_PER_DAY;
-                int value = t;
                 String name = wall(time);
-                if (t >= start && t < start + length) {
-                    value = t + length;
+                int value;
+                if (t < start) {
+                    value = t;
+                } else if (t < start + length) {
+                    value = t;
                     name = wall(time) + " (" + wall((t + length) % SECONDS_PER_DAY) + " after the DST gap)";
+                } else {
+                    value = t - length;
                 }
                 if (mapped.add(value)) {
                     label.put(value, name);
