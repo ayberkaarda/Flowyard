@@ -13,6 +13,10 @@ final class TestAuth {
     /** Spring property that configures the API with {@link #TOKEN}. */
     static final String TOKEN_PROPERTY = "flowyard.security.api-token=" + TOKEN;
 
+    /** Webhook secret key of the shared test context (base64 of 32 bytes), so webhooks are available (ADR 0008). */
+    static final String WEBHOOK_KEY = "dGVzdC13ZWJob29rLWtleS0wMTIzNDU2Nzg5YWJjZGU=";
+    static final String WEBHOOK_KEY_PROPERTY = "flowyard.triggers.secret-key=" + WEBHOOK_KEY;
+
     private TestAuth() {
     }
 

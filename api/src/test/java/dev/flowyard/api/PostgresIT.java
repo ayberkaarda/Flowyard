@@ -19,7 +19,8 @@ import org.testcontainers.containers.PostgreSQLContainer;
  * Base for integration tests: one Postgres container and one application context shared by all IT classes. Every
  * request of {@link #http} carries the operator token ({@link TestAuth}).
  */
-@SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT, properties = TestAuth.TOKEN_PROPERTY)
+@SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT, properties = {TestAuth.TOKEN_PROPERTY,
+        TestAuth.WEBHOOK_KEY_PROPERTY})
 public abstract class PostgresIT {
 
     @ServiceConnection

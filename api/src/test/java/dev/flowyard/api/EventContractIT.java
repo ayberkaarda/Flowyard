@@ -140,8 +140,9 @@ class EventContractIT extends PostgresIT {
         Integer outboxWriters = jdbc.queryForObject("""
                 SELECT count(*) FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
                 WHERE n.nspname = current_schema() AND p.prosrc ILIKE '%INSERT INTO event_outbox%'""", Integer.class);
-        // task, run and log events (V9), chaos events (V10) and leader.changed (V12).
-        assertThat(outboxWriters).isEqualTo(5);
+        // task, run and log events (V9), chaos events (V10), leader.changed (V12), trigger.changed and
+        // trigger.fired (V13).
+        assertThat(outboxWriters).isEqualTo(7);
 
         String name = uniqueName("no-notify");
         postJson("/workflows", """
@@ -265,5 +266,60 @@ class EventContractIT extends PostgresIT {
                 && e.data().path("runId").asText().equals(runId.toString())).toList();
         assertThat(found).hasSize(1);
         return found.getFirst();
+    }
+
+    /**
+     * Golden payloads of {@code trigger.changed} and {@code trigger.fired} (ADR 0008, docs/api.md): written by the
+     * changing transaction, no secret material, {@code trigger.fired} after its run's {@code run.state_changed}.
+     */
+    @Test
+    void triggerEventsCarryTheirDocumentedFields() throws Exception {
+        String workflow = uniqueName("contract-trigger");
+        postJson("/workflows", """
+                {"name": "%s", "tasks": [{"key": "a", "handler": "echo"}]}""".formatted(workflow));
+        try (SseTestClient stream = new SseTestClient(port, "/events", mapper)) {
+            stream.awaitConnected();
+            String name = uniqueName("golden");
+            JsonNode trigger = json(postJson("/triggers", """
+                    {"name": "%s", "kind": "CRON", "workflow": {"name": "%s"},
+                     "cron": {"expression": "0 2 * * *", "timezone": "UTC"}}""".formatted(name, workflow)));
+            String id = trigger.path("id").asText();
+            JsonNode fired = json(postJson("/triggers/" + id + "/fire", "{}"));
+            String runId = fired.path("run").path("id").asText();
+            postJson("/triggers/" + id + "/pause", "");
+
+            SseTestClient.Event firedEvent = stream.await(Duration.ofSeconds(10), e -> e.name().equals("trigger.fired")
+                    && e.data().path("triggerId").asText().equals(id));
+            JsonNode data = firedEvent.data();
+            assertThat(fields(data)).containsExactly("triggerId", "triggerName", "kind", "firingId", "source",
+                    "scheduledFor", "outcome", "reason", "runId", "missedCount", "missedCountCapped", "leaderEpoch",
+                    "nextFireAt", "ts");
+            assertThat(data.path("triggerName").asText()).isEqualTo(name);
+            assertThat(data.path("kind").asText()).isEqualTo("CRON");
+            assertThat(data.path("firingId").asLong()).isEqualTo(fired.path("firing").path("id").asLong());
+            assertThat(data.path("source").asText()).isEqualTo("MANUAL");
+            assertThat(data.path("outcome").asText()).isEqualTo("STARTED");
+            assertThat(data.path("runId").asText()).isEqualTo(runId);
+            assertThat(data.path("leaderEpoch").isNull()).isTrue();
+            assertThat(data.path("missedCountCapped").asBoolean()).isFalse();
+            assertThat(data.path("nextFireAt").asText()).isEqualTo(trigger.path("cron").path("nextFireAt").asText());
+            assertThat(data.path("ts").asText()).isEqualTo(fired.path("firing").path("firedAt").asText())
+                    .matches("\\d{4}-\\d\\d-\\d\\dT\\d\\d:\\d\\d:\\d\\d\\.\\d{3}Z");
+            long runCreated = stream.events().stream().filter(e -> e.name().equals("run.state_changed")
+                    && e.data().path("runId").asText().equals(runId)).findFirst().orElseThrow().id();
+            assertThat(firedEvent.id()).isGreaterThan(runCreated);
+
+            SseTestClient.Event paused = stream.await(Duration.ofSeconds(10), e -> e.name().equals("trigger.changed")
+                    && e.data().path("triggerId").asText().equals(id) && e.data().path("change").asText()
+                    .equals("paused"));
+            assertThat(fields(paused.data())).containsExactly("triggerId", "name", "kind", "change", "enabled",
+                    "nextFireAt", "ts");
+            assertThat(paused.data().path("enabled").asBoolean()).isFalse();
+            List<String> changes = stream.events().stream().filter(e -> e.name().equals("trigger.changed")
+                    && e.data().path("triggerId").asText().equals(id)).map(e -> e.data().path("change").asText())
+                    .toList();
+            assertThat(changes).containsExactly("created", "paused");
+            assertThat(stream.events()).allSatisfy(e -> assertThat(e.data().toString()).doesNotContain("fys_"));
+        }
     }
 }
