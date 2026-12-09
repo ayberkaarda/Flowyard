@@ -10,6 +10,7 @@ import { Skeleton, Stat, StateChip, StateDot } from '../components/ui';
 import { clock, elapsedClock, shortId } from '../domain/format';
 import { DISPLAY_STATES, DISPLAY_STATE_META, displayStateOf, isTerminalRunState, runStateMeta } from '../domain/taskState';
 import { ChaosPanel } from '../features/chaos/ChaosPanel';
+import { StartedBy } from '../features/triggers/StartedBy';
 import { DagView } from '../features/dag/DagView';
 import { openedGroups, toggleGroup } from '../features/dag/expandedGroups';
 import { CancelRunButton } from '../features/run/CancelRun';
@@ -186,6 +187,7 @@ export function RunDetailPage() {
               </>
             )}
           </div>
+          {data.trigger && <StartedBy trigger={data.trigger} />}
           <h1 className="disp h-xl">{data.workflow.name}</h1>
         </div>
         <div className="stats">

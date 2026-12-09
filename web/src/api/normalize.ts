@@ -8,6 +8,7 @@ import type {
   RunFanOut,
   RunSummary,
   RunTask,
+  RunTrigger,
   TaskDetail,
   TaskFanOut,
 } from './types';
@@ -117,6 +118,24 @@ export function toRunDetail(raw: unknown): RunDetail {
     tasks,
     edges,
     fanOuts: arr(o.fanOuts).map(toFanOut).filter((f) => f.key !== ''),
+    trigger: toRunTrigger(o.trigger),
+  };
+}
+
+const SOURCES = ['SCHEDULE', 'CATCH_UP', 'MANUAL', 'WEBHOOK'] as const;
+
+export function toRunTrigger(raw: unknown): RunTrigger | null {
+  const o = obj(raw);
+  const id = str(o.id);
+  const source = SOURCES.find((s) => s === o.source);
+  if (!id || !source) return null;
+  return {
+    id,
+    name: str(o.name, id),
+    kind: o.kind === 'WEBHOOK' ? 'WEBHOOK' : 'CRON',
+    firingId: typeof o.firingId === 'number' ? o.firingId : null,
+    source,
+    scheduledFor: strOrNull(o.scheduledFor),
   };
 }
 
