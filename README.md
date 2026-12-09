@@ -13,7 +13,7 @@ English | [Türkçe](README.tr.md)
 
 </div>
 
-> **Pre-release.** Phases 0 to 5 are done: versioned workflow definitions with cycle detection, runs, the SKIP LOCKED claim loop, fenced completion and child promotion, heartbeated leases, the lease reaper, retries with full-jitter backoff, the dead-letter queue with requeue, the live event stream and the React dashboard, operator-token authentication and run cancellation, and in Phase 5 Prometheus metrics, OpenTelemetry traces, a Grafana dashboard, a benchmark and task completion without the run lock, all covered by integration, container and browser end-to-end tests. Next is an event outbox to lift the `NOTIFY` throughput ceiling (ADR-0005, in design), then optional modules. See [Project status](#project-status).
+> **Pre-release.** Phases 0 to 5 are done: versioned workflow definitions with cycle detection, runs, the SKIP LOCKED claim loop, fenced completion and child promotion, heartbeated leases, the lease reaper, retries with full-jitter backoff, the dead-letter queue with requeue, the live event stream and the React dashboard, operator-token authentication and run cancellation, and in Phase 5 Prometheus metrics, OpenTelemetry traces, a Grafana dashboard, a benchmark and task completion without the run lock, all covered by integration, container and browser end-to-end tests. The event outbox of ADR-0005 has since replaced per-row `NOTIFY`. Four optional modules are done as well: dynamic fan-out/fan-in (M3), a highly available control plane (M6), chaos actions (M7) and the claim plan view (M9); see [Modules](#modules). M1, M2, M4, M5 and M8 are planned. See [Project status](#project-status).
 
 **Worth a look:**
 
@@ -26,6 +26,8 @@ English | [Türkçe](README.tr.md)
 - **Cycle errors that name the cycle.** Definitions are validated with Kahn's algorithm, and the tasks it cannot order are searched for the actual loops, so the `400` says `dependency cycle: a -> b -> c -> a` instead of just "invalid" ([Validation](docs/workflow-definition.md#validation)).
 - **Live updates straight from the database.** Triggers write every state change, lease renewal and log line into an event outbox table in the same transaction; the API reads the committed rows every 20 ms, so the stream never shows a change that rolled back, and changes that depend on each other arrive in commit order. The API fans them out over Server-Sent Events, and the browser opens the stream with a single-use ticket that expires after 30 s, so the operator token never appears in a URL. The browser end-to-end test measures delivery from the database timestamp to arrival in the page and asserts a 95th percentile below 300 ms; recent CI runs measured a median of 4 to 6 ms and a 95th percentile of 13 to 35 ms ([Event stream](docs/api.md#event-stream-get-events), [ADR-0003](docs/adr/0003-sse-over-websockets.md)).
 - **Locked down by default.** Every route needs the operator token and the API refuses to start without one. `http.call` refuses loopback, private, link-local and other internal destinations unless allowed, and checks the address the host name actually resolved to, the one the connection is opened to, so DNS rebinding cannot slip past it; every redirect hop is checked again. The API and the worker connect to PostgreSQL as a non-superuser role that can only read and write rows ([Authentication](docs/api.md#authentication), [http.call destinations](docs/workflow-definition.md#httpcall-destinations-and-redirects), [Database roles](docs/deployment.md#database-roles)).
+- **Fan-out materialised atomically.** A task can return a list, and the engine creates one child per item plus the joins that wait for them. The children, their edges and the `run.graph_extended` event are written in the same transaction as the source's fenced success, so there is no half-expanded state: a lost lease, a crash or a rollback leaves no children, and a stale and a current completion cannot both create them. That completion takes the run lock first, which keeps it from deadlocking a cancel; every other completion stays lock-free ([ADR-0006](docs/adr/0006-dynamic-fan-out.md), [Fan-out](#dynamic-fan-out-and-fan-in-m3)).
+- **A control plane that survives its leader.** Any number of API replicas; the one holding a PostgreSQL session advisory lock runs the reaper, the sweep and the outbox cleanup. When it is killed with `SIGKILL` the lock goes with its session and another replica took over after 1,053 ms and 798 ms in the container test (199 ms seen through the proxy in the demo); a frozen leader stands down on its own clock before the database ends its session, at most 7 s. Stream tickets live in the database as digests, so a ticket works on every replica and opens exactly one stream ([ADR-0007](docs/adr/0007-highly-available-control-plane.md), [HA control plane](#highly-available-control-plane-m6)).
 
 ## Demo
 
@@ -180,6 +182,61 @@ Colour tokens for every task state, typography (IBM Plex Sans and Mono) and the 
 
 ![Design system](docs/images/design/10-design-system.png)
 
+## Modules
+
+Optional modules built on top of the core engine. Each one has its own decision record or document, and none of them changes the guarantees of the core.
+
+### Dynamic fan-out and fan-in (M3)
+
+A task entry with a `fanOut` block is a template: when its source task succeeds, the engine creates one child per item of the list at `fanOut.path` in the source's output, keyed `resize[0]`, `resize[1]`, ..., and every task that lists the fan-out key in `dependsOn` becomes a join that waits for all of them and receives their outputs in index order. The children are created in the source's success transaction, so the graph grows exactly once and never half way; the dashboard adds them live, inline up to 8 children and as a group with counts and an expandable dot matrix beyond that. Limits are checked statically at registration (`maxItems`, at most 1,000 by default), so a definition can never grow a run past its row and edge bounds.
+
+Try it: register [`examples/fanout-thumbnails.json`](examples/fanout-thumbnails.json) (six items) and start a run of `fanout-thumbnails`, as in the [Quick start](#quick-start); [`fanout-wide-200.json`](examples/fanout-wide-200.json) shows the group node and [`fanout-flaky.json`](examples/fanout-flaky.json) a dead child, the blocked join and the requeue path.
+
+![A 200-child fan-out in progress: the source has succeeded, the group node shows its children as a dot matrix coloured by state, the join waits with 36 of 200 in, and the inspector shows one child with its index, template and rendered input](docs/images/app/12-fan-out.png)
+
+Syntax: [Fan-out and fan-in](docs/workflow-definition.md#fan-out-and-fan-in). Design, locking and the interleavings checked: [ADR-0006](docs/adr/0006-dynamic-fan-out.md).
+
+### Highly available control plane (M6)
+
+The API can run as several replicas. Exactly one, the holder of a PostgreSQL session advisory lock, runs the lease reaper, the safety sweep, the outbox cleanup and the database gauges; every replica serves REST and event streams behind the dashboard's proxy, without sticky sessions. Leadership is an optimisation, not a safety argument: the reaper and the sweep stay correct when two replicas overlap, so a handover only delays work, and the dashboard shows the leader and every handover.
+
+Try it:
+
+```sh
+docker compose -f docker-compose.yml -f compose.ha.yml up -d --build --wait
+bash scripts/failover-demo.sh
+```
+
+The demo starts a run, kills a worker that holds a task and then the leader replica, prints how long the other replica took to take over and waits until its reaper has reclaimed the task and the run has succeeded. With the override the API is reached through the proxy at http://127.0.0.1:3000/api.
+
+![Internals page with the control-plane card: epoch 7, the leader since 02:52:13, the replica list with roles, and the last handover between two replicas with the gap the dashboard saw](docs/images/app/13-control-plane.png)
+
+Setup and rules for several replicas: [Several API replicas](docs/deployment.md#several-api-replicas), [`GET /cluster`](docs/api.md#cluster). Election, timing, split brain and measured handovers: [ADR-0007](docs/adr/0007-highly-available-control-plane.md).
+
+### Chaos actions (M7)
+
+The dashboard can break the system on purpose: kill a worker in the middle of a task, or stall the database for 1 to 15 s, then follow the recovery on a timeline (last heartbeat, kill, lease expiry, reclaim, new claim, run finished) with the measured times. A kill is a single-use command the worker polls for and carries out by halting itself, the same as `kill -9`; no Docker socket is involved.
+
+Chaos is **off by default** because these actions are destructive by design: with it off every `/chaos/` route is `404` and the controls are hidden. It is a demo and test feature and must never be enabled in production. When on, it still needs the operator token and accepts at most one action per 2 s across all replicas. Try it with two workers:
+
+```sh
+FLOWYARD_CHAOS_ENABLED=true docker compose up -d --build --wait --scale worker=2
+```
+
+Start a run of `examples/etl-15.json`, open it in the dashboard, pick the busy worker in the *Chaos* panel and press *Kill worker*.
+
+![Chaos timeline of a run whose worker was killed: last heartbeat, worker killed, lease ran out, reaper reclaimed the task, restarted worker claimed it, run succeeded, with the time to detect the dead worker, to the new claim and until the run finished](docs/images/app/10-chaos-timeline.png)
+
+Actions, settings and abuse resistance: [docs/chaos.md](docs/chaos.md).
+
+### Claim plan view (M9)
+
+The *Internals* page runs the worker's claim query under `EXPLAIN (ANALYZE, BUFFERS)` and shows the plan, its timings and buffer counts, and whether the claim uses the partial index over `READY` tasks, so it touches only claimable rows however much history the table holds. The capture runs inside a transaction that is always rolled back: nothing stays claimed or locked. The same data is served by `GET /internals/claim-plan`.
+
+![Internals page: the claim uses the partial index ix_task_instance_ready with 1,000 tasks ready, 0.04 ms to find the next task, and the plan tree with rows, times and buffers next to the claim query](docs/images/app/11-claim-plan.png)
+
+Response and safeguards: [Internals](docs/api.md#internals-get-internalsclaim-plan).
+
 ## Tech stack
 
 | Component | Path | Stack |
@@ -245,7 +302,7 @@ TICKET=$(curl -s -X POST -H "$AUTH" http://localhost:8080/events/tickets | sed '
 curl -N "http://localhost:8080/events?ticket=$TICKET&runId=<run-id>"
 ```
 
-The example uses `fail.randomly`, so some runs retry and a few may dead-letter a task. To see crash recovery, run more workers (`docker compose up --scale worker=3`) and `docker kill` one of them while a run is in progress. Every endpoint and event is listed in [docs/api.md](docs/api.md).
+The example uses `fail.randomly`, so some runs retry and a few may dead-letter a task. To see crash recovery, run more workers (`docker compose up --scale worker=3`) and `docker kill` one of them while a run is in progress. Every endpoint and event is listed in [docs/api.md](docs/api.md). Fan-out examples, chaos actions, the claim plan view and the two-replica setup are described under [Modules](#modules).
 
 ## Observability
 
@@ -267,19 +324,21 @@ Every metric, the example PromQL queries, the trace layout and the tracing switc
 
 ## Benchmarks
 
-`scripts/bench.sh` starts PostgreSQL, the API and the workers as a separate compose project and measures from database timestamps: 2,000 independent `echo` tasks in one run and split over 16 concurrent runs, a 30-task chain for claim latency, and recovery after a worker is killed. On one desktop machine (Docker Desktop on Windows, 8 slots per worker, one PostgreSQL 16 container), after [ADR-0004](docs/adr/0004-completion-without-run-lock.md):
+`scripts/bench.sh` starts PostgreSQL, the API and the workers as a separate compose project and measures from database timestamps: 2,000 independent `echo` tasks in one run and split over 16 concurrent runs, a 30-task chain for claim latency, and recovery after a worker is killed. On one desktop machine (Docker Desktop on Windows, 8 slots per worker, one PostgreSQL 16 container), after [ADR-0005](docs/adr/0005-event-delivery-without-per-row-notify.md):
 
 | Workers | Slots | Tasks/s | Tasks/s, 16 runs | Claim latency p50 / p99 (ms) |
 |---:|---:|---:|---:|---:|
-| 1 | 8 | 290 | 284 | 199 / 199 |
-| 2 | 16 | 294 | 280 | 189 / 199 |
-| 4 | 32 | 291 | 280 | 10 / 187 |
-| 8 | 64 | 297 | 290 | 6 / 162 |
-| 16 | 128 | 294 | 296 | 7 / 124 |
+| 1 | 8 | 436 | 624 | 199 / 199 |
+| 2 | 16 | 757 | 636 | 176 / 199 |
+| 4 | 32 | 1065 | 600 | 13 / 193 |
+| 8 | 64 | 731 | 619 | 6 / 188 |
+| 16 | 128 | 973 | 557 | 6 / 131 |
 
-Recovery with a 30 s lease, 10 s heartbeat and 5 s reaper interval, killing a worker during a 15 s `sleep` task: lease expiry 26.6 s after the kill, task reclaimed by the other worker after 29.0 s, run `SUCCEEDED` after 44.0 s, in 2 attempts.
+Recovery with a 30 s lease, 10 s heartbeat and 5 s reaper interval, killing a worker during a 15 s `sleep` task: lease expiry 26.5 s after the kill, task reclaimed by the other worker after 28.7 s, run `SUCCEEDED` after 43.7 s, in 2 attempts.
 
-Throughput does not grow with the worker count, and that is a property of the database, not of the workers. `echo` does no work, so this measures the coordination cost per task. Every claim, completion and log line issues `NOTIFY` through the event triggers, and PostgreSQL lets only one transaction at a time hold the notification queue lock, from just before its commit until its WAL flush: 96 % of the busy connections wait for it. ADR-0004 removed the earlier run-row bottleneck (16 concurrent runs now go as fast as one), but the ceiling moved to the notifying commits. The next step is an event outbox tailed by the API instead of `pg_notify` inside worker transactions (ADR-0005, in design). Tasks that do real work complete fewer times per second per slot and stay below this ceiling.
+Previous runs, after [ADR-0004](docs/adr/0004-completion-without-run-lock.md) and before ADR-0005, stayed near 290 to 297 tasks/s for any worker count; both comparisons are in [docs/benchmarks.md](docs/benchmarks.md).
+
+`echo` does no work, so this measures the coordination cost per task. Before ADR-0005 every claim, completion and log line issued `NOTIFY` through the event triggers, and PostgreSQL lets only one transaction at a time hold the notification queue lock: 96 % of the busy connections waited for it. The triggers now insert into an outbox table that the API polls, that wait is 0, and commits share WAL flushes again. A 2,000-task run lasts only 2 to 5 s, so these figures move by tens of percent from run to run; on longer 8,000-task runs 8 workers reach 1.05x to 1.3x of one worker. Throughput still does not keep growing with workers: each task commits four or five times synchronously, so the WAL flush (41 % of the busy connections wait for one) and CPU set the limit, near 600 to 800 tasks/s for long runs on this host. Tasks that do real work complete fewer times per second per slot and stay below this ceiling.
 
 ```sh
 bash scripts/bench.sh                                   # full run: 1, 2, 4, 8 and 16 workers, plus recovery
@@ -338,16 +397,30 @@ A security review of the whole stack was carried out and its findings were fixed
 | P3 | Leases, retries, DLQ: heartbeat renewal with deadline-based loss detection, lease reaper, full-jitter backoff, dead-letter queue with requeue, kill-worker container test | Done |
 | P4 | Live event stream (`LISTEN/NOTIFY` to SSE with tickets) and the dashboard: DAG graph, runs, task inspector, workflows, dead-letter page, browser end-to-end tests; plus operator-token authentication, run cancellation, the `http.call` destination policy and restricted database roles | Done |
 | P5 | Observability and performance: Prometheus metrics on a management port, OpenTelemetry traces from request to every task, Grafana dashboard, throughput and recovery benchmark, task completion without the run lock (ADR-0004) | Done |
-| Next | Event outbox instead of `pg_notify` in worker transactions, to lift the `NOTIFY` throughput ceiling (ADR-0005) | In design |
+| Outbox | Event outbox instead of `pg_notify` in worker transactions, lifting the `NOTIFY` throughput ceiling (ADR-0005) | Done |
 
-The optional highly available control plane is done (ADR-0007): several API replicas, leader election through a PostgreSQL advisory lock, a failover demo ([Deployment notes](docs/deployment.md#several-api-replicas), `compose.ha.yml`). Further optional modules are not scheduled yet.
+Optional modules ([Modules](#modules)):
+
+| Module | Scope | Status |
+|---|---|---|
+| M3 | Dynamic fan-out/fan-in: children created from a task's output in its success transaction, joins with fan-in data, live graph growth (ADR-0006) | Done |
+| M6 | Highly available control plane: several API replicas, leader election through a PostgreSQL advisory lock, shared stream tickets, failover demo (ADR-0007) | Done |
+| M7 | Chaos actions: kill a worker or stall the database from the dashboard, recovery timeline ([docs/chaos.md](docs/chaos.md)) | Done |
+| M9 | Claim plan view: `EXPLAIN ANALYZE` of the claim query on the Internals page | Done |
+| M1 | Workflow-as-code: a DSL or SDK to define workflows in code instead of JSON | Planned |
+| M2 | Triggers: cron schedules and webhooks that start runs | Planned |
+| M4 | Run replay and time travel: step through a finished run's history | Planned |
+| M5 | Fair scheduling between workflows or tenants sharing the worker pool | Planned |
+| M8 | Polyglot worker: task handlers written in languages other than Java | Planned |
 
 ### Known limitations
 
 - **One operator token.** There are no user accounts, roles or per-user audit; whoever holds the token can do everything (see [Security notes](#security-notes)).
 - **At-least-once, not exactly-once.** A worker that loses its lease, or whose run is cancelled, can still have caused side effects before it noticed; handlers must be idempotent, which is what idempotency keys are for.
-- **One leader at a time.** The API can run as several replicas behind the dashboard's proxy (`docker compose -f docker-compose.yml -f compose.ha.yml up -d --build --wait`, see [Deployment notes](docs/deployment.md#several-api-replicas)). Exactly one replica, elected through a PostgreSQL advisory lock, runs the lease reaper, the safety sweep, the outbox cleanup and the database gauges; another takes over in about a second when it dies and within 7 s when it freezes, and during that gap reclaims of crashed workers' tasks wait. Stream tickets and the chaos limits are shared through the database; event ids are numbered per replica, so a client that reconnects reloads. The election needs a direct connection or a session-mode pooler.
-- **Throughput is bounded by `NOTIFY`.** There is no event outbox yet: every claim, completion and log line notifies inside its transaction, and PostgreSQL serialises notifying commits, so on the benchmark host throughput stays near 290 to 297 tasks/s for 1 to 16 workers ([Benchmarks](#benchmarks)). An outbox is the next step (ADR-0005, in design).
+- **Leader handover leaves a gap.** With several API replicas, reclaims of crashed workers' tasks wait while the leader changes: about a second when it dies, at most 7 s when it freezes. The election needs a direct connection or a session-mode pooler, and the HA override file needs Docker Compose 2.24 or later (`ports: !reset []`) ([Several API replicas](docs/deployment.md#several-api-replicas)).
+- **Fan-out has no failure tolerance and no nesting.** A join runs only when every child succeeded; one dead child fails the run until it is requeued. A fan-out cannot be sourced from another fan-out, and a fan-out has no parent other than its source ([ADR-0006](docs/adr/0006-dynamic-fan-out.md)).
+- **Chaos is demo-grade.** It is meant for a local stack: the API and the workers share one database role, so anyone with the application's database credentials could queue a halt without the token or the rate limit. Keep it off outside demos ([Abuse resistance](docs/chaos.md#abuse-resistance)).
+- **Throughput is bounded by commits.** Each task commits four or five times synchronously, so on the benchmark host long runs end near 600 to 800 tasks/s whatever the worker count ([docs/benchmarks.md](docs/benchmarks.md)).
 - **Claiming polls.** Workers poll the database with an adaptive interval (200 ms, backing off to 2 s when idle), so a task that becomes ready on idle workers waits up to one poll interval.
 - **No event replay.** A client that reconnects to the event stream reloads the run instead of resuming from `Last-Event-ID`.
 - **Handlers are compiled into the worker.** There is no code upload, by design.
@@ -360,12 +433,13 @@ Flowyard/
 ├── worker/                Worker: claim loop, heartbeats, task runner, handler registry, built-in handlers
 ├── common/                Shared execution SQL, retry policy, backoff, lease reaper, dead letters, cancellation, workflow validation
 ├── web/                   React dashboard (Vite, React Flow) and Playwright end-to-end tests
-├── examples/              Example workflow definitions (etl-15.json)
-├── scripts/               smoke.sh for a running stack, bench.sh benchmark, database role setup
+├── examples/              Example workflow definitions (etl-15.json, fan-out examples)
+├── scripts/               smoke.sh for a running stack, bench.sh benchmark, failover-demo.sh, database role setup
 ├── observability/         OTel collector, Prometheus, Tempo and Grafana configuration and dashboard
-├── docs/                  API, deployment, execution model, definition format, observability, benchmarks, ADRs, screenshots
+├── docs/                  API, deployment, execution model, definition format, observability, benchmarks, chaos, ADRs, screenshots
 ├── .github/workflows/     CI: backend, web, compose smoke test, end-to-end tests, benchmark smoke run
 ├── docker-compose.yml     PostgreSQL, api, worker and web, plus the observability profile
+├── compose.ha.yml         Override for two API replicas and two workers
 └── build.gradle.kts       Gradle multi-module build
 ```
 
@@ -379,7 +453,8 @@ Flowyard/
 | [docs/execution-model.md](docs/execution-model.md) | Claim, heartbeats, attempt timeout, fencing, completion and promotion, retry policy, lease reaper, dead-letter queue, cancel, safety sweep, shutdown, settings, tests |
 | [docs/observability.md](docs/observability.md) | The `observability` profile, management ports, every metric, example PromQL queries, trace layout, switching tracing on and off |
 | [docs/benchmarks.md](docs/benchmarks.md) | Throughput, claim latency and recovery numbers, before and after ADR-0004, method, why throughput does not grow with workers, caveats |
-| [docs/adr/](docs/adr/) | Architecture decision records: [0001](docs/adr/0001-postgres-skip-locked-queue.md) PostgreSQL SKIP LOCKED as the task queue, [0002](docs/adr/0002-lease-fencing-tokens.md) leases, heartbeats and fencing tokens, [0003](docs/adr/0003-sse-over-websockets.md) Server-Sent Events for the live dashboard, [0004](docs/adr/0004-completion-without-run-lock.md) task completion without the run lock |
+| [docs/adr/](docs/adr/) | Architecture decision records: [0001](docs/adr/0001-postgres-skip-locked-queue.md) PostgreSQL SKIP LOCKED as the task queue, [0002](docs/adr/0002-lease-fencing-tokens.md) leases, heartbeats and fencing tokens, [0003](docs/adr/0003-sse-over-websockets.md) Server-Sent Events for the live dashboard, [0004](docs/adr/0004-completion-without-run-lock.md) task completion without the run lock, [0005](docs/adr/0005-event-delivery-without-per-row-notify.md) event delivery without per-row `NOTIFY`, [0006](docs/adr/0006-dynamic-fan-out.md) dynamic fan-out and fan-in, [0007](docs/adr/0007-highly-available-control-plane.md) highly available control plane |
+| [docs/chaos.md](docs/chaos.md) | Chaos actions: turning them on, worker kill and database stall, events and timeline, abuse resistance, settings, tests |
 
 ## Contributing
 
