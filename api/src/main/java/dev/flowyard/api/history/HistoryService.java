@@ -78,10 +78,12 @@ public class HistoryService {
                            ORDER BY h.seq), '[]')::text
                     FROM run_history h
                     WHERE h.run_id = r.id AND h.seq > greatest(:afterSeq, m.first_seq - 1)
-                      AND h.seq - greatest(:afterSeq, m.first_seq - 1) <= :limit) AS entries,
+                      AND h.seq <= least(greatest(:afterSeq, m.first_seq - 1),
+                                       9223372036854775807 - :limit) + :limit) AS entries,
                    (SELECT count(*) FROM run_history h
                     WHERE h.run_id = r.id AND h.seq > greatest(:afterSeq, m.first_seq - 1)
-                      AND h.seq - greatest(:afterSeq, m.first_seq - 1) <= :limit) AS returned
+                      AND h.seq <= least(greatest(:afterSeq, m.first_seq - 1),
+                                       9223372036854775807 - :limit) + :limit) AS returned
             FROM run r LEFT JOIN run_history_meta m ON m.run_id = r.id
             WHERE r.id = :runId""";
 
