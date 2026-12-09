@@ -28,6 +28,8 @@ class HistoryBacklogIT {
 
     private static final ObjectMapper MAPPER = new ObjectMapper();
     private static final int K = 1000;
+    /** A 500-entry page reads its entries and a few index pages, however long the run's history or backlog is. */
+    private static final long READ_BUFFERS = 300;
 
     @Test
     void aLargeBacklogIsWorkedOffInBoundedUnits() throws Exception {
@@ -92,6 +94,8 @@ class HistoryBacklogIT {
             // Work 90 % of the big run off, killing the sequencer's connection once in the middle.
             int units = 0;
             boolean killed = false;
+            List<Long> reads = new ArrayList<>();
+            List<Long> readBuffers = new ArrayList<>();
             while (db.jdbc.queryForObject("SELECT count(*) FROM run_history_inbox WHERE run_id = ?", Long.class, big)
                     > 30_000) {
                 assertThat(sequencer.unit(big)).isNotEqualTo(HistorySequencer.UnitResult.BUSY);
@@ -110,9 +114,24 @@ class HistoryBacklogIT {
                 }
                 long t0 = System.nanoTime();
                 db.historyService().page(big, 0, 500);
-                assertThat(Duration.ofNanos(System.nanoTime() - t0)).as("history read").isLessThan(
-                        Duration.ofMillis(100));
+                reads.add(System.nanoTime() - t0);
+                // Once the run has history (an empty table is legitimately scanned), vacuumed and analyzed as
+                // autovacuum keeps it: the moves delete faster than its naptime, and the inbox probe of the page
+                // would otherwise walk the dead index entries of the moved rows.
+                if (units % 10 == 1 && db.jdbc.queryForObject("SELECT next_seq > 1 FROM run_history_meta "
+                        + "WHERE run_id = ?", Boolean.class, big)) {
+                    admin.execute("VACUUM (ANALYZE) run_history, run_history_inbox");
+                    readBuffers.add(explain(db, HistoryService.PAGE, Map.of("runId", big, "afterSeq", 0L,
+                            "limit", 500)));
+                }
             }
+            // The read's cost is checked by its plan and buffers above; the wall clock is only a coarse median
+            // (a single read on a busy runner can exceed any tight bound).
+            assertThat(readBuffers).as("history read buffers, every 10 units").hasSizeGreaterThan(10)
+                    .allMatch(b -> b < READ_BUFFERS);
+            reads.sort(null);
+            assertThat(Duration.ofNanos(reads.get(reads.size() / 2))).as("median history read").isLessThan(
+                    Duration.ofMillis(100));
             HistorySequencer.Mark late = sequencer.takeMark();
             while (sequencer.ripen() == null || sequencer.current().n() < late.n()) {
                 Thread.sleep(5);

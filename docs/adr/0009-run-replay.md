@@ -1152,6 +1152,14 @@ Backend:
   300,000-entry backlog; the mark-order mutant of test 4 is shown as the concrete interleaving (a writer with xid `> N`
   drawing an id `< V` when `N` is drawn first); "the same with the previous worker's SQL" in test 6 is the current SQL,
   since no worker statement changed; the hot standby of test 4 is a real streaming replica (`pg_basebackup -R`).
+- History page window: the upper bound is written as `seq <= least(start, max - limit) + limit` (overflow-safe and
+  an index bound); `seq - start <= limit` was a filter, so the first page read every later entry of the run.
+  Test 11 checks reads by `EXPLAIN (ANALYZE, BUFFERS)` of the page query every 10 units once the run has history (no
+  sequential scan of inbox or history, a fixed buffer bound, tables vacuumed and analyzed as autovacuum keeps them);
+  the 100 ms is kept as the median of all reads, since one wall-clock sample on a shared runner is not a cost.
+- The unit deletes take their keys as arrays (`last_id = ANY (ARRAY(...))`, `xid = ANY (...)`, `ctid = ANY (...)`):
+  with analyzed statistics the planner joined `picked` to a sequential scan of the whole inbox (114,000 rows for one
+  1,000-entry move). Test 11 found it once it analyzed the tables.
 - Bench: the lag p99 and the settle time are computed from the run's `run_history` rows (`sequenced_at - ts`, and
   `max(sequenced_at) - run.finished_at`), the exact per-entry values the histogram would hold; the rare paths run the
   statements of `RunCancellation`, `DeadLetters` and the completion in one psql transaction timed with `\timing`, on
