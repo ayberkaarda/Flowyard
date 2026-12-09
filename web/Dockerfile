@@ -11,7 +11,8 @@ COPY . .
 RUN pnpm build
 
 # ---- Serve ----
-FROM nginx:alpine
+# Pinned: nginx.conf needs `resolve` on upstream servers (open source nginx 1.27.3 or later).
+FROM nginx:1.30.8-alpine
 COPY nginx.conf /etc/nginx/conf.d/default.conf
 COPY --from=build /app/dist /usr/share/nginx/html
 EXPOSE 80
