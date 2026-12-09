@@ -64,6 +64,22 @@ class EventHubTest {
     }
 
     @Test
+    void anEventWithASourceRunAlsoReachesTheSourceRunsStream() {
+        UUID run = UUID.randomUUID();
+        UUID source = UUID.randomUUID();
+        Subscription byRun = hub.subscribe(run);
+        Subscription bySource = hub.subscribe(source);
+        Subscription other = hub.subscribe(UUID.randomUUID());
+
+        hub.publish("run.rerun_created", run, "{}", source);
+        hub.publish("run.state_changed", run, "{}");
+
+        assertThat(drain(byRun)).extracting(StreamEvent::id).containsExactly(1L, 2L);
+        assertThat(drain(bySource)).extracting(StreamEvent::id).containsExactly(1L);
+        assertThat(drain(other)).isEmpty();
+    }
+
+    @Test
     void closedSubscriptionsAreRemovedAndTheLimitIsEnforced() {
         Subscription first = hub.subscribe(null);
         hub.subscribe(null);
