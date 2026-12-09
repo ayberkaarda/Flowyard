@@ -517,3 +517,33 @@ The API creates a run when a cron slot, manual trigger action or authenticated w
 Run creation is enclosed in a savepoint. If workflow validation or run creation fails, the savepoint is rolled back and the outer transaction records a `FAILED` firing without a run. A missed slot handled by `SKIP` records a `SKIPPED` firing. If the transaction itself fails, its run and firing row both roll back, so the scheduler or sender can retry the same slot or delivery safely. The webhook deduplication key uses the timestamp and raw body, so a retry with those same signed bytes returns the original firing result.
 
 A successful run and its `STARTED` firing commit together. The run's state event is published before its `trigger.fired` event, which includes the run id. Run and task execution after creation follow the same worker claim, lease, retry and completion rules described above; trigger-level exactly-once creation does not make task handler side effects exactly once.
+## Run history
+
+Every state change of a run created by this version is also written, in the transaction that makes it, into the
+logged table `run_history_inbox` ([ADR 0009](adr/0009-run-replay.md)): the existing event triggers call
+`flowyard_history_append` (task and run state changes), an insert trigger records the children a fan-out creates, and
+run creation writes `RUN_CREATED` with its `run_history_meta` row (the run's eligibility and cap). The hot
+transactions gain one heap insert and one index entry per recorded change, no lock another transaction waits on, no
+round trip and no commit. The rare paths tag their changes with a cause (`CANCEL`, `REQUEUE`, `REAPER`, `SWEEP`), and
+the two failure statements tag the transaction with the failure reason that the attempt's ending records.
+
+The leader's `history-sequencer` (every 250 ms, on its own connection `flowyard-history`) moves each finished
+transaction of a run into `run_history`, numbered in the order of the transaction's last inbox id for that run. It
+moves a transaction only when it has finished and nothing that sorts before it can still appear: a mark `(V, N)`
+(`nextval` of the inbox sequence, then a fresh transaction id) is ripe once the snapshot's `xmin` passes `N`, and a
+transaction is admitted when its xid is `<= N` and its last id `<= V`. The result does not depend on which replica
+sequences or when. Work is done per run in units of at most `sequencer-batch-rows` entries, each one transaction
+under a per-run advisory lock (class `1179408712`, "FLYH") that no execution transaction takes; a run's pinned target
+in `run_history_meta` lets another replica continue after a leader change. An open transaction anywhere in the
+cluster (also another database, or a prepared transaction) holds the marks back: nothing is lost or reordered, the
+inbox grows and `flowyard_history_settle_lag_seconds` shows it.
+
+Runs from before the upgrade have no meta row: their entries are discarded (`flowyard_history_discarded_entries_total
+{reason="unrecorded"}`). Entries beyond a run's cap are discarded whole transactions at a time (`truncated`). The
+leader's `history-pruner` deletes the history of a run at rest `retention` (30 days) after its last entry, in batches
+that wait for no lock. After a logical restore (`pg_dump`/`pg_restore`) start the API before any worker: at startup it
+compares the cluster's `system_identifier` with the stored one and, on a change, sequences the imported inbox and
+resets the cursors under an exclusive inbox lock.
+
+Re-run from a node reads the source run under `FOR SHARE` (a requeue of the source waits for it, and it waits for a
+requeue in flight) and inserts the new run, its copied rows, its re-run rows and its history in one transaction.
