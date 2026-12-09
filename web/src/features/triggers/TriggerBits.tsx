@@ -6,7 +6,7 @@ import type { DisplayState } from '../../domain/taskState';
 import { shortId } from '../../domain/format';
 import { cronInWords } from './cronWords';
 import { SOURCE_LABEL, missedText } from './labels';
-import { relative, sameWallTime, zoneCity, zoneDayTime } from './time';
+import { localNote, needsSeconds, relative, sameWallTime, zoneCity, zoneDayTime } from './time';
 
 const OUTCOME: Record<FiringOutcome, { state: DisplayState; label: string }> = {
   STARTED: { state: 'succeeded', label: 'Started' },
@@ -96,6 +96,7 @@ export function NextFire({ trigger, now, zone }: { trigger: Trigger; now: number
     );
   }
   const tz = trigger.cron.timezone;
+  const seconds = needsSeconds([at], trigger.cron.normalized);
   return (
     <div className="tg-two">
       <span className="tg-rel" data-testid="next-fire">
@@ -103,10 +104,10 @@ export function NextFire({ trigger, now, zone }: { trigger: Trigger; now: number
       </span>
       <span className="sub">
         {sameWallTime(at, tz, zone) ? (
-          <>{zoneDayTime(at, tz)}, your zone too</>
+          <>{zoneDayTime(at, tz, seconds)}, your zone too</>
         ) : (
           <>
-            {zoneDayTime(at, tz)} {zoneCity(tz)} · {zoneDayTime(at, zone).split(', ')[1]} your time
+            {zoneDayTime(at, tz, seconds)} {zoneCity(tz)} · {localNote(at, tz, zone, seconds)}
           </>
         )}
       </span>

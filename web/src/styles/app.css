@@ -3534,14 +3534,14 @@ button.grp:hover {
 .tg-rail li {
   position: relative;
   display: grid;
-  grid-template-columns: 22px 96px 70px minmax(0, 1fr) auto;
+  grid-template-columns: 22px 96px max-content minmax(0, 1fr) auto;
   align-items: center;
   column-gap: 12px;
   height: 48px;
 }
 
 .tg-rail--compact li {
-  grid-template-columns: 22px 96px 70px minmax(0, 1fr);
+  grid-template-columns: 22px 96px max-content minmax(0, 1fr);
 }
 
 .tg-rail li::before {
@@ -3602,6 +3602,8 @@ button.grp:hover {
   color: var(--fy-ink-3);
   font-size: 13px;
   white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .tg-rail__in {
@@ -4087,7 +4089,7 @@ button.grp:hover {
   }
 
   .tg-rail li {
-    grid-template-columns: 22px 84px 60px minmax(0, 1fr);
+    grid-template-columns: 22px 84px max-content minmax(0, 1fr);
   }
 
   .tg-rail__here {

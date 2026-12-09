@@ -140,3 +140,23 @@ export function untilClock(ms: number): string {
   if (minutes >= 1440) return `${Math.floor(minutes / 1440)} d`;
   return `${Math.floor(minutes / 60)}:${String(minutes % 60).padStart(2, '0')}`;
 }
+
+/** Whether a schedule has slots within a minute of each other's wall time, so seconds must show. */
+export function needsSeconds(times: readonly string[], normalized?: string | null): boolean {
+  const secondsField = normalized?.trim().split(/\s+/)[0];
+  if (secondsField !== undefined && secondsField !== '' && secondsField !== '0' && normalized?.trim().split(/\s+/).length === 6) return true;
+  return times.some((t) => {
+    const d = new Date(t);
+    return !Number.isNaN(d.getTime()) && d.getUTCSeconds() !== 0;
+  });
+}
+
+/**
+ * A slot as the browser's clock reads it, beside the trigger's own: "your zone too", "00:00 your
+ * time", or with the local date when it falls on another day there ("Wed 9 Dec, 23:00 your time").
+ */
+export function localNote(iso: string, triggerZone: string, zone: string, seconds = false): string {
+  if (sameWallTime(iso, triggerZone, zone)) return 'your zone too';
+  const time = zoneTime(iso, zone, seconds);
+  return zoneDay(iso, zone) === zoneDay(iso, triggerZone) ? `${time} your time` : `${zoneDay(iso, zone)}, ${time} your time`;
+}
