@@ -124,7 +124,10 @@ test('replays a finished fan-out run and re-runs it from the join', async ({ pag
   expect(await graphStates(page)).toEqual(live);
 
   // Re-run from the join: the plan, then a double submit that makes one run.
-  await page.locator('[data-task-key="collect"]').click();
+  // The live view may already have picked the join; a second click would unselect it.
+  const join = page.locator('[data-task-key="collect"]');
+  if ((await join.getAttribute('aria-pressed')) !== 'true') await join.click();
+  await expect(join).toHaveAttribute('aria-pressed', 'true');
   await page.getByTestId('replay-task').getByRole('button', { name: 'Re-run from here' }).click();
   const dialog = page.getByTestId('rerun-dialog');
   await expect(dialog.getByTestId('rerun-counts')).toBeVisible();
