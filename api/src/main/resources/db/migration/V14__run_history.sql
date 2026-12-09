@@ -122,75 +122,60 @@ BEGIN
             nullif(current_setting('flowyard.history_cause', true), ''), p_ts, p_data);
 END $$;
 
--- V9's task trigger function, plus one TASK_STATE entry per state change: the resulting row fields (NEW), the values
--- written for the lease and availability, and the attempt that ended (from OLD) with its outcome. The failure reason
--- comes from the transaction-local setting flowyard.history_failure, bound by the single-row failure statements of
--- AttemptFailures; '' (a pooled connection after a transaction that set it) counts as unset.
-CREATE OR REPLACE FUNCTION flowyard_notify_task() RETURNS trigger
+-- TASK_STATE: one entry per task state change, written once per UPDATE statement from its transition tables (one
+-- INSERT ... SELECT for all rows of a bulk cancel, requeue or promotion). The transaction's xid is read first, then the
+-- ids are drawn row by row in ascending task id (the order of every multi-row lock of a run), while the statement's row
+-- locks are held. Each entry carries the resulting row fields (NEW), the values written for the lease and availability,
+-- and the attempt that ended (from OLD) with its outcome. The failure reason comes from the transaction-local setting
+-- flowyard.history_failure, bound by the single-row failure statements of AttemptFailures; '' (a pooled connection
+-- after a transaction that set it) counts as unset. V9's row trigger keeps writing the events, unchanged.
+CREATE FUNCTION flowyard_history_task_states() RETURNS trigger
     LANGUAGE plpgsql
 AS $$
 DECLARE
-    payload text;
+    tx      xid8;
+    cause   text;
     failure text;
-    outcome text;
 BEGIN
-    IF OLD.state IS DISTINCT FROM NEW.state THEN
-        payload := json_build_object(
-            'type', 'task.state_changed',
-            'runId', NEW.run_id,
-            'taskId', NEW.id,
-            'taskKey', NEW.task_key,
-            'state', NEW.state,
-            'previousState', OLD.state,
-            'attempt', NEW.attempt,
-            'workerId', NEW.worker_id,
-            'leaseUntil', flowyard_iso(NEW.lease_until),
-            'availableAt', flowyard_iso(NEW.available_at),
-            'error', left(NEW.error, 1000),
-            'ts', flowyard_iso(NEW.updated_at))::text;
-        IF OLD.state = 'RUNNING' THEN
-            failure := nullif(current_setting('flowyard.history_failure', true), '');
-            outcome := CASE
-                WHEN NEW.state = 'SUCCEEDED' THEN 'SUCCEEDED'
-                WHEN NEW.state = 'READY' AND NEW.attempt < OLD.attempt THEN 'RELEASED'
-                WHEN NEW.state = 'READY' AND failure IS NOT NULL THEN 'RETRY'
-                WHEN NEW.state = 'READY' THEN 'ENDED_UNRECORDED'
-                ELSE NEW.state END;
-            IF outcome NOT IN ('RETRY', 'DEAD') THEN
-                failure := NULL;
-            END IF;
-        END IF;
-        PERFORM flowyard_history_append(NEW.run_id, 'TASK_STATE', NEW.id, NEW.task_key, NEW.updated_at,
-            jsonb_build_object(
-                'state', NEW.state,
-                'previousState', OLD.state,
-                'attempt', NEW.attempt,
-                'workerId', NEW.worker_id,
-                'error', left(NEW.error, 4000),
-                'errorTruncated', coalesce(char_length(NEW.error) > 4000, false),
-                'leaseUntil', flowyard_iso(NEW.lease_until),
-                'availableAt', flowyard_iso(NEW.available_at),
-                'attemptEnded', CASE WHEN OLD.state = 'RUNNING' THEN jsonb_build_object(
-                    'attempt', OLD.attempt, 'workerId', OLD.worker_id, 'outcome', outcome, 'failure', failure) END));
-    ELSIF NEW.state = 'RUNNING' THEN
-        payload := json_build_object(
-            'type', 'task.lease_renewed',
-            'runId', NEW.run_id,
-            'taskId', NEW.id,
-            'taskKey', NEW.task_key,
-            'workerId', NEW.worker_id,
-            'leaseUntil', flowyard_iso(NEW.lease_until),
-            'ts', flowyard_iso(clock_timestamp()))::text;
-    ELSE
-        RETURN NULL;
-    END IF;
-    IF octet_length(payload) > 7900 THEN
-        -- Task keys are short and validated; only a pathological error text gets here. Drop it.
-        payload := (payload::jsonb - 'error' || jsonb_build_object('error', NULL, 'truncated', true))::text;
-    END IF;
-    INSERT INTO event_outbox (payload) VALUES (payload);
+    tx := pg_current_xact_id();
+    cause := nullif(current_setting('flowyard.history_cause', true), '');
+    failure := nullif(current_setting('flowyard.history_failure', true), '');
+    INSERT INTO run_history_inbox (run_id, xid, id, kind, task_id, task_key, cause, ts, data)
+    SELECT c.run_id, tx, nextval('run_history_inbox_id_seq'), 'TASK_STATE', c.id, c.task_key, cause, c.updated_at,
+           c.data
+    FROM (SELECT n.run_id, n.id, n.task_key, n.updated_at, jsonb_build_object(
+                     'state', n.state,
+                     'previousState', o.state,
+                     'attempt', n.attempt,
+                     'workerId', n.worker_id,
+                     'error', left(n.error, 4000),
+                     'errorTruncated', coalesce(char_length(n.error) > 4000, false),
+                     'leaseUntil', flowyard_iso(n.lease_until),
+                     'availableAt', flowyard_iso(n.available_at),
+                     'attemptEnded', CASE WHEN o.state = 'RUNNING' THEN jsonb_build_object(
+                         'attempt', o.attempt,
+                         'workerId', o.worker_id,
+                         'outcome', CASE
+                             WHEN n.state = 'SUCCEEDED' THEN 'SUCCEEDED'
+                             WHEN n.state = 'READY' AND n.attempt < o.attempt THEN 'RELEASED'
+                             WHEN n.state = 'READY' AND failure IS NOT NULL THEN 'RETRY'
+                             WHEN n.state = 'READY' THEN 'ENDED_UNRECORDED'
+                             ELSE n.state END,
+                         'failure', CASE
+                             WHEN n.state = 'DEAD' THEN failure
+                             WHEN n.state = 'READY' AND n.attempt >= o.attempt THEN failure END) END) AS data
+          FROM changed_new n JOIN changed_old o ON o.id = n.id
+          WHERE o.state IS DISTINCT FROM n.state
+          ORDER BY n.id
+          OFFSET 0) c;
     RETURN NULL;
 END $$;
+
+CREATE TRIGGER task_instance_history_states
+    AFTER UPDATE ON task_instance
+    REFERENCING OLD TABLE AS changed_old NEW TABLE AS changed_new
+    FOR EACH STATEMENT
+EXECUTE FUNCTION flowyard_history_task_states();
 
 -- V9's run trigger function, plus one RUN_STATE entry per state change (none on insert: RunCreator writes
 -- RUN_CREATED).
