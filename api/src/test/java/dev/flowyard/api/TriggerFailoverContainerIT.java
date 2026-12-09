@@ -217,23 +217,33 @@ class TriggerFailoverContainerIT {
     }
 
     private UUID trigger(GenericContainer<?> api, String name, String workflow) throws Exception {
+        return UUID.fromString(createTrigger(api, name, workflow).path("id").asText());
+    }
+
+    private JsonNode createTrigger(GenericContainer<?> api, String name, String workflow) throws Exception {
         HttpResponse<String> created = call(api, "POST", "/triggers", """
                 {"name": "%s", "kind": "CRON", "workflow": {"name": "%s"}, "cron": {"expression": "*/2 * * * * *",
                  "timezone": "UTC", "missedRunPolicy": "RUN_ALL", "catchUpLimit": 100}}""".formatted(name, workflow));
         assertThat(created.statusCode()).as(created.body()).isEqualTo(201);
-        return UUID.fromString(mapper.readTree(created.body()).path("id").asText());
+        return mapper.readTree(created.body());
     }
 
-    /** Every 2 s slot of the trigger in [from, to] has exactly one row, fired as SCHEDULE. */
+    /**
+     * Every 2 s slot of the trigger in [from, to] has exactly one row, fired as SCHEDULE: the complete expected list
+     * of slots (from rounded up to the next 2 s boundary) equals the observed one.
+     */
     private void everySlotOnceOnTime(UUID trigger, Instant from, Instant to) {
         List<Map<String, Object>> slots = rows("""
-                SELECT extract(epoch FROM scheduled_for)::bigint AS slot, count(*) AS n,
+                SELECT (extract(epoch FROM scheduled_for) * 1000)::bigint AS slot, count(*) AS n,
                        string_agg(source || '/' || outcome, ',') AS what
                 FROM trigger_firing WHERE trigger_id = ? AND scheduled_for BETWEEN ? AND ?
                 GROUP BY 1 ORDER BY 1""", trigger, java.sql.Timestamp.from(from), java.sql.Timestamp.from(to));
-        long first = (from.getEpochSecond() + 1) / 2 * 2;
-        long last = to.getEpochSecond() / 2 * 2;
-        assertThat(slots).as("slots of " + trigger).hasSize((int) ((last - first) / 2 + 1));
+        List<Long> expected = new ArrayList<>();
+        for (long slot = Math.ceilDiv(from.toEpochMilli(), 2000) * 2000; slot <= to.toEpochMilli(); slot += 2000) {
+            expected.add(slot);
+        }
+        assertThat(slots.stream().map(r -> ((Number) r.get("slot")).longValue()).toList()).as("slots of " + trigger)
+                .isEqualTo(expected);
         for (Map<String, Object> slot : slots) {
             assertThat(((Number) slot.get("n")).longValue()).as("rows of slot " + slot.get("slot")).isEqualTo(1);
             assertThat(slot.get("what")).as("slot " + slot.get("slot")).isEqualTo("SCHEDULE/STARTED");
@@ -309,7 +319,10 @@ class TriggerFailoverContainerIT {
         GenericContainer<?> api3 = api("api-3");
         assertThat(leader(api3)).isEqualTo(survivorId);
         long frozenEpoch = cluster(api3).path("term").path("epoch").asLong();
-        UUID held = trigger(api3, "hold-me", "tick");
+        JsonNode heldTrigger = createTrigger(api3, "hold-me", "tick");
+        UUID held = UUID.fromString(heldTrigger.path("id").asText());
+        // The slot the frozen leader will hold: the first one of the trigger, known before anything is frozen.
+        Instant heldFirst = Instant.parse(heldTrigger.path("cron").path("nextFireAt").asText());
         await("the survivor to hold a row", Duration.ofSeconds(20),
                 () -> survivor.getLogs().contains("Test hook: holding trigger " + held) ? true : null);
         docker.pauseContainerCmd(survivor.getContainerId()).exec();
@@ -329,9 +342,6 @@ class TriggerFailoverContainerIT {
         Instant windowEnd = dbNow().minusSeconds(3);
 
         everySlotOnceOnTime(every2s, windowStart, windowEnd);
-        Number heldMillis = query("SELECT (extract(epoch FROM min(scheduled_for)) * 1000)::bigint FROM "
-                + "trigger_firing WHERE trigger_id = ?", held);
-        Instant heldFirst = Instant.ofEpochMilli(heldMillis.longValue());
         everySlotOnceOnTime(held, heldFirst, windowEnd);
         assertThat(rows("SELECT outcome FROM trigger_firing WHERE outcome = 'SKIPPED' OR source = 'CATCH_UP'"))
                 .isEmpty();
