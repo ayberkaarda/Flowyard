@@ -984,8 +984,9 @@ three repetitions, medians in `docs/benchmarks.md`.
 
 Gates:
 
-- **Throughput**: 2,000 and 8,000 `echo` tasks, 1 and 8 workers, and 16 concurrent runs: every median of three
-  repetitions at least 90 % of the baseline (`main`) measured just before.
+- **Throughput**: 2,000 and 8,000 `echo` tasks, 1 and 8 workers, and 16 concurrent runs: every median of five
+  repetitions at least 90 % of the baseline (`main`) measured just before, after a 2,000-task warm-up per worker
+  count, with the workers' idle poll backoff bounded at 200 ms for both (see the deviation "Bench method" below).
 - **Rare paths**, elapsed time of the transaction: a wide promotion (one parent, 2,000 children), a cancel and a
   requeue of a 10,000-task run: each at most 25 % slower than the baseline.
 - **Waiting**: during the 8-worker 8,000-task run, `pg_stat_activity` is sampled every 100 ms for the backends
@@ -1160,6 +1161,24 @@ Backend:
 - The unit deletes take their keys as arrays (`last_id = ANY (ARRAY(...))`, `xid = ANY (...)`, `ctid = ANY (...)`):
   with analyzed statistics the planner joined `picked` to a sequential scan of the whole inbox (114,000 rows for one
   1,000-entry move). Test 11 found it once it analyzed the tables.
+- Bench method (throughput gate): five repetitions instead of three, a 2,000-task warm-up instead of 200, and the
+  workers' idle poll backoff bounded at 200 ms (`FLOWYARD_WORKER_MAX_POLL_INTERVAL`, product default 2 s) for the
+  baseline and the branch alike; the threshold and the tasks/s definition are unchanged. Backed off to 2 s, a worker
+  claimed a new run 0.2 to 2.2 s after its creation, as long as a 2,000-task run on 8 workers, so that case swung
+  between about 550 and 1,400 tasks/s on one commit and three repetitions decided nothing; with 200 tasks of warm-up
+  the first repetition after scaling to 8 workers ran 15 to 25 % slow. With the bound the first claim is 0.2 to
+  0.5 s (reported as `first_claim_s.*`) and the 8-worker 2,000-task case measured 101 % of `main` over ten
+  interleaved repetitions. Interleaved A/B runs (fresh stack per repetition, `main`, `2290244` and this branch) also
+  showed that the array-keyed unit deletes cost no throughput: 8,000 tasks 96.8 % (1 worker) and 99.7 % (8 workers)
+  of `2290244`.
+- Bench round with that method (`build/bench/gate-baseline5.md`, `gate-branch9.md`): every gate passes except 8
+  workers, 8,000 tasks, at 79.7 % of `main` (1 worker 96.1 %, 2,000 tasks 93.2 % and 91.2 %, 16 runs 98.1 % and
+  106.7 %; waits, settle 0.16 s, lag p99 0.73 s and the rare paths pass). Over all 27 warm repetitions of that case
+  in the interleaved runs and this round the branch median is 90.8 % of `main`'s: the cost sits at the threshold.
+  Its cause is commit flushing, not locks: the workers' active samples are 49 % `LWLock:WALWrite` and 36 % CPU
+  (PostgreSQL itself uses about two cores), and the branch writes 1.8 times the WAL per task (5.7 against 3.2 KB:
+  about 1.5 KB from the sequencer's move, 0.3 KB from staging, 0.7 KB from the two inbox rows). Open, for an
+  amendment: the WAL levers (shrinking the entry and the staging rows); no gate threshold is changed.
 - Bench: the lag p99 and the settle time are computed from the run's `run_history` rows (`sequenced_at - ts`, and
   `max(sequenced_at) - run.finished_at`), the exact per-entry values the histogram would hold; the rare paths run the
   statements of `RunCancellation`, `DeadLetters` and the completion in one psql transaction timed with `\timing`, on
