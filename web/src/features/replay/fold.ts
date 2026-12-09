@@ -22,8 +22,6 @@ export interface FoldTask {
   createdTx: number;
   /** Transaction of the row's last recorded change. */
   lastChangeTx: number;
-  /** Display only: the backoff end written by the last change (never part of a snapshot). */
-  availableAt: string | null;
 }
 
 export interface FoldFanOut {
@@ -70,12 +68,12 @@ export function emptyFold(): Fold {
   return { tx: 0, seq: 0, ts: null, runState: null, createdTs: null, tasks: new Map(), ids: new Map(), fanOuts: new Map() };
 }
 
+/**
+ * A copy whose maps can change without touching `fold`. Task and fan-out records are shared:
+ * folding replaces a record instead of changing it, so a copy costs one map slot per task.
+ */
 export function cloneFold(fold: Fold): Fold {
-  const tasks = new Map<string, FoldTask>();
-  for (const [k, t] of fold.tasks) tasks.set(k, { ...t });
-  const fanOuts = new Map<string, FoldFanOut>();
-  for (const [k, f] of fold.fanOuts) fanOuts.set(k, { ...f });
-  return { ...fold, tasks, ids: new Map(fold.ids), fanOuts };
+  return { ...fold, tasks: new Map(fold.tasks), ids: new Map(fold.ids), fanOuts: new Map(fold.fanOuts) };
 }
 
 function addTask(fold: Fold, task: FoldTask): void {
@@ -108,7 +106,6 @@ function applyEntry(fold: Fold, entry: HistoryEntry, ctx: FoldContext): void {
           copiedFromTaskId: t.copiedFromTaskId,
           createdTx: entry.tx,
           lastChangeTx: entry.tx,
-          availableAt: null,
         });
         if (t.fanOut) childCounts.set(t.fanOut.key, (childCounts.get(t.fanOut.key) ?? 0) + 1);
       }
@@ -138,16 +135,12 @@ function applyEntry(fold: Fold, entry: HistoryEntry, ctx: FoldContext): void {
           copiedFromTaskId: null,
           createdTx: entry.tx,
           lastChangeTx: entry.tx,
-          availableAt: null,
         };
         addTask(fold, task);
       }
-      task.state = entry.data.state;
-      task.attempt = entry.data.attempt;
-      task.workerId = entry.data.workerId;
-      task.error = entry.data.error;
-      task.availableAt = entry.data.availableAt;
-      task.lastChangeTx = entry.tx;
+      // Records are replaced, never changed: checkpoints share the ones a transaction left alone.
+      task = { ...task, state: entry.data.state, attempt: entry.data.attempt, workerId: entry.data.workerId, error: entry.data.error, lastChangeTx: entry.tx };
+      fold.tasks.set(task.key, task);
       // A source that succeeds has expanded every fan-out it feeds; one with no
       // FAN_OUT_EXPANDED in this transaction expanded to zero children.
       if (entry.data.state === 'SUCCEEDED') {
@@ -173,7 +166,6 @@ function applyEntry(fold: Fold, entry: HistoryEntry, ctx: FoldContext): void {
           copiedFromTaskId: null,
           createdTx: entry.tx,
           lastChangeTx: entry.tx,
-          availableAt: null,
         });
       }
       break;
@@ -212,7 +204,6 @@ export function foldFromSnapshot(snapshot: HistorySnapshot): Fold {
       copiedFromTaskId: t.copiedFromTaskId,
       createdTx: t.createdTx,
       lastChangeTx: t.lastChangeTx,
-      availableAt: null,
     });
   }
   for (const f of snapshot.fanOuts) fold.fanOuts.set(f.key, { expanded: f.expanded, count: f.count });
@@ -251,7 +242,9 @@ export function graphAt(fold: Fold, run: RunDetail): { tasks: RunTask[]; edges: 
         maxAttempts: liveTask?.maxAttempts ?? 1,
         workerId: t.workerId,
         leaseUntil: null,
-        availableAt: t.availableAt,
+        // Lease and backoff values are readout only (never part of a snapshot): a position looks
+        // the same whether it was folded here or reached by a snapshot.
+        availableAt: null,
         error: t.error,
         idempotencyKey: null,
         createdAt: null,

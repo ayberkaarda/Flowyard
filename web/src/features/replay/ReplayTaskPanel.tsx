@@ -28,6 +28,9 @@ export function ReplayTaskPanel({
   position,
   ts,
   changes,
+  prevTx,
+  hasNext,
+  onStep,
   onJump,
   onClose,
 }: {
@@ -36,16 +39,19 @@ export function ReplayTaskPanel({
   position: number;
   ts: string | null;
   changes: TaskChange[];
+  /** The task's previous change (null: none). */
+  prevTx: number | null;
+  /** A later change exists or may lie beyond what is held. */
+  hasNext: boolean;
+  onStep: (dir: -1 | 1) => void;
   onJump: (tx: number) => void;
   onClose: () => void;
 }) {
-  const display = displayStateOf({ state: task.state, attempt: task.attempt, availableAt: task.availableAt }, ts ? Date.parse(ts) : 0);
+  const display = displayStateOf({ state: task.state, attempt: task.attempt, availableAt: null }, ts ? Date.parse(ts) : 0);
   const liveTask = run.tasks.find((t) => t.key === task.key);
   const logs = useTaskLogs(task.taskId || liveTask?.id || null);
   const until = ts ? Date.parse(ts) : Infinity;
   const lines = (logs.data ?? []).filter((l) => l.attempt === task.attempt && task.attempt > 0 && Date.parse(l.ts) <= until);
-  const prev = [...changes].reverse().find((c) => c.tx < position);
-  const next = changes.find((c) => c.tx > position);
   const copiedFrom = task.copiedFromTaskId ? (liveTask?.copiedFrom ?? (run.rerun ? { runId: run.rerun.sourceRunId, taskId: task.copiedFromTaskId } : null)) : null;
 
   return (
@@ -95,13 +101,13 @@ export function ReplayTaskPanel({
           ))}
         </ol>
         <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-          <button type="button" className="btn rp-btn-sm" disabled={!prev} onClick={() => {
-              if (prev) onJump(prev.tx);
+          <button type="button" className="btn rp-btn-sm" disabled={prevTx === null} onClick={() => {
+              onStep(-1);
             }}>
             <kbd>[</kbd> Previous change
           </button>
-          <button type="button" className="btn rp-btn-sm" disabled={!next} onClick={() => {
-              if (next) onJump(next.tx);
+          <button type="button" className="btn rp-btn-sm" disabled={!hasNext} onClick={() => {
+              onStep(1);
             }}>
             Next change <kbd>]</kbd>
           </button>

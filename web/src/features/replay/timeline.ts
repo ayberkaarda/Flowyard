@@ -108,6 +108,27 @@ export function txAt(timeline: Timeline, p: number): Tx | undefined {
   return timeline.txs[p - timeline.base.tx - 1];
 }
 
+/** The first transaction after `after` held in `timeline` that changes the task (by id or key). */
+export function nextChangeIn(timeline: Timeline, key: string, taskId: string | null, after: number): number | null {
+  for (const tx of timeline.txs) {
+    if (tx.tx <= after) continue;
+    for (const e of tx.entries) {
+      if (e.kind === 'TASK_STATE' && ((taskId && e.taskId === taskId) || e.taskKey === key)) return tx.tx;
+      if (e.kind === 'FAN_OUT_EXPANDED' && e.data.tasks.some((c) => c.key === key)) return tx.tx;
+    }
+  }
+  return null;
+}
+
+/**
+ * The previous change of a task before position `p`: its last change as of `p - 1`. Exact even
+ * when that change lies before the window, since the base fold carries `lastChangeTx`.
+ */
+export function prevChangeOf(folder: Folder, timeline: Timeline, key: string, p: number): number | null {
+  if (p <= 1 || p - 1 < timeline.base.tx || p - 1 > lastTx(timeline)) return null;
+  return folder.at(timeline, p - 1).tasks.get(key)?.lastChangeTx ?? null;
+}
+
 /** Every 100 transactions a fold is kept, so a jump folds at most 99 transactions. */
 export const CHECKPOINT_EVERY = 100;
 
@@ -115,14 +136,29 @@ export const CHECKPOINT_EVERY = 100;
  * Folds positions of one timeline, remembering checkpoints. Valid for a base and the
  * transactions after it; transactions appended later reuse the checkpoints.
  */
+/** Checkpoints together hold at most this many task slots (records themselves are shared). */
+export const CHECKPOINT_SLOTS = 400_000;
+
 export interface Folder {
   base: Fold;
   ctx: FoldContext;
   at: (timeline: Timeline, p: number) => Fold;
+  /** Checkpoints held now. */
+  checkpoints: () => number;
 }
 
-export function createFolder(base: Fold, ctx: FoldContext): Folder {
+export function createFolder(base: Fold, ctx: FoldContext, slots = CHECKPOINT_SLOTS): Folder {
   const checkpoints = new Map<number, Fold>();
+  const keep = (t: number, fold: Fold) => {
+    checkpoints.set(t, cloneFold(fold));
+    // Bounded by memory: a run with many tasks keeps fewer checkpoints, dropping the farthest.
+    const cap = Math.max(2, Math.floor(slots / Math.max(1, fold.tasks.size)));
+    while (checkpoints.size > cap) {
+      let far = t;
+      for (const c of checkpoints.keys()) if (Math.abs(c - t) > Math.abs(far - t)) far = c;
+      checkpoints.delete(far);
+    }
+  };
   const at = (timeline: Timeline, p: number): Fold => {
     if (p <= base.tx) return base;
     const end = Math.min(p, lastTx(timeline));
@@ -138,11 +174,11 @@ export function createFolder(base: Fold, ctx: FoldContext): Folder {
       const tx = txAt(timeline, t);
       if (!tx) break;
       applyTransaction(fold, tx.entries, ctx);
-      if (t % CHECKPOINT_EVERY === 0 && !checkpoints.has(t)) checkpoints.set(t, cloneFold(fold));
+      if (t % CHECKPOINT_EVERY === 0 && !checkpoints.has(t)) keep(t, fold);
     }
     return fold;
   };
-  return { base, ctx, at };
+  return { base, ctx, at, checkpoints: () => checkpoints.size };
 }
 
 /**
