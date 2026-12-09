@@ -74,6 +74,8 @@ jobs:
       FLOWYARD_API_TOKEN: ci-flowyard-operator-token-0123456789
       # Turns on the chaos actions so the chaos recovery spec runs too.
       FLOWYARD_CHAOS_ENABLED: "true"
+      # Turns on webhooks for the triggers spec. A fixed key for CI only, never for a real deployment.
+      FLOWYARD_TRIGGERS_SECRET_KEY: Zmxvd3lhcmQtY2ktb25seS13ZWJob29rLWtleS12MDE=
     defaults:
       run:
         working-directory: web
