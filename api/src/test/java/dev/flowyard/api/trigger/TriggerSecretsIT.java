@@ -107,6 +107,54 @@ class TriggerSecretsIT {
                 .getStatusCode()).isEqualTo(HttpStatus.ACCEPTED);
     }
 
+    // ---- Review findings ----
+
+    /** A new term exports "unknown" until it has counted, never a stale 0 while old-key ciphertexts exist. */
+    @Test
+    void theStaleSecretGaugeIsUnknownUntilTheTermHasCounted() {
+        Map.Entry<UUID, String> hook = a.webhook("hook", a.workflow("wf"), null, null);
+        Replica rotated = new Replica(db, TriggerProperties.defaults().withSecretKeys(Replica.OTHER_KEY, Replica.KEY));
+        io.micrometer.core.instrument.simple.SimpleMeterRegistry registry =
+                new io.micrometer.core.instrument.simple.SimpleMeterRegistry();
+        TriggerMetrics metrics = new TriggerMetrics(registry);
+        TriggerHistoryLoop history = new TriggerHistoryLoop(rotated.db.client(), rotated.triggers, rotated.secrets,
+                rotated.properties, metrics, new org.springframework.jdbc.datasource.DataSourceTransactionManager(
+                        db.dataSource()));
+        metrics.secretsStale(0); // a value left from an earlier term
+        history.termStarted(dev.flowyard.api.leader.Fixtures.term(1));
+        double scraped = registry.get("flowyard.trigger.secrets.stale").gauge().value();
+        assertThat(scraped).as("before the term's first count").isNaN();
+        // The pass counts before pruning: with no progress allowed after the first check, the gauge is already set.
+        java.util.concurrent.atomic.AtomicInteger checks = new java.util.concurrent.atomic.AtomicInteger();
+        history.pass(() -> checks.incrementAndGet() == 1);
+        assertThat(registry.get("flowyard.trigger.secrets.stale").gauge().value()).isEqualTo(1.0);
+        history.pass(() -> true);
+        assertThat(registry.get("flowyard.trigger.secrets.stale").gauge().value()).isZero();
+        assertThat(hook.getValue()).startsWith("fys_");
+    }
+
+    /** An unreadable current secret is a key mismatch, also when the previous one still decrypts. */
+    @Test
+    void anUnreadableCurrentSecretRefusesThePreviousOneToo() {
+        Map.Entry<UUID, String> hook = a.webhook("hook", a.workflow("wf"), null, null);
+        a.service.rotate(hook.getKey());
+        db.jdbc().update("UPDATE trigger_def SET secret_key_id = '\\x0102030405060708'::bytea WHERE id = ?",
+                hook.getKey());
+        Replica fresh = new Replica(db);
+        assertThat(fresh.deliver(hook.getKey(), a.epochNow(), "{}", hook.getValue()).getStatusCode())
+                .isEqualTo(HttpStatus.UNAUTHORIZED);
+        assertThat(fresh.metrics.webhookCount(WebhookResult.KEY_MISMATCH)).isEqualTo(1.0);
+        assertThat(fresh.firings(hook.getKey())).isEmpty();
+        // Also under the lock, past a cache that would accept it.
+        TriggerFiring.Delivery delivery = new TriggerFiring.Delivery(Long.toString(a.epochNow()),
+                List.of(java.util.HexFormat.of().parseHex(Replica.sign(hook.getValue(),
+                        Long.toString(a.epochNow()), "{}").substring(3))), "{}".getBytes(StandardCharsets.UTF_8),
+                fresh.json.tree("{}"), TriggerFiring.Delivery.dedupeKey(Long.toString(a.epochNow()),
+                        "{}".getBytes(StandardCharsets.UTF_8)));
+        assertThat(fresh.firing.webhook(hook.getKey(), delivery).status())
+                .isEqualTo(TriggerFiring.WebhookStatus.KEY_MISMATCH);
+    }
+
     // ---- Test 17 ----
 
     @Test

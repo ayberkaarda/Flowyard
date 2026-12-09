@@ -83,6 +83,10 @@ public class TriggerHistoryLoop implements LeaderTask {
 
     @Override
     public void pass(BooleanSupplier proceed) {
+        // Counted first, so the gauge leaves "unknown" before the (possibly long) pruning, and again after re-wrapping.
+        if (proceed.getAsBoolean()) {
+            metrics.secretsStale(staleCiphertexts());
+        }
         long pruned = prune(proceed);
         if (pruned > 0) {
             log.debug("Pruned {} trigger firing rows", pruned);

@@ -36,7 +36,7 @@ public class TriggerMetrics {
     private final Map<WebhookResult, Counter> webhook = new ConcurrentHashMap<>();
     private final Timer fireDelay;
     private final AtomicReference<Double> overdue = new AtomicReference<>(0.0);
-    private final AtomicLong secretsStale = new AtomicLong();
+    private final AtomicReference<Double> secretsStale = new AtomicReference<>(Double.NaN);
     private final Map<String, AtomicLong> triggers = new ConcurrentHashMap<>();
     private final List<Meter> loopMeters = new ArrayList<>();
     private final List<Meter> historyMeters = new ArrayList<>();
@@ -113,11 +113,15 @@ public class TriggerMetrics {
     }
 
     public synchronized void registerHistoryGauges() {
+        // Unknown (NaN) until this term has counted: a value from an earlier term, or the initial 0, must never be
+        // read as "no secret needs the previous key any more".
+        secretsStale.set(Double.NaN);
         if (!historyMeters.isEmpty()) {
             return;
         }
-        historyMeters.add(Gauge.builder("flowyard.trigger.secrets.stale", secretsStale, AtomicLong::get)
-                .description("Webhook ciphertexts under a key id other than the current key's (leader only)")
+        historyMeters.add(Gauge.builder("flowyard.trigger.secrets.stale", secretsStale, AtomicReference::get)
+                .description("Webhook ciphertexts under a key id other than the current key's (leader only); NaN "
+                        + "until the term's first count")
                 .register(registry));
     }
 
@@ -142,10 +146,11 @@ public class TriggerMetrics {
     }
 
     public void secretsStale(long count) {
-        secretsStale.set(count);
+        secretsStale.set((double) count);
     }
 
-    public long secretsStale() {
+    /** The exported value: NaN until counted in this term. */
+    public double secretsStale() {
         return secretsStale.get();
     }
 }
