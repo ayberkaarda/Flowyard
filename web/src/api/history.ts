@@ -1,6 +1,7 @@
 import { isTaskState, type TaskState } from '../domain/taskState';
-import { apiGet, apiPost } from './client';
+import { apiGet, apiGetText, apiPostRaw } from './client';
 import { arr, obj, toRerunOrigin, toRunDetail } from './normalize';
+import { rawMember } from './rawJson';
 import type { RunDetail, RunRerunOrigin } from './types';
 
 /**
@@ -376,11 +377,25 @@ export async function fetchRerunPreview(runId: string, fromTask: string, signal?
 
 export interface RerunRequest {
   fromTask: string;
-  /** Merged over the source run's params; omitted when the source's params are kept as they are. */
-  params?: Record<string, unknown>;
+  /**
+   * The params object as JSON text, sent exactly as written (merged over the source run's
+   * params); omitted when the source's params are kept as they are.
+   */
+  paramsText?: string;
+}
+
+/** The request body text: params are spliced in verbatim so their numbers keep their literals. */
+export function rerunBody(request: RerunRequest): string {
+  const from = JSON.stringify(request.fromTask);
+  return request.paramsText === undefined ? `{"fromTask":${from}}` : `{"fromTask":${from},"params":${request.paramsText.trim()}}`;
 }
 
 export async function postRerun(runId: string, request: RerunRequest, idempotencyKey: string): Promise<RerunResult> {
-  const body: RerunRequest = request.params === undefined ? { fromTask: request.fromTask } : request;
-  return toRerunResult(await apiPost(`${runPath(runId)}/rerun`, body, { 'Idempotency-Key': idempotencyKey }));
+  return toRerunResult(await apiPostRaw(`${runPath(runId)}/rerun`, rerunBody(request), { 'Idempotency-Key': idempotencyKey }));
+}
+
+/** The source run's params as the API wrote them (null when absent), read without parsing numbers. */
+export async function fetchRunParamsText(runId: string, signal?: AbortSignal): Promise<string | null> {
+  const member = rawMember(await apiGetText(runPath(runId), signal), 'params');
+  return member === null || member === 'null' ? null : member;
 }

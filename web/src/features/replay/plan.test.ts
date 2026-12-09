@@ -59,10 +59,10 @@ describe('at rest', () => {
 });
 
 describe('params editor', () => {
-  it('sends nothing for the prefilled text, an object for anything else', () => {
+  it('sends nothing for the prefilled text, the exact text of an object for anything else', () => {
     const initial = paramsText({ bucket: 'in' });
-    expect(readParams(initial, initial)).toEqual({ ok: true, params: undefined });
-    expect(readParams('{"bucket":"retry"}', initial)).toEqual({ ok: true, params: { bucket: 'retry' } });
+    expect(readParams(initial, initial)).toEqual({ ok: true, paramsText: undefined });
+    expect(readParams(' {"n": 9007199254740993} ', initial)).toEqual({ ok: true, paramsText: '{"n": 9007199254740993}' });
     expect(readParams('[1]', initial)).toEqual({ ok: false, error: 'Params must be a JSON object.' });
     expect(readParams('{', initial).ok).toBe(false);
   });

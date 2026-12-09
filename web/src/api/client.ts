@@ -62,6 +62,8 @@ export function retryAfterSeconds(header: string | null, now = Date.now()): numb
 interface RequestOptions {
   /** Sign-in checks a token before storing it: a 401 then belongs to the form, not the session. */
   token?: string;
+  /** Hand back the body's text untouched (numbers keep their exact literals). */
+  raw?: boolean;
 }
 
 async function request(path: string, init: RequestInit, options: RequestOptions = {}): Promise<unknown> {
@@ -95,7 +97,7 @@ async function request(path: string, init: RequestInit, options: RequestOptions 
     }
     throw new ApiError(response.status, toProblem(body), contentType.split(';')[0] ?? '', retryAfterSeconds(response.headers.get('Retry-After')));
   }
-  return body;
+  return options.raw ? text : body;
 }
 
 export function apiGet(path: string, signal?: AbortSignal): Promise<unknown> {
@@ -119,8 +121,14 @@ export function apiDelete(path: string): Promise<unknown> {
 }
 
 /** Sends text that is already JSON (the register form posts what the user typed). */
-export function apiPostRaw(path: string, json: string): Promise<unknown> {
-  return request(path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: json });
+export function apiPostRaw(path: string, json: string, extraHeaders?: Record<string, string>): Promise<unknown> {
+  return request(path, { method: 'POST', headers: { 'Content-Type': 'application/json', ...extraHeaders }, body: json });
+}
+
+/** GET returning the response text as sent, for values that must not pass through JS numbers. */
+export async function apiGetText(path: string, signal?: AbortSignal): Promise<string> {
+  const text = await request(path, { method: 'GET', signal }, { raw: true });
+  return typeof text === 'string' ? text : '';
 }
 
 /** Asks the API whether `token` is accepted, without storing it or touching the session. */

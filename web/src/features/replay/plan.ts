@@ -51,11 +51,11 @@ export function notAtRestReason(run: Pick<RunDetail, 'state' | 'tasks'>): string
 
 /**
  * Reads the params editor. The text the dialog opened with means "keep the source's params"
- * (nothing is sent); anything else must be a JSON object.
+ * (nothing is sent); anything else must be a JSON object, and is sent as written so its numbers
+ * keep their exact literals.
  */
-export function readParams(text: string, initial: string): { ok: true; params: Record<string, unknown> | undefined } | { ok: false; error: string } {
-  if (text.trim() === initial.trim()) return { ok: true, params: undefined };
-  if (text.trim() === '') return { ok: true, params: undefined };
+export function readParams(text: string, initial: string): { ok: true; paramsText: string | undefined } | { ok: false; error: string } {
+  if (text.trim() === initial.trim() || text.trim() === '') return { ok: true, paramsText: undefined };
   let parsed: unknown;
   try {
     parsed = JSON.parse(text) as unknown;
@@ -63,7 +63,7 @@ export function readParams(text: string, initial: string): { ok: true; params: R
     return { ok: false, error: "This isn't valid JSON." };
   }
   if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return { ok: false, error: 'Params must be a JSON object.' };
-  return { ok: true, params: parsed as Record<string, unknown> };
+  return { ok: true, paramsText: text.trim() };
 }
 
 export function paramsText(params: unknown): string {

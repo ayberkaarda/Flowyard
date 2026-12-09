@@ -1,8 +1,10 @@
+import { useQuery } from '@tanstack/react-query';
 import { useId, useMemo, useState } from 'react';
 import { Link, useNavigate } from 'react-router';
 import { ApiError } from '../../api/client';
 import { describeError } from '../../api/errors';
-import type { RerunPreview } from '../../api/history';
+import { fetchRunParamsText, type RerunPreview } from '../../api/history';
+import { formatJson } from '../../api/rawJson';
 import { useRerun, useRerunPreview } from '../../api/rerunQueries';
 import type { RunDetail } from '../../api/types';
 import { useToast } from '../../components/toastContext';
@@ -44,6 +46,16 @@ function PlanBody({ run, preview }: { run: RunDetail; preview: RerunPreview }) {
   const groups = groupPlan(preview);
   const plan = useMemo(() => planByKey(preview), [preview]);
   const [now] = useState(() => Date.now());
+  // Big fan-outs are groups here too; they open and close inside the dialog.
+  const [open, setOpen] = useState<ReadonlySet<string>>(NONE);
+  const toggle = (key: string) => {
+    setOpen((prev) => {
+      const next = new Set(prev);
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
+      return next;
+    });
+  };
   return (
     <>
       <div className="rp-figs" data-testid="rerun-counts">
@@ -56,7 +68,7 @@ function PlanBody({ run, preview }: { run: RunDetail; preview: RerunPreview }) {
         ))}
       </div>
       <div className="rp-plan-graph" aria-label="Plan on the graph">
-        <DagView tasks={run.tasks} edges={run.edges} fanOuts={run.fanOuts} selectedKey={preview.fromTask.key} onSelect={noop} now={now} plan={plan} highlighted={NONE} />
+        <DagView tasks={run.tasks} edges={run.edges} fanOuts={run.fanOuts} selectedKey={preview.fromTask.key} onSelect={noop} now={now} plan={plan} highlighted={NONE} expanded={open} onToggleGroup={toggle} />
       </div>
       <div className="rp-groups">
         {groups.map((g) => (
@@ -95,17 +107,31 @@ export function RerunDialog({ run, taskKey, onClose }: { run: RunDetail; taskKey
   const rerun = useRerun(run.id);
   const navigate = useNavigate();
   const toast = useToast();
-  const initial = useMemo(() => paramsText(run.params), [run.params]);
-  const [text, setText] = useState(initial);
+  // The source's params as the API wrote them, so the editor never rounds a number.
+  const rawParams = useQuery({
+    queryKey: ['run-params-text', run.id, opened],
+    queryFn: ({ signal }) => fetchRunParamsText(run.id, signal),
+    staleTime: Infinity,
+    gcTime: 0,
+    retry: false,
+  });
+  const initial = useMemo(
+    // Unreadable as text: start from no overrides rather than from numbers that may be rounded.
+    () => (typeof rawParams.data === 'string' ? formatJson(rawParams.data) : rawParams.isError ? '{}' : paramsText(run.params)),
+    [rawParams.data, rawParams.isError, run.params],
+  );
+  // null: untouched, the editor shows `initial`.
+  const [edited, setEdited] = useState<string | null>(null);
+  const text = edited ?? initial;
   const paramsId = useId();
   const parsed = readParams(text, initial);
   const changed = text.trim() !== initial.trim();
   const p = preview.data;
 
   const submit = () => {
-    if (!parsed.ok || rerun.isPending || !p?.allowed) return;
+    if (!parsed.ok || rerun.isPending || !p?.allowed || rawParams.isPending) return;
     rerun.mutate(
-      { request: { fromTask: taskKey, params: parsed.params }, idempotencyKey },
+      { request: { fromTask: taskKey, paramsText: parsed.paramsText }, idempotencyKey },
       {
         onSuccess: (result) => {
           onClose();
@@ -159,7 +185,8 @@ export function RerunDialog({ run, taskKey, onClose }: { run: RunDetail; taskKey
                 spellCheck={false}
                 rows={Math.min(12, Math.max(3, text.split('\n').length))}
                 value={text}
-                onChange={(e) => { setText(e.target.value); }}
+                disabled={rawParams.isPending}
+                onChange={(e) => { setEdited(e.target.value); }}
                 aria-invalid={!parsed.ok}
               />
               {parsed.ok ? (
@@ -196,7 +223,7 @@ export function RerunDialog({ run, taskKey, onClose }: { run: RunDetail; taskKey
           <button type="button" className="btn ghost" onClick={onClose} disabled={rerun.isPending}>
             Cancel
           </button>
-          <button type="button" className="btn primary" onClick={submit} disabled={!p?.allowed || !parsed.ok || rerun.isPending} data-testid="rerun-submit">
+          <button type="button" className="btn primary" onClick={submit} disabled={!p?.allowed || !parsed.ok || rerun.isPending || rawParams.isPending} data-testid="rerun-submit">
             {rerun.isPending ? 'Creating…' : 'Create re-run'}
           </button>
         </div>
