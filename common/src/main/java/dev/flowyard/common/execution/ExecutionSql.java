@@ -79,6 +79,13 @@ public final class ExecutionSql {
                       t.trace_parent, t.fan_out::text AS fan_out, t.fan_in::text AS fan_in""";
 
     /**
+     * Tags the rest of the transaction with the cause of its changes, which every run history entry it writes records
+     * (ADR 0009): {@code CANCEL}, {@code REQUEUE}, {@code REAPER}, {@code SWEEP}. The first statement of those rare
+     * multi-row paths; transaction-local, so it ends with the transaction. Parameter: {@code cause}.
+     */
+    public static final String SET_HISTORY_CAUSE = "SELECT set_config('flowyard.history_cause', :cause, true)";
+
+    /**
      * Locks the run row. Taken first by the rare multi-row paths (last-attempt failure, cancel, requeue, sweep) and
      * by a successful completion that materialises a fan-out, never by any other successful completion. Parameter:
      * {@code runId}.
@@ -385,21 +392,27 @@ public final class ExecutionSql {
 
     /**
      * Plain re-read of the fence after the last-attempt path locked the task (and its descendants): no row when the
-     * lease was lost meanwhile or, with {@code onlyExpired}, renewed. Parameters: {@code id}, {@code leaseToken},
-     * {@code onlyExpired}.
+     * lease was lost meanwhile or, with {@code onlyExpired}, renewed. For the one row it returns it also tags the
+     * transaction with the failure reason that the history entry of the {@code DEAD} transition records (ADR 0009:
+     * transaction-local, evaluated once). Parameters: {@code id}, {@code leaseToken}, {@code onlyExpired},
+     * {@code reason}.
      */
     public static final String CHECK_FAILED_ATTEMPT = """
-            SELECT attempt, max_attempts FROM task_instance
+            SELECT attempt, max_attempts, set_config('flowyard.history_failure', :reason, true) AS history_failure
+            FROM task_instance
             WHERE id = :id AND lease_token = :leaseToken AND state = 'RUNNING'
               AND (NOT CAST(:onlyExpired AS boolean) OR lease_until < now())""";
 
     /**
      * Locks the running task whose attempt failed and reads its retry policy. Returns no row when the lease is
      * no longer held with {@code :leaseToken}, or, with {@code onlyExpired}, when the lease has not expired (it
-     * was renewed in the meantime). Parameters: {@code id}, {@code leaseToken}, {@code onlyExpired}.
+     * was renewed in the meantime). For the one row it returns it also tags the transaction with the failure reason
+     * that the history entry of the retry records (ADR 0009). Parameters: {@code id}, {@code leaseToken},
+     * {@code onlyExpired}, {@code reason}.
      */
     public static final String LOCK_FAILED_ATTEMPT = """
-            SELECT attempt, max_attempts, backoff_base_ms, backoff_cap_ms
+            SELECT attempt, max_attempts, backoff_base_ms, backoff_cap_ms,
+                   set_config('flowyard.history_failure', :reason, true) AS history_failure
             FROM task_instance
             WHERE id = :id AND lease_token = :leaseToken AND state = 'RUNNING'
               AND (NOT CAST(:onlyExpired AS boolean) OR lease_until < now())

@@ -32,6 +32,7 @@ public final class RunSweep {
 
     /** Sweeps one run; must run inside a transaction. */
     public Repairs sweep(UUID runId) {
+        jdbc.sql(ExecutionSql.SET_HISTORY_CAUSE).param("cause", "SWEEP").query().listOfRows();
         jdbc.sql(ExecutionSql.LOCK_RUN).param("runId", runId).query().listOfRows();
         jdbc.sql(ExecutionSql.LOCK_OPEN_TASKS).param("runId", runId).query().listOfRows();
         int upstreamFailed = 0;

@@ -62,6 +62,7 @@ public final class RunCancellation {
     }
 
     public Result cancel(UUID runId) {
+        jdbc.sql(ExecutionSql.SET_HISTORY_CAUSE).param("cause", "CANCEL").query().listOfRows();
         if (jdbc.sql(ExecutionSql.LOCK_RUN).param("runId", runId).query().listOfRows().isEmpty()) {
             return new Result(Status.NOT_FOUND, null, 0);
         }
