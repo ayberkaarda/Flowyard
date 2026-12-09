@@ -222,7 +222,7 @@ class HistoryFailoverContainerIT {
 
     private JsonNode page(GenericContainer<?> api, UUID run) {
         try {
-            HttpResponse<String> r = call(api, "GET", "/runs/" + run + "/history?limit=1", null);
+            HttpResponse<String> r = call(api, "GET", "/runs/" + run + "/history?limit=1&afterSeq=1000000000", null);
             return r.statusCode() == 200 ? mapper.readTree(r.body()) : null;
         } catch (Exception e) {
             return null;

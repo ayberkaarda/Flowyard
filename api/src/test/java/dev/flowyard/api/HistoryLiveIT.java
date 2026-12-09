@@ -92,7 +92,7 @@ class HistoryLiveIT extends PostgresIT {
         StringBuilder body = new StringBuilder("{\"name\": \"" + name + "\", \"tasks\": [{\"key\": \"doomed\", "
                 + "\"handler\": \"fail.randomly\", \"input\": {\"p\": 1}, \"maxAttempts\": 1}");
         for (int i = 0; i < tasks; i++) {
-            body.append(", {\"key\": \"s").append(i).append("\", \"handler\": \"sleep\", \"input\": {\"millis\": 20}}");
+            body.append(", {\"key\": \"s").append(i).append("\", \"handler\": \"sleep\", \"input\": {\"millis\": 250}}");
         }
         assertThat(postJson("/workflows", body.append("]}").toString()).getStatusCode().value()).isEqualTo(201);
         UUID run = UUID.fromString(json(postJson("/workflows/" + name + "/runs", "{}")).get("id").asText());
@@ -120,11 +120,11 @@ class HistoryLiveIT extends PostgresIT {
                 break;
             }
             assertThat(System.nanoTime()).as("complete in time").isLessThan(deadline);
-            if (!resynced && received.size() > 50) {
+            if (!resynced && received.size() > 10) {
                 jdbc.queryForList("SELECT pg_terminate_backend(pid) FROM pg_stat_activity "
                         + "WHERE application_name = 'flowyard-events'");
                 resynced = true;
-            } else if (resynced && !dropped && received.size() > 150) {
+            } else if (resynced && !dropped && received.size() > 40) {
                 stream.close();
                 stream = new SseTestClient(port, "/events?runId=" + run, mapper);
                 stream.awaitConnected();
@@ -147,6 +147,7 @@ class HistoryLiveIT extends PostgresIT {
         }
         stream.close();
         assertThat(resynced).isTrue();
+        assertThat(dropped).isTrue();
         assertThat(last.get("live").asBoolean()).isFalse();
         List<Long> stored = jdbc.queryForList("SELECT seq FROM run_history WHERE run_id = ? ORDER BY seq", Long.class,
                 run);
