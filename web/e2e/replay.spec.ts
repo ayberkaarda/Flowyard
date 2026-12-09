@@ -135,9 +135,11 @@ test('replays a finished fan-out run and re-runs it from the join', async ({ pag
   await expect(dialog.getByTestId('rerun-group-RERUN')).toContainText('collect');
   await expect(dialog.locator('[data-plan="COPY"][data-task-key="list"]')).toBeVisible();
   // Two clicks in the same task, before the button can disable itself: two requests, one key.
-  const posts: string[] = [];
+  const posts: { key: string; body: string }[] = [];
   page.on('request', (request) => {
-    if (request.method() === 'POST' && request.url().endsWith(`/runs/${runId}/rerun`)) posts.push(request.headers()['idempotency-key'] ?? '');
+    if (request.method() === 'POST' && request.url().endsWith(`/runs/${runId}/rerun`)) {
+      posts.push({ key: request.headers()['idempotency-key'] ?? '', body: request.postData() ?? '' });
+    }
   });
   await dialog.getByTestId('rerun-submit').evaluate((button: HTMLButtonElement) => {
     button.click();
@@ -149,8 +151,20 @@ test('replays a finished fan-out run and re-runs it from the join', async ({ pag
   await expect(page.getByTestId('rerun-of')).toContainText('from collect');
   for (const key of ['list', 'resize[0]', 'resize[2]']) await expect(page.locator(`[data-task-key="${key}"]`)).toHaveAttribute('data-copied', 'true');
   await expect(page.locator('[data-task-key="collect"]')).not.toHaveAttribute('data-copied', 'true');
+  // Every request the dialog sent carried the same, non-empty key and body.
   expect(posts.length).toBeGreaterThanOrEqual(1);
-  expect(new Set(posts).size).toBe(1);
+  const sent = posts[0] ?? { key: '', body: '' };
+  expect(sent.key.length).toBeGreaterThan(0);
+  expect(posts.every((p) => p.key === sent.key && p.body === sent.body)).toBe(true);
+  // The same request again, on purpose: the duplicate answer names the run already made.
+  const again = await page.request.post(`/api/runs/${runId}/rerun`, {
+    headers: { Authorization: `Bearer ${API_TOKEN}`, 'Idempotency-Key': sent.key, 'Content-Type': 'application/json' },
+    data: sent.body,
+  });
+  expect(again.status()).toBe(200);
+  const duplicate = (await again.json()) as { duplicate: boolean; run: { id: string } };
+  expect(duplicate.duplicate).toBe(true);
+  expect(duplicate.run.id).toBe(newRunId);
 
   // Exactly one re-run of the source exists.
   const reruns = await page.request.get(`/api/runs?rerunOf=${runId}`, { headers: { Authorization: `Bearer ${API_TOKEN}` } });
