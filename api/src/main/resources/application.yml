@@ -98,6 +98,26 @@ flowyard:
     outbox-retention: ${FLOWYARD_EVENTS_OUTBOX_RETENTION:30s}
     outbox-cleanup-interval: ${FLOWYARD_EVENTS_OUTBOX_CLEANUP_INTERVAL:10s}
 
+  # Run history and re-run from a node (ADR 0009, docs/api.md#run-history). The triggers always record; the leader's
+  # sequencer moves finished transactions into run_history every sequencer-interval, the pruner deletes the history of
+  # runs at rest retention after their last entry (0 keeps it). max-entries-per-run is copied into each run when it is
+  # created. Startup refuses sequencer-interval outside 50ms..5s, sequencer-batch-rows outside 500..50000,
+  # max-entries-per-run < 1000, retention between 0 and 1h, page-max > 10000.
+  history:
+    sequencer-interval: ${FLOWYARD_HISTORY_SEQUENCER_INTERVAL:250ms}
+    sequencer-batch-runs: 100
+    sequencer-batch-rows: 5000
+    sequencer-max-units: 20
+    max-entries-per-run: ${FLOWYARD_HISTORY_MAX_ENTRIES_PER_RUN:200000}
+    retention: ${FLOWYARD_HISTORY_RETENTION:30d}
+    prune-interval: 10m
+    prune-batch: 5000
+    page-max: 2000
+  rerun:
+    enabled: ${FLOWYARD_RERUN_ENABLED:true}
+    statement-timeout: 10s
+    lock-timeout: 2s
+
   # Cron and webhook triggers (ADR 0008, docs/api.md#triggers). The leader fires due cron slots every poll-interval; a
   # slot older than misfire-threshold is missed and handled by the trigger's policy. Webhooks (POST /hooks/{id}) are
   # available only with operator authentication and FLOWYARD_TRIGGERS_SECRET_KEY (base64 of 32 random bytes,
