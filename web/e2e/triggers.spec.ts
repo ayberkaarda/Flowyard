@@ -41,9 +41,11 @@ async function deleteTrigger(request: APIRequestContext, id: string | null) {
 
 const SECRET_SHAPE = /^fys_[A-Za-z0-9_-]{43}$/;
 
+// A real webhook secret is on screen in this file: nothing may keep a picture or a trace of it.
+// (These options force a worker of their own, so they apply to the whole file.)
+test.use({ trace: 'off', screenshot: 'off', video: 'off' });
+
 test.describe('webhook triggers', () => {
-  // The real secret is on screen in this test: nothing may keep a picture or a trace of it.
-  test.use({ trace: 'off', screenshot: 'off', video: 'off' });
 
   test('a webhook made in the form fires once per signed request and its run succeeds live', async ({ page, request }) => {
     const workflow = `hooked-${suffix()}`;
