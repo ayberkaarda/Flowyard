@@ -78,6 +78,9 @@ public class RerunService {
             RerunPlanner.SourceRow from, Size size, String limitError) {
     }
 
+    /** Class of the per-(source run, Idempotency-Key) transaction lock: "FLYR" in ASCII. */
+    static final int KEY_LOCK_CLASS = 1179408722;
+
     static final String SOURCE = """
             SELECT r.id, r.state, r.workflow_def_id, d.name AS workflow_name, d.version, d.definition::text AS definition,
                    (SELECT max(w.version) FROM workflow_def w WHERE w.name = d.name) AS latest_version,
@@ -262,6 +265,13 @@ public class RerunService {
 
     private Created createLocked(UUID sourceRunId, String fromKey, String params, String key) {
         jdbc.sql("SET LOCAL statement_timeout = '" + properties.statementTimeout().toMillis() + "ms'").update();
+        if (key != null) {
+            // Requests with one key queue here (up to the statement timeout) instead of all building the run and then
+            // timing out on the unique index while the winner commits; the winner is found by the lookup below.
+            jdbc.sql("SET LOCAL lock_timeout = 0").update();
+            jdbc.sql("SELECT pg_advisory_xact_lock(" + KEY_LOCK_CLASS + ", hashtext(CAST(:s AS text) || '/' || :key))")
+                    .param("s", sourceRunId).param("key", key).query().listOfRows();
+        }
         jdbc.sql("SET LOCAL lock_timeout = '" + properties.lockTimeout().toMillis() + "ms'").update();
         if (jdbc.sql("SELECT id FROM run WHERE id = :id FOR SHARE").param("id", sourceRunId).query().listOfRows()
                 .isEmpty()) {
