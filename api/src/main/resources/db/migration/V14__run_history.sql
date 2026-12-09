@@ -129,8 +129,13 @@ END $$;
 -- and the attempt that ended (from OLD) with its outcome. The failure reason comes from the transaction-local setting
 -- flowyard.history_failure, bound by the single-row failure statements of AttemptFailures; '' (a pooled connection
 -- after a transaction that set it) counts as unset. V9's row trigger keeps writing the events, unchanged.
+--
+-- The function plans its join of the two transition tables once per session and reuses the plan. A plan made for the
+-- single-row hot path is a nested loop, which is quadratic for a bulk statement (10,000 rows): the function therefore
+-- runs with enable_nestloop off, so the join is a hash join at every size.
 CREATE FUNCTION flowyard_history_task_states() RETURNS trigger
     LANGUAGE plpgsql
+    SET enable_nestloop = off
 AS $$
 DECLARE
     tx      xid8;
