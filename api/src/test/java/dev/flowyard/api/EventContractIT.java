@@ -7,6 +7,7 @@ import dev.flowyard.api.events.OutboxEventReader;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.UUID;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -139,8 +140,8 @@ class EventContractIT extends PostgresIT {
         Integer outboxWriters = jdbc.queryForObject("""
                 SELECT count(*) FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
                 WHERE n.nspname = current_schema() AND p.prosrc ILIKE '%INSERT INTO event_outbox%'""", Integer.class);
-        // task, run and log events (V9) and chaos events (V10).
-        assertThat(outboxWriters).isEqualTo(4);
+        // task, run and log events (V9), chaos events (V10) and leader.changed (V12).
+        assertThat(outboxWriters).isEqualTo(5);
 
         String name = uniqueName("no-notify");
         postJson("/workflows", """
@@ -223,6 +224,39 @@ class EventContractIT extends PostgresIT {
                             + e.data().path("state").asText("")).toList();
             assertThat(emptyOrder).containsSubsequence("task.state_changed:list:SUCCEEDED", "run.graph_extended::",
                     "task.state_changed:collect:READY");
+        }
+    }
+
+    /**
+     * Golden payload of {@code leader.changed} (ADR 0007, docs/api.md): written when a term starts, without
+     * {@code runId}, so a stream filtered on one run receives it too. The term is restarted by terminating this
+     * replica's election session; the elector reconnects and starts the next epoch.
+     */
+    @Test
+    void leaderChangedCarriesItsDocumentedFields() throws Exception {
+        long before = jdbc.queryForObject("SELECT epoch FROM control_plane_leader WHERE id = 1", Long.class);
+        assertThat(before).isPositive();
+        UUID someRun = UUID.randomUUID();
+        try (SseTestClient all = new SseTestClient(port, "/events", mapper);
+                SseTestClient filtered = new SseTestClient(port, "/events?runId=" + someRun, mapper)) {
+            all.awaitConnected();
+            filtered.awaitConnected();
+            assertThat(jdbc.queryForObject("SELECT count(*) FILTER (WHERE pg_terminate_backend(pid))::int "
+                    + "FROM pg_stat_activity WHERE datname = current_database() "
+                    + "AND starts_with(application_name, 'flowyard-control/')", Integer.class)).isEqualTo(1);
+
+            for (SseTestClient stream : List.of(all, filtered)) {
+                SseTestClient.Event event = stream.await(Duration.ofSeconds(10),
+                        e -> e.name().equals("leader.changed"));
+                JsonNode data = event.data();
+                assertThat(fields(data)).containsExactly("epoch", "instanceId", "ts");
+                Map<String, Object> row = jdbc.queryForMap("SELECT epoch, instance_id, flowyard_iso(acquired_at) AS ts "
+                        + "FROM control_plane_leader WHERE id = 1");
+                assertThat(data.path("epoch").asLong()).isEqualTo(before + 1).isEqualTo(row.get("epoch"));
+                assertThat(data.path("instanceId").asText()).isEqualTo(row.get("instance_id"));
+                assertThat(data.path("ts").asText()).isEqualTo(row.get("ts"))
+                        .matches("\\d{4}-\\d\\d-\\d\\dT\\d\\d:\\d\\d:\\d\\d\\.\\d{3}Z");
+            }
         }
     }
 
