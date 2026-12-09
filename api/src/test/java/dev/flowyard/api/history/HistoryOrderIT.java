@@ -100,6 +100,112 @@ class HistoryOrderIT {
         assertThat(db.markers(run)).containsExactly("1:B", "2:A", "2:A");
     }
 
+    private static void exec(Connection c, String sql) throws SQLException {
+        try (var st = c.createStatement()) {
+            st.execute(sql);
+        }
+    }
+
+    /** Waits until {@code mark} is ripe on the sequencer's connection, then runs units without taking a newer mark. */
+    private void unitsUnder(HistorySequencer sequencer, HistorySequencer.Mark mark) throws Exception {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
+        while (sequencer.ripen() == null || sequencer.current().n() < mark.n()) {
+            assertThat(System.nanoTime()).as("mark ripens").isLessThan(deadline);
+            Thread.sleep(5);
+        }
+        for (UUID run : sequencer.discover(1000)) {
+            while (sequencer.unit(run) == HistorySequencer.UnitResult.PROGRESS) {
+                // under this mark only
+            }
+        }
+    }
+
+    /**
+     * L2 against the production mark: writers that run between the mark's two statements. B held its xid before the
+     * mark and writes last (highest id), W starts and commits in the window. Drawn V first, both have ids above V and
+     * wait for a later mark; drawn N first (the mutant), B (xid below N, id below V) would be admitted before W.
+     */
+    @Test
+    void writersBetweenTheTwoStatementsOfAMarkAreNotAdmittedByIt() throws Exception {
+        UUID run = db.bareRun(1_000_000);
+        HistorySequencer sequencer = db.sequencer();
+        try (Connection b = open(); Connection w = open()) {
+            exec(b, "SELECT pg_current_xact_id()");
+            sequencer.setHooks(new HistorySequencer.Hooks() {
+                @Override
+                public void betweenVAndN(long v) {
+                    try {
+                        HistoryDb.append(w, run, "W");
+                        w.commit();
+                        HistoryDb.append(b, run, "B");
+                        b.commit();
+                    } catch (SQLException e) {
+                        throw new IllegalStateException(e);
+                    }
+                }
+            });
+            HistorySequencer.Mark mark = sequencer.takeMark();
+            sequencer.setHooks(HistorySequencer.Hooks.NONE);
+            unitsUnder(sequencer, mark);
+            assertThat(db.markers(run)).as("nothing written after V is admitted by the mark").isEmpty();
+        }
+        db.settle();
+        assertThat(db.markers(run)).containsExactly("1:W", "2:B");
+    }
+
+    /** A pass whose discovery returned a full batch of runs continues at once instead of waiting the interval. */
+    @Test
+    void aFullBatchOfRunsContinuesInTheSamePass() throws Exception {
+        List<UUID> runs = List.of(db.bareRun(1_000_000), db.bareRun(1_000_000), db.bareRun(1_000_000));
+        for (UUID run : runs) {
+            try (Connection c = db.connect()) {
+                HistoryDb.append(c, run, "x");
+            }
+        }
+        HistoryProperties d = HistoryProperties.defaults();
+        HistorySequencer sequencer = db.sequencer(new HistoryProperties(d.sequencerInterval(), 1, 500, 20,
+                1_000_000, d.retention(), d.pruneInterval(), d.pruneBatch(), d.pageMax()));
+        HistorySequencer.Mark mark = sequencer.takeMark();
+        while (sequencer.ripen() == null || sequencer.current().n() < mark.n()) {
+            Thread.sleep(5);
+        }
+        sequencer.pass(() -> true);
+        for (UUID run : runs) {
+            assertThat(db.markers(run)).as("every run of a one-run batch size in one pass").containsExactly("1:x");
+        }
+    }
+
+    /** ADR test 2, the C/D schedule: admission by finished xid without V would move D before C. */
+    @Test
+    void aFinishedTransactionAboveVWaitsForAnOpenOneThatSortsBeforeIt() throws Exception {
+        UUID run = db.bareRun(1_000_000);
+        HistorySequencer sequencer = db.sequencer();
+        try (Connection d = open(); Connection c = open()) {
+            exec(d, "SELECT pg_current_xact_id()");          // D: low xid
+            HistorySequencer.Mark mark = sequencer.takeMark();
+            HistoryDb.append(c, run, "C");                    // C: xid above N, id above V
+            HistoryDb.append(d, run, "D");                    // D: xid below N, higher id
+            d.commit();
+            unitsUnder(sequencer, mark);                      // ripe: C's xid is above N
+            assertThat(db.markers(run)).as("D is finished but its last id is above V").isEmpty();
+            c.commit();
+        }
+        db.settle();
+        assertThat(db.markers(run)).containsExactly("1:C", "2:D");
+    }
+
+    /** The append function evaluates the transaction's xid before it draws the id. */
+    @Test
+    void theAppendFunctionTakesTheXidBeforeTheId() {
+        String body = db.jdbc.queryForObject("SELECT pg_get_functiondef('flowyard_history_append'::regproc)",
+                String.class);
+        int xid = body.indexOf("pg_current_xact_id()");
+        int id = body.indexOf("nextval(");
+        assertThat(xid).isPositive();
+        assertThat(id).isGreaterThan(xid);
+        assertThat(body.substring(xid, id)).contains(";");   // a separate statement, not an argument after nextval
+    }
+
     @Test
     void theCapBetweenTheEntriesOfOneTransactionDropsItWhole() throws SQLException {
         UUID run = db.bareRun(2);

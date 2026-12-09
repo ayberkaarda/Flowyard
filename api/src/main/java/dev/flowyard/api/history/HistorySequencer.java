@@ -68,6 +68,10 @@ public class HistorySequencer implements LeaderTask {
         Hooks NONE = new Hooks() {
         };
 
+        /** In {@link #takeMark}, after {@code V} was drawn and before {@code N} is taken. */
+        default void betweenVAndN(long v) {
+        }
+
         /** Inside a unit, after the history lock was taken and before anything was read. */
         default void afterLock(UUID runId) {
         }
@@ -142,7 +146,10 @@ public class HistorySequencer implements LeaderTask {
             boolean limited;
             do {
                 limited = false;
-                for (UUID run : discover(properties.sequencerBatchRuns())) {
+                List<UUID> runs = discover(properties.sequencerBatchRuns());
+                // A full batch means more runs are waiting: continue at once (within the budget) like a unit limit.
+                limited = runs.size() >= properties.sequencerBatchRuns();
+                for (UUID run : runs) {
                     if (!proceed.getAsBoolean()) {
                         return;
                     }
@@ -173,6 +180,7 @@ public class HistorySequencer implements LeaderTask {
     public synchronized Mark takeMark() throws SQLException {
         open();
         long v = jdbc.sql("SELECT nextval('run_history_inbox_id_seq')").query(Long.class).single();
+        hooks.betweenVAndN(v);
         long n = Long.parseLong(jdbc.sql("SELECT pg_current_xact_id()::text").query(String.class).single());
         Mark mark = new Mark(v, n, System.nanoTime());
         marks.addLast(mark);
