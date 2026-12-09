@@ -78,7 +78,7 @@ export function Scrubber(props: ScrubberProps) {
           </span>
         )}
         {!complete && !atLive && (
-          <button type="button" className="btn btn--sm primary" onClick={props.onGoLive}>
+          <button type="button" className="btn rp-btn-sm primary" onClick={props.onGoLive}>
             Go live
           </button>
         )}

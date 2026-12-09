@@ -95,12 +95,12 @@ export function ReplayTaskPanel({
           ))}
         </ol>
         <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-          <button type="button" className="btn btn--sm" disabled={!prev} onClick={() => {
+          <button type="button" className="btn rp-btn-sm" disabled={!prev} onClick={() => {
               if (prev) onJump(prev.tx);
             }}>
             <kbd>[</kbd> Previous change
           </button>
-          <button type="button" className="btn btn--sm" disabled={!next} onClick={() => {
+          <button type="button" className="btn rp-btn-sm" disabled={!next} onClick={() => {
               if (next) onJump(next.tx);
             }}>
             Next change <kbd>]</kbd>

@@ -1,10 +1,14 @@
 /* ---------- Replay (ADR 0009): scrubber, readout, task as of a position, re-run plan ---------- */
 
 .rp-mode {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 8px;
+  align-self: flex-start;
+}
+
+/* A small button with words (the shared .btn--sm is icon-sized). */
+.btn.rp-btn-sm {
+  height: 32px;
+  padding: 0 12px;
+  font-size: 13px;
 }
 
 .rp-grid {
