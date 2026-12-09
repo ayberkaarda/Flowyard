@@ -520,8 +520,10 @@ A successful run and its `STARTED` firing commit together. The run's state event
 ## Run history
 
 Every state change of a run created by this version is also written, in the transaction that makes it, into the
-logged table `run_history_inbox` ([ADR 0009](adr/0009-run-replay.md)): the existing event triggers call
-`flowyard_history_append` (task and run state changes), an insert trigger records the children a fan-out creates, and
+logged table `run_history_inbox` ([ADR 0009](adr/0009-run-replay.md)): a statement-level update trigger appends the
+task state changes of each UPDATE statement in one insert (a bulk cancel, requeue or promotion is one statement), the
+run's event trigger calls `flowyard_history_append` for run state changes, an insert trigger records the children a
+fan-out creates, and
 run creation writes `RUN_CREATED` with its `run_history_meta` row (the run's eligibility and cap). The hot
 transactions gain one heap insert and one index entry per recorded change, no lock another transaction waits on, no
 round trip and no commit. The rare paths tag their changes with a cause (`CANCEL`, `REQUEUE`, `REAPER`, `SWEEP`), and

@@ -1169,4 +1169,13 @@ Backend:
   statement timeout; the page window is computed without overflow; the sequencer connection uses the pool's driver
   properties and a session statement timeout; re-run requests with one `Idempotency-Key` queue on a transaction
   advisory lock (class "FLYR") before the second lookup, so losers answer the duplicate instead of a lock timeout.
+- Bench round: the rare paths exceeded the 125 % gate (wide promotion 145 %, cancel 167 %, requeue 141 %), so
+  `TASK_STATE` is no longer written by `flowyard_notify_task` per row. A statement-level `AFTER UPDATE` trigger with
+  transition tables (`flowyard_history_task_states`) appends every state change of one statement in one `INSERT ...
+  SELECT`: the xid is read first, the ids are drawn row by row in ascending task id behind an `OFFSET 0` fence, while
+  the statement's row locks are held, so F2, F3 and P1 to P4 hold unchanged; only the order of the entries of one
+  multi-row statement inside its transaction is now ascending task id instead of the update order (both arbitrary
+  before, both whole within the transaction). `flowyard_notify_task` is V9's again (events only). The inbox has two
+  writers: `flowyard_history_append` and this trigger function. `HistoryBulkEquivalenceIT` checks that a bulk
+  promotion, cancel and requeue record the same history as the row trigger did.
 
