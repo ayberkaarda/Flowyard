@@ -1,5 +1,6 @@
 import { isTaskState, type TaskState } from '../domain/taskState';
 import { obj } from '../api/normalize';
+import { isTriggerKind, toFiring, type Firing, type TriggerKind } from '../api/triggers';
 
 export interface TaskStateChanged {
   type: 'task.state_changed';
@@ -88,6 +89,34 @@ export interface LeaderChanged {
   ts: string;
 }
 
+/** A trigger fired: one firing row, complete. Carries everything a client needs to add the history row. */
+export interface TriggerFired {
+  type: 'trigger.fired';
+  triggerId: string;
+  triggerName: string;
+  kind: TriggerKind;
+  firing: Firing;
+  /** The trigger's next slot after this firing (null for webhooks and exhausted schedules). */
+  nextFireAt: string | null;
+  ts: string;
+}
+
+export type TriggerChange = 'created' | 'updated' | 'paused' | 'resumed' | 'deleted' | 'secret_rotated';
+
+/** A user change to a trigger. Firings never send it. */
+export interface TriggerChanged {
+  type: 'trigger.changed';
+  triggerId: string;
+  name: string;
+  kind: TriggerKind;
+  change: TriggerChange;
+  enabled: boolean;
+  nextFireAt: string | null;
+  ts: string;
+}
+
+const TRIGGER_CHANGES: readonly string[] = ['created', 'updated', 'paused', 'resumed', 'deleted', 'secret_rotated'];
+
 export type FlowEvent =
   | TaskStateChanged
   | TaskLeaseRenewed
@@ -95,7 +124,9 @@ export type FlowEvent =
   | RunStateChanged
   | RunGraphExtended
   | ChaosInjected
-  | LeaderChanged;
+  | LeaderChanged
+  | TriggerFired
+  | TriggerChanged;
 
 export const EVENT_NAMES = [
   'task.state_changed',
@@ -106,6 +137,8 @@ export const EVENT_NAMES = [
   'run.graph_extended',
   'chaos.injected',
   'leader.changed',
+  'trigger.fired',
+  'trigger.changed',
 ] as const;
 
 export function isChaosKind(value: unknown): value is ChaosKind {
@@ -135,6 +168,27 @@ export function parseEvent(name: string, data: string): FlowEvent | null {
     const epoch = o.epoch;
     if (typeof epoch !== 'number' || !Number.isInteger(epoch) || epoch < 1 || !s(o.instanceId)) return null;
     return { type: name, epoch, instanceId: s(o.instanceId), ts: s(o.ts) };
+  }
+  if (name === 'trigger.fired') {
+    const triggerId = s(o.triggerId);
+    const firing = toFiring(o, triggerId);
+    if (!triggerId || !firing || !isTriggerKind(o.kind)) return null;
+    return { type: name, triggerId, triggerName: s(o.triggerName), kind: o.kind, firing, nextFireAt: sn(o.nextFireAt), ts: s(o.ts) };
+  }
+  if (name === 'trigger.changed') {
+    const triggerId = s(o.triggerId);
+    const change = o.change;
+    if (!triggerId || typeof change !== 'string' || !TRIGGER_CHANGES.includes(change) || !isTriggerKind(o.kind)) return null;
+    return {
+      type: name,
+      triggerId,
+      name: s(o.name),
+      kind: o.kind,
+      change: change as TriggerChange,
+      enabled: o.enabled !== false,
+      nextFireAt: sn(o.nextFireAt),
+      ts: s(o.ts),
+    };
   }
   const runId = s(o.runId);
   if (!runId) return null;

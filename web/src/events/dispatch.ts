@@ -7,6 +7,7 @@ import { recordRunEvent, recordStreamInjection } from '../features/chaos/journal
 import { cachedRuns, updateJournal } from '../features/chaos/journalStore';
 import { updateCluster } from '../features/cluster/clusterStore';
 import { applyLeaderChanged } from '../features/cluster/clusterView';
+import { dispatchTriggerEvent, resyncTriggers } from '../features/triggers/triggerDispatch';
 import type { FlowEvent, TaskStateChanged } from './eventTypes';
 import {
   applyGraphExtended,
@@ -122,6 +123,10 @@ export function createDispatcher(client: QueryClient) {
       void client.invalidateQueries({ queryKey: clusterKeys.snapshot });
       return;
     }
+    if (event.type === 'trigger.fired' || event.type === 'trigger.changed') {
+      dispatchTriggerEvent(client, event);
+      return;
+    }
     // The chaos timeline keeps its own copy of what happened after an injection, before the
     // caches below move on (the task a killed worker held must be read as it was).
     if (event.type === 'chaos.injected') {
@@ -193,6 +198,7 @@ export function createDispatcher(client: QueryClient) {
     void client.invalidateQueries({ queryKey: ['task-logs'] });
     // The stream may now be on another replica, and the leader may have changed meanwhile.
     void client.invalidateQueries({ queryKey: clusterKeys.snapshot });
+    resyncTriggers(client);
   };
 
   const dispose = () => {
