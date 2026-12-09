@@ -143,7 +143,8 @@ export function checkForm(state: FormState): { errors: FieldErrors; input: Trigg
   if (bodyParam && !PARAM_PATTERN.test(bodyParam)) errors.bodyParam = 'A param name: letters, digits and _, not starting with a digit.';
   const rate = wholeNumber(state.rateLimit, 1, 600);
   if (rate === null) errors.rateLimit = 'A whole number from 1 to 600.';
-  const mappings: Record<string, string> = {};
+  // Prototype-free: `constructor` or `__proto__` are param names like any other.
+  const mappings = Object.create(null) as Record<string, string>;
   const rows = state.mappings.filter((m) => m.param.trim() || m.pointer.trim());
   if (rows.length > MAX_MAPPINGS) errors.mappings = `At most ${MAX_MAPPINGS} mappings.`;
   for (const { param, pointer } of rows) {
@@ -160,7 +161,7 @@ export function checkForm(state: FormState): { errors: FieldErrors; input: Trigg
       errors.mappings = `The pointer for "${p}" is longer than 500 characters.`;
       break;
     }
-    if (p in mappings) {
+    if (Object.hasOwn(mappings, p)) {
       errors.mappings = `"${p}" is mapped twice.`;
       break;
     }

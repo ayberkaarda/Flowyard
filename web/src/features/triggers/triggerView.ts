@@ -12,13 +12,19 @@ const time = (iso: string | null | undefined): number => {
   return Number.isNaN(t) ? -Infinity : t;
 };
 
-/** The trigger after one of its firings: newest last firing, the cursor the event reports, past slots dropped. */
+/**
+ * The trigger after one of its firings: newest last firing, the cursor the event reports, past
+ * slots dropped. A firing already known (equal id) changes nothing, and a cursor older than the
+ * cached schedule change (an edit or resume committed after the firing) is not applied.
+ */
 export function applyFired(trigger: Trigger, event: TriggerFired): Trigger {
   if (trigger.id !== event.triggerId) return trigger;
-  const newer = !trigger.lastFiring || event.firing.id >= trigger.lastFiring.id;
-  const lastFiring = newer ? event.firing : trigger.lastFiring;
-  if (!trigger.cron) return lastFiring === trigger.lastFiring ? trigger : { ...trigger, lastFiring };
-  const nextFireAt = newer ? event.nextFireAt : trigger.cron.nextFireAt;
+  if (trigger.lastFiring && event.firing.id <= trigger.lastFiring.id) return trigger;
+  const lastFiring = event.firing;
+  if (!trigger.cron) return { ...trigger, lastFiring };
+  const changedAfter = time(trigger.updatedAt) > time(event.firing.firedAt);
+  if (changedAfter) return { ...trigger, lastFiring };
+  const nextFireAt = event.nextFireAt;
   const cutoff = time(nextFireAt);
   const upcoming = nextFireAt === null ? [] : trigger.upcoming.filter((t) => time(t) >= cutoff);
   return { ...trigger, lastFiring, cron: { ...trigger.cron, nextFireAt }, upcoming };
@@ -72,13 +78,14 @@ export function flattenFirings(data: FiringPages | undefined): Firing[] {
 }
 
 /**
- * Whether this deployment takes webhooks. The API may say so outright; otherwise any listed webhook
- * trigger tells, and a refused webhook creation teaches it for the session. Null: nobody knows yet.
+ * Whether this deployment takes webhooks. GET /triggers says so (`webhooksAvailable`) and is the
+ * source of truth; only an API without the field falls back to the listed webhooks and to a
+ * refused creation this session. Null: nobody knows yet.
  */
 export function webhooksAvailability(list: TriggerList | undefined, learnedOff: boolean): boolean | null {
+  if (list && list.webhooksAvailable !== null) return list.webhooksAvailable;
   if (learnedOff) return false;
   if (!list) return null;
-  if (list.webhooksAvailable !== null) return list.webhooksAvailable;
   const hooks = list.items.filter((t) => t.webhook);
   if (hooks.length === 0) return null;
   return hooks.every((t) => t.webhook?.available !== false);

@@ -149,8 +149,9 @@ export function isOutcome(v: unknown): v is FiringOutcome {
   return v === 'STARTED' || v === 'SKIPPED' || v === 'FAILED';
 }
 
+/** A prototype-free copy, so names such as `__proto__` or `constructor` stay plain keys. */
 function stringMap(v: unknown): Record<string, string> {
-  const out: Record<string, string> = {};
+  const out = Object.create(null) as Record<string, string>;
   for (const [k, val] of Object.entries(obj(v))) if (typeof val === 'string') out[k] = val;
   return out;
 }
