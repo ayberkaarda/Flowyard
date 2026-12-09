@@ -267,6 +267,8 @@ export function DagView({
             now,
             onSelect,
             onToggle: toggle,
+            highlighted,
+            plan,
           },
           draggable: false,
           selectable: false,

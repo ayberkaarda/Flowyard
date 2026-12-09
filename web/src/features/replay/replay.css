@@ -780,3 +780,25 @@
 .rp-params[aria-invalid='true'] {
   border-color: var(--fy-st-dead);
 }
+
+/* Fan-out groups: replay and plan marks on the card and on each cell. */
+.grp__marks {
+  font-size: 12.5px;
+  line-height: 16px;
+  font-weight: 600;
+  color: var(--fy-accent);
+}
+
+.md.is-changed {
+  outline: 2px solid var(--fy-accent);
+  outline-offset: 0;
+}
+
+.md.is-copied i {
+  box-shadow: inset 0 0 0 1.5px var(--fy-st-succeeded-ink);
+}
+
+.md.pl-copy i { background: var(--fy-st-succeeded); }
+.md.pl-rerun i { background: var(--fy-accent); }
+.md.pl-run i { background: var(--fy-st-retry); }
+.md.pl-drop i { background: var(--fy-surface); box-shadow: inset 0 0 0 1.5px var(--fy-node-ring); }
