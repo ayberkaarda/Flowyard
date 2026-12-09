@@ -129,7 +129,7 @@ history_check() { # run id, task count
 # One throughput run of N independent echo tasks; the probe run (largest worker count and task count) also gets
 # the wait sampler, the completion timer delta, WAL and the history check.
 gate_throughput() { # workers tasks rep probe(0|1)
-  local w="$1" n="$2" rep="$3" probe="$4" name="gate-w$1-n$2-r$3" run tps retries
+  local w="$1" n="$2" rep="$3" probe="$4" name="gate-w$1-n$2-r$3" run tps retries first
   local sfile tb ta wal0 lsn0 wal1 lsn1 spid=""
   if [ "$probe" = 1 ]; then
     sfile="$(mktemp)"; tb="$(mktemp)"; ta="$(mktemp)"
@@ -141,10 +141,12 @@ gate_throughput() { # workers tasks rep probe(0|1)
   fi
   run="$(start_run "$name" "$(independent_tasks "$n")")"
   wait_run "$run"
-  IFS='|' read -r tps retries <<<"$(sql "
+  IFS='|' read -r tps retries first <<<"$(sql "
     SELECT round((count(*) / extract(epoch FROM r.finished_at - r.created_at))::numeric, 1),
-           count(*) FILTER (WHERE t.attempt > 1)
+           count(*) FILTER (WHERE t.attempt > 1),
+           round(extract(epoch FROM min(t.started_at) - r.created_at)::numeric, 3)
     FROM run r JOIN task_instance t ON t.run_id = r.id WHERE r.id = '$run' GROUP BY r.id")"
+  gadd "first_claim_s.w$w.n$n" info "$first"
   [ "$retries" = 0 ] || log "warning: $retries task(s) of run $run were retried (the gate expects none; discard this repetition)"
   gadd "throughput.w$w.n$n" tps "$tps"
   log "w$w n$n rep $rep: $tps tasks/s"
@@ -507,6 +509,7 @@ gate_main() {
     echo
     echo "- Workers [$WORKERS] x concurrency $CONCURRENCY; throughput runs of [$GATE_TASKS] independent \`echo\` tasks;"
     echo "  $PARALLEL_RUNS concurrent runs splitting $PARALLEL_TASKS tasks; warm-up $WARMUP tasks per worker count."
+    echo "- Worker idle poll backoff bounded at $MAX_POLL (FLOWYARD_WORKER_MAX_POLL_INTERVAL)."
     echo "- $REPEAT repetition(s); every value is the median over them."
     echo "- Probe run ($probe_w workers, $probe_n tasks): wait sampler, completion timer, WAL, history check."
     echo "- Rare paths: wide promotion of $RARE_CHILDREN children, cancel and requeue of $RARE_TASKS-task runs;"

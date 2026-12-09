@@ -15,7 +15,8 @@ Prints a Markdown table and writes a report.
 Options:
   --workers "LIST"        Worker counts, space or comma separated (default "1 2 4 8 16")
   --tasks N               Independent echo tasks per throughput run (default 2000)
-  --warmup N              Echo tasks of the warm-up run before each measurement, 0 = none (default 200)
+  --warmup N              Echo tasks of the warm-up run before each measurement, 0 = none (default 200; gate
+                          mode: 2000 per worker count)
   --parallel-runs R       Also run the same task count split over R concurrent runs, 0 = skip (default 16)
   --chain N               Length of the sequential chain probe for claim latency, 0 = none (default 30)
   --concurrency N         FLOWYARD_WORKER_CONCURRENCY per worker (default 8)
@@ -34,7 +35,9 @@ Gate mode (ADR 0009, see scripts/bench/method.md, "Gate mode"):
                           largest run, then the rare-path transactions; medians over --repeat repetitions.
                           Writes --out (default build/bench/gate-LABEL.md) and the medians next to it (.tsv).
   --label NAME            Name of the measurement, e.g. baseline or branch (default "gate")
-  --repeat N              Repetitions per case (default 3)
+  --repeat N              Repetitions per case (default 5)
+  --max-poll-interval D   Gate mode: the workers' idle poll backoff bound (FLOWYARD_WORKER_MAX_POLL_INTERVAL,
+                          default 200ms, i.e. no backoff above the 200ms poll interval; "2s" is the product default)
   --gate-tasks "LIST"     Task counts of the single-run throughput cases (default "2000 8000")
   --parallel-tasks N      Tasks split over the --parallel-runs concurrent runs (default 2000)
   --rare-children N       Children of the wide-promotion fixture (default 2000)
@@ -61,7 +64,9 @@ BUILD=1
 KEEP=0
 GATE=0
 LABEL="gate"
-REPEAT=3
+REPEAT=5
+MAX_POLL="200ms"
+WARMUP_SET=0
 GATE_TASKS="2000 8000"
 PARALLEL_TASKS=2000
 RARE_CHILDREN=2000
@@ -75,7 +80,7 @@ while [ $# -gt 0 ]; do
   case "$1" in
     --workers) WORKERS="${2//,/ }"; WORKERS_SET=1; shift 2 ;;
     --tasks) TASKS="$2"; shift 2 ;;
-    --warmup) WARMUP="$2"; shift 2 ;;
+    --warmup) WARMUP="$2"; WARMUP_SET=1; shift 2 ;;
     --chain) CHAIN="$2"; shift 2 ;;
     --parallel-runs) PARALLEL_RUNS="$2"; shift 2 ;;
     --concurrency) CONCURRENCY="$2"; shift 2 ;;
@@ -88,6 +93,7 @@ while [ $# -gt 0 ]; do
     --gate) GATE=1; shift ;;
     --label) LABEL="$2"; shift 2 ;;
     --repeat) REPEAT="$2"; shift 2 ;;
+    --max-poll-interval) MAX_POLL="$2"; shift 2 ;;
     --gate-tasks) GATE_TASKS="${2//,/ }"; shift 2 ;;
     --parallel-tasks) PARALLEL_TASKS="$2"; shift 2 ;;
     --rare-children) RARE_CHILDREN="$2"; shift 2 ;;
@@ -102,6 +108,10 @@ done
 
 if [ "$GATE" = 1 ]; then
   [ "$WORKERS_SET" = 1 ] || WORKERS="1 8"
+  [ "$WARMUP_SET" = 1 ] || WARMUP=2000
+  # A worker backed off to 2 s claims a new run up to 2 s late, which is as long as a 2,000-task run itself.
+  export FYBENCH_WORKER_MAX_POLL_INTERVAL="$MAX_POLL"
+  case "$MAX_POLL" in ''|*[!0-9a-z]*) echo "--max-poll-interval: a duration such as 200ms or 2s" >&2; exit 2 ;; esac
   [ "$OUT_SET" = 1 ] || OUT="build/bench/gate-$LABEL.md"
   case "$LABEL" in ''|*[!A-Za-z0-9._-]*) echo "--label: letters, digits, '.', '_' and '-' only" >&2; exit 2 ;; esac
 fi

@@ -74,8 +74,16 @@ runs gate mode there with `--label baseline`. Both runs use compose project `fyb
 on an otherwise idle machine.
 
 - **Throughput** (`tps`, gate: branch median at least 90 % of the baseline): for each worker count (default 1 and
-  8), `--repeat` (default 3) repetitions of single runs of 2,000 and 8,000 independent `echo` tasks and of 16
-  concurrent runs splitting 2,000 tasks, after one warm-up per worker count. Tasks/s as in the table above.
+  8), `--repeat` (default 5) repetitions of single runs of 2,000 and 8,000 independent `echo` tasks and of 16
+  concurrent runs splitting 2,000 tasks, after one warm-up of 2,000 tasks per worker count. Tasks/s as in the table
+  above (`run.created_at` to `run.finished_at`). Two settings keep the short cases measurable:
+  - The workers' idle poll backoff is bounded at 200 ms (`--max-poll-interval`, compose variable
+    `FYBENCH_WORKER_MAX_POLL_INTERVAL`, product default 2 s), for the baseline and the branch alike. Backed off to
+    2 s, a worker claims a new run 0.2 to 2.2 s after it was created, as long as a whole 2,000-task run on 8
+    workers: that case swung between about 550 and 1,400 tasks/s on one commit. The delay of the first claim is
+    reported per case as `first_claim_s.*` (report only).
+  - The warm-up is 2,000 tasks (it was 200): with 200, the first repetition after scaling to 8 workers ran 15 to
+    25 % slower than the next ones (JIT), which a median over three repetitions did not always absorb.
 - **Probe run**: the largest task count with the largest worker count (8 workers, 8,000 tasks), every repetition.
   - *Waiting* (`share2` / `share5`, gates: Lock share at most +2, LWLock share at most +5 percentage points): one psql session in the postgres container samples
     `pg_stat_activity` every 100 ms (a `DO` loop that commits every tick, so it holds no snapshot) for the

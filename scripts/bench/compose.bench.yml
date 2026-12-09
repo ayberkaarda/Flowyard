@@ -18,3 +18,5 @@ services:
       FLOWYARD_WORKER_CONCURRENCY: "${FYBENCH_WORKER_CONCURRENCY:-8}"
       # The worker needs 2 x concurrency + 1 connections; keep 16 workers within max_connections.
       FLOWYARD_DB_POOL_SIZE: "${FYBENCH_DB_POOL_SIZE:-17}"
+      # Gate mode sets 200ms (no idle backoff), so a run starts without a random claim delay of up to 2 s.
+      FLOWYARD_WORKER_MAX_POLL_INTERVAL: "${FYBENCH_WORKER_MAX_POLL_INTERVAL:-2s}"
