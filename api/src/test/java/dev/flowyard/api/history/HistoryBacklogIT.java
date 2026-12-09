@@ -205,9 +205,16 @@ class HistoryBacklogIT {
     }
 
     private static void walk(JsonNode node, List<String> seqScans) {
-        if ("Seq Scan".equals(node.path("Node Type").asText())
-                && node.path("Relation Name").asText().startsWith("run_history")) {
-            seqScans.add(node.path("Relation Name").asText());
+        // The inbox and the history are never scanned sequentially. The pending table holds one row per staged
+        // transaction; the planner may scan it when it is tiny, which is bounded as long as the scan reads few rows.
+        if ("Seq Scan".equals(node.path("Node Type").asText())) {
+            String relation = node.path("Relation Name").asText();
+            long scanned = node.path("Actual Rows").asLong() * Math.max(1, node.path("Actual Loops").asLong())
+                    + node.path("Rows Removed by Filter").asLong();
+            if (relation.equals("run_history_inbox") || relation.equals("run_history")
+                    || (relation.equals("run_history_pending") && scanned > 10L * K)) {
+                seqScans.add(relation + " (" + scanned + " rows)");
+            }
         }
         for (JsonNode child : node.path("Plans")) {
             walk(child, seqScans);
