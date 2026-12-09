@@ -1174,9 +1174,11 @@ Backend:
   transition tables (`flowyard_history_task_states`) appends every state change of one statement in one `INSERT ...
   SELECT`: the xid is read first, the ids are drawn row by row in ascending task id behind an `OFFSET 0` fence, while
   the statement's row locks are held, so F2, F3 and P1 to P4 hold unchanged; only the order of the entries of one
-  multi-row statement inside its transaction is now ascending task id instead of the update order (both arbitrary
-  before, both whole within the transaction). `flowyard_notify_task` is V9's again (events only). The inbox has two
-  writers: `flowyard_history_append` and this trigger function. `HistoryBulkEquivalenceIT` checks that a bulk
+  multi-row statement inside its transaction is now ascending task id for the bulk kinds (statement trigger) instead
+  of the update order (both arbitrary before, both whole within the transaction); the multi-row statements of the
+  row-trigger kinds (CLAIM batches, RELEASE_UNKNOWN_CLAIMS) keep the update order. `flowyard_notify_task` is V9's
+  again (events only). The inbox has three writers: `flowyard_history_append`, the row trigger function and the
+  statement trigger function. `HistoryBulkEquivalenceIT` checks that a bulk
   promotion, cancel and requeue record the same history as the row trigger did.
 - The task-state trigger function runs with `enable_nestloop = off`: its plan of the transition-table join is cached
   per session, and a plan made for a single-row statement (a nested loop) made bulk statements quadratic (requeue

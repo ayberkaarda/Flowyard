@@ -121,7 +121,7 @@ CREATE INDEX ix_run_rerun_source ON run_rerun (source_run_id, created_at DESC);
 -- Copied rows of a re-run point at the row they were copied from (no FK, no default: no table rewrite).
 ALTER TABLE task_instance ADD COLUMN copied_from_task_id uuid;
 
--- The only writer of the inbox. The transaction's xid is evaluated first (assigning one if the transaction has none
+-- Writer of the inbox for all kinds but TASK_STATE (those have their own two trigger functions below). The transaction's xid is evaluated first (assigning one if the transaction has none
 -- yet), the id is drawn after it: "xid before id" is a premise of the settling rule.
 CREATE FUNCTION flowyard_history_append(p_run_id uuid, p_kind text, p_task_id uuid, p_task_key text,
                                         p_ts timestamptz, p_data jsonb) RETURNS void
@@ -182,6 +182,9 @@ BEGIN
     RETURN NULL;
 END $$;
 
+-- Note: an UPDATE that mixed both kinds would draw the ids of its row-trigger changes before those of its bulk
+-- changes (AFTER ROW triggers fire before AFTER STATEMENT ones), not in task id order; each change is still recorded
+-- exactly once and deterministically. No statement mixes them today.
 CREATE TRIGGER task_instance_history_state
     AFTER UPDATE ON task_instance
     FOR EACH ROW

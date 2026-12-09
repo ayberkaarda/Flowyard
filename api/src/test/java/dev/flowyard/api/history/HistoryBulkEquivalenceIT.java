@@ -23,10 +23,11 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 
 /**
- * The statement-level task-state trigger records the same history as the row trigger it replaced: a bulk promotion, a
- * bulk cancel and a requeue with two entries per descendant run identically on two databases, one with the previous
- * row trigger installed; per transaction the entries are equal (compared by task key, without lease and availability
- * timestamps), and the statement trigger writes a transaction's task entries in ascending task id.
+ * The two task-state writers (the row trigger for the non-bulk kinds plus the statement trigger for the bulk kinds)
+ * record the same history as the former single row trigger: a bulk promotion, a bulk cancel and a requeue with two
+ * entries per descendant run identically on two databases, one with the previous row trigger installed; per
+ * transaction the entries are equal (compared by task key and data key set; the lease and availability timestamps only
+ * by being null or not), and the statement trigger writes a transaction's task entries in ascending task id.
  */
 @Timeout(300)
 class HistoryBulkEquivalenceIT {
@@ -124,10 +125,17 @@ class HistoryBulkEquivalenceIT {
             }
             return kind + "|" + r.get("task_key") + "|" + r.get("cause") + "|" + f.apply("state") + "|"
                     + f.apply("previousState") + "|" + f.apply("attempt") + "|" + f.apply("workerId") + "|"
-                    + f.apply("error") + "|" + f.apply("errorTruncated") + "|" + f.apply("attemptEnded");
+                    + f.apply("error") + "|" + f.apply("errorTruncated") + "|" + f.apply("attemptEnded") + "|"
+                    + keys(data) + "|" + data.path("leaseUntil").isNull() + "|" + data.path("availableAt").isNull();
         } catch (Exception ex) {
             throw new IllegalStateException(ex);
         }
+    }
+
+    private static String keys(JsonNode data) {
+        List<String> names = new ArrayList<>();
+        data.fieldNames().forEachRemaining(names::add);
+        return String.join(",", names.stream().sorted().toList());
     }
 
     /** Claims the {@code n} READY tasks there are, sorted by key. */
