@@ -31,8 +31,18 @@ public final class Subscription implements AutoCloseable {
         return runId;
     }
 
+    /**
+     * Unfiltered: every event. Filtered on a run: that run's events and the broadcast events
+     * ({@link EventHub#BROADCAST}); other events without a run id (trigger events) are not sent.
+     */
     boolean matches(StreamEvent event) {
-        return runId == null || event.runId() == null || runId.equals(event.runId());
+        if (runId == null) {
+            return true;
+        }
+        if (event.runId() == null) {
+            return EventHub.BROADCAST.contains(event.name());
+        }
+        return runId.equals(event.runId());
     }
 
     /** Called by the hub's single publishing thread. Returns false when the queue is full. */

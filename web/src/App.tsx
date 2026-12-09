@@ -8,6 +8,9 @@ import { NotFoundPage } from './pages/NotFoundPage';
 import { RegisterWorkflowPage } from './pages/RegisterWorkflowPage';
 import { RunsPage } from './pages/RunsPage';
 import { SignInPage } from './pages/SignInPage';
+import { TriggerDetailPage } from './pages/TriggerDetailPage';
+import { TriggerFormPage } from './pages/TriggerFormPage';
+import { TriggersPage } from './pages/TriggersPage';
 import { WorkflowsPage } from './pages/WorkflowsPage';
 
 // The graph (React Flow and dagre) is the heaviest part; load it with the run page only.
@@ -37,6 +40,10 @@ export function App() {
         <Route path="workflows" element={<WorkflowsPage />} />
         <Route path="workflows/new" element={<RegisterWorkflowPage />} />
         <Route path="workflows/:name" element={<WorkflowsPage />} />
+        <Route path="triggers" element={<TriggersPage />} />
+        <Route path="triggers/new" element={<TriggerFormPage />} />
+        <Route path="triggers/:triggerId" element={<TriggerDetailPage />} />
+        <Route path="triggers/:triggerId/edit" element={<TriggerFormPage />} />
         <Route path="dead-letters" element={<DeadLettersPage />} />
         <Route path="internals" element={<InternalsPage />} />
         <Route path="*" element={<NotFoundPage />} />

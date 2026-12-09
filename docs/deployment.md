@@ -144,3 +144,11 @@ The API gives up the control-plane leadership first (its election connection clo
 a second while this replica still answers), then stops its event streams, then lets running requests finish
 (Spring's graceful shutdown).
 
+
+## Trigger secret and webhook path
+
+Webhook triggers require operator authentication and a dedicated wrapping key. Generate a base64 key from 32 random bytes with `openssl rand -base64 32`, then set `FLOWYARD_TRIGGERS_SECRET_KEY` on every API instance. Keep the key in the deployment secret store; do not use the operator token. If the key is unset, webhook routes are unavailable, while cron triggers continue to work.
+
+For wrapping-key rotation, configure the new value as `FLOWYARD_TRIGGERS_SECRET_KEY` and the old value as `FLOWYARD_TRIGGERS_SECRET_KEY_PREVIOUS` on every API instance. Wait until the leader has re-wrapped all stored webhook secrets and `flowyard_trigger_secrets_stale` is zero, then remove the previous-key setting. Keep the old key available until that completes. See [triggers.md](triggers.md#secret-and-wrapping-key-rotation) for webhook-secret rotation and recovery.
+
+The dashboard proxy exposes hooks at `/api/hooks/{triggerId}` and forwards them to the API's `/hooks/{triggerId}` route. The nginx hook rule accepts only the exact `POST` path for a lowercase canonical UUID and refuses a query string; it preserves the raw request URI check before proxying. Keep this rule in `web/nginx.conf` when changing the proxy configuration. Requests to other `/hooks` paths do not gain unauthenticated access.

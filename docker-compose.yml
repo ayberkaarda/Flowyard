@@ -49,6 +49,10 @@ services:
       FLOWYARD_EVENTS_QUEUE_CAPACITY: "1024"
       # Chaos actions (docs/chaos.md): off unless FLOWYARD_CHAOS_ENABLED=true is exported. Demo only.
       FLOWYARD_CHAOS_ENABLED: ${FLOWYARD_CHAOS_ENABLED:-false}
+      # Webhook triggers (docs/api.md#triggers): off until a key is exported, `openssl rand -base64 32`. Every
+      # replica needs the same key; FLOWYARD_TRIGGERS_SECRET_KEY_PREVIOUS holds the old one during a key rotation.
+      FLOWYARD_TRIGGERS_SECRET_KEY: ${FLOWYARD_TRIGGERS_SECRET_KEY:-}
+      FLOWYARD_TRIGGERS_SECRET_KEY_PREVIOUS: ${FLOWYARD_TRIGGERS_SECRET_KEY_PREVIOUS:-}
       <<: *telemetry
       # Prometheus scrape (GET /actuator/prometheus), no authentication: never publish this port.
       FLOWYARD_MANAGEMENT_PORT: "9464"

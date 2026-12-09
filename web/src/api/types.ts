@@ -57,6 +57,16 @@ export interface RunFanOut {
   count: number | null;
 }
 
+/** The trigger firing that started a run (GET /runs/{id}.trigger); null for a run started by hand. */
+export interface RunTrigger {
+  id: string;
+  name: string;
+  kind: 'CRON' | 'WEBHOOK';
+  firingId: number | null;
+  source: 'SCHEDULE' | 'CATCH_UP' | 'MANUAL' | 'WEBHOOK';
+  scheduledFor: string | null;
+}
+
 export interface RunDetail {
   id: string;
   workflow: { id: string; name: string; version: number };
@@ -68,6 +78,8 @@ export interface RunDetail {
   tasks: RunTask[];
   edges: RunEdge[];
   fanOuts: RunFanOut[];
+  /** Absent from APIs older than triggers. */
+  trigger?: RunTrigger | null;
 }
 
 export interface RunSummary {

@@ -7,7 +7,8 @@
 #
 # A published host port cannot be shared by two containers, so the API's port is removed: reach it through the
 # proxy, http://127.0.0.1:3000/api (API_URL for scripts/smoke.sh). Two workers run, so a killed one has a peer
-# (scripts/failover-demo.sh). Every replica must use the same operator token (it derives the stream ticket key) and
+# (scripts/failover-demo.sh). Every replica must use the same operator token (it derives the stream ticket key), the
+# same FLOWYARD_TRIGGERS_SECRET_KEY (webhook secrets) and
 # the same FLOWYARD_EVENTS_OUTBOX_CLEANUP_INTERVAL; each holds 12 database connections (pool 10, event reader,
 # leader election).
 services:

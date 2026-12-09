@@ -97,3 +97,21 @@ flowyard:
     idle-poll-interval: ${FLOWYARD_EVENTS_IDLE_POLL_INTERVAL:500ms}
     outbox-retention: ${FLOWYARD_EVENTS_OUTBOX_RETENTION:30s}
     outbox-cleanup-interval: ${FLOWYARD_EVENTS_OUTBOX_CLEANUP_INTERVAL:10s}
+
+  # Cron and webhook triggers (ADR 0008, docs/api.md#triggers). The leader fires due cron slots every poll-interval; a
+  # slot older than misfire-threshold is missed and handled by the trigger's policy. Webhooks (POST /hooks/{id}) are
+  # available only with operator authentication and FLOWYARD_TRIGGERS_SECRET_KEY (base64 of 32 random bytes,
+  # `openssl rand -base64 32`); FLOWYARD_TRIGGERS_SECRET_KEY_PREVIOUS is the old key during a key rotation. Startup
+  # refuses poll-interval < 200ms, misfire-threshold < session-timeout + acquire-interval + firing-statement-timeout +
+  # firing-idle-timeout + 2 x poll-interval + 10s, min-cron-interval < 1s, history-retention < 2 x timestamp-tolerance
+  # + 1 min, webhook.max-body-bytes > limits.max-body-bytes and keys that are not 32 bytes of base64.
+  triggers:
+    enabled: ${FLOWYARD_TRIGGERS_ENABLED:true}
+    poll-interval: ${FLOWYARD_TRIGGERS_POLL_INTERVAL:1s}
+    misfire-threshold: ${FLOWYARD_TRIGGERS_MISFIRE_THRESHOLD:60s}
+    min-cron-interval: ${FLOWYARD_TRIGGERS_MIN_CRON_INTERVAL:10s}
+    history-retention: ${FLOWYARD_TRIGGERS_HISTORY_RETENTION:30d}
+    secret-key: ${FLOWYARD_TRIGGERS_SECRET_KEY:}
+    secret-key-previous: ${FLOWYARD_TRIGGERS_SECRET_KEY_PREVIOUS:}
+    webhook:
+      max-body-bytes: ${FLOWYARD_TRIGGERS_WEBHOOK_MAX_BODY_BYTES:65536}

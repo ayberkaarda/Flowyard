@@ -25,7 +25,8 @@ import org.springframework.web.filter.OncePerRequestFilter;
 
 /**
  * Requires the operator token ({@code Authorization: Bearer <token>}) on every request, default deny. Open without
- * it: {@code GET} and {@code HEAD} of the health probes, and {@code GET /events} with a valid single-use ticket. The paths are compared
+ * it: {@code GET} and {@code HEAD} of the health probes, {@code GET /events} with a valid single-use ticket, and
+ * {@code POST /hooks/<lower-case canonical UUID>} (a webhook, signed per trigger, ADR 0008). The paths are compared
  * exactly against the raw request URI, so no spelling (trailing slash, case, encoding, dot segments, path
  * parameters) can reach a protected route through an open one; anything unexpected just needs the token.
  */
@@ -34,6 +35,9 @@ public class ApiTokenFilter extends OncePerRequestFilter {
     static final Set<String> OPEN_PROBES = Set.of("/actuator/health", "/actuator/health/liveness",
             "/actuator/health/readiness");
     static final String EVENTS = "/events";
+    /** The only spelling of a webhook path that is open; every other spelling below /hooks needs the token. */
+    static final java.util.regex.Pattern WEBHOOK = java.util.regex.Pattern.compile(
+            "^/hooks/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$");
     /** Request attribute set to {@code TRUE} when the request presented a valid token or ticket. */
     public static final String AUTHENTICATED = ApiTokenFilter.class.getName() + ".authenticated";
     private static final String BEARER = "Bearer ";
@@ -60,6 +64,11 @@ public class ApiTokenFilter extends OncePerRequestFilter {
         boolean get = "GET".equals(request.getMethod());
         boolean read = get || "HEAD".equals(request.getMethod());
         if (read && OPEN_PROBES.contains(path)) {
+            chain.doFilter(request, response);
+            return;
+        }
+        if ("POST".equals(request.getMethod()) && WEBHOOK.matcher(path).matches()) {
+            // Authenticated by the trigger's signature (WebhookIngressFilter and the firing under the row lock).
             chain.doFilter(request, response);
             return;
         }

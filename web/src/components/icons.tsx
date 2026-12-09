@@ -111,6 +111,26 @@ const ICON_PATHS = {
       <path d="M10.5 5.5V3.6c0-.9-.7-1.6-1.6-1.6H3.6C2.7 2 2 2.7 2 3.6v5.3c0 .9.7 1.6 1.6 1.6h1.9" />
     </>
   ),
+  clock: (
+    <>
+      <circle cx="8" cy="8" r="6" />
+      <path d="M8 4.8V8l2.2 1.4" />
+    </>
+  ),
+  hook: (
+    <>
+      <path d="M5 2.5v6a3 3 0 0 0 6 0V7" />
+      <path d="M9 9l2-2 2 2" />
+    </>
+  ),
+  play: <path d="M4.8 3.2v9.6L12.6 8z" />,
+  pause: <path d="M5.5 3.5v9M10.5 3.5v9" />,
+  warning: (
+    <>
+      <path d="M8 2.2l6 11H2z" />
+      <path d="M8 6.5v3M8 11.6v.1" />
+    </>
+  ),
   lock: (
     <>
       <rect x="3.5" y="7" width="9" height="6.5" rx="1.5" />

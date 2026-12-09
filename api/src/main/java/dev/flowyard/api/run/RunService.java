@@ -1,31 +1,19 @@
 package dev.flowyard.api.run;
 
 import com.fasterxml.jackson.databind.JsonNode;
-import dev.flowyard.api.observability.Tracing;
 import dev.flowyard.api.run.RunRepository.EdgeRow;
 import dev.flowyard.api.run.RunRepository.FanOutRow;
-import dev.flowyard.api.run.RunRepository.NewTask;
 import dev.flowyard.api.run.RunRepository.RunRow;
 import dev.flowyard.api.run.RunRepository.RunSummaryRow;
 import dev.flowyard.api.run.RunRepository.TaskRow;
-import dev.flowyard.api.web.BadRequestException;
 import dev.flowyard.api.web.ConflictException;
 import dev.flowyard.api.web.JsonSupport;
 import dev.flowyard.api.web.NotFoundException;
-import dev.flowyard.api.web.NulCharacters;
-import dev.flowyard.api.workflow.LimitsProperties;
-import dev.flowyard.api.workflow.WorkflowRepository.StoredWorkflow;
-import dev.flowyard.api.workflow.WorkflowService;
-import dev.flowyard.common.RunState;
-import dev.flowyard.common.TaskState;
 import dev.flowyard.common.execution.RunCancellation;
-import dev.flowyard.common.workflow.FanInSpec;
 import dev.flowyard.common.workflow.FanOut;
 import dev.flowyard.common.workflow.FanOutSpec;
-import dev.flowyard.common.workflow.IdempotencyKeys;
 import dev.flowyard.common.workflow.TaskDefinition;
 import dev.flowyard.common.workflow.WorkflowDefinition;
-import dev.flowyard.common.workflow.WorkflowValidator;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashMap;
@@ -61,129 +49,33 @@ public class RunService {
     public record RunPage(List<RunSummaryRow> items, int page, int size, long total) {
     }
 
-    private final WorkflowService workflows;
+    private final RunCreator creator;
     private final RunRepository runs;
     private final JsonSupport json;
     private final RunCancellation cancellation;
-    private final LimitsProperties limits;
 
-    public RunService(WorkflowService workflows, RunRepository runs, JsonSupport json,
-            RunCancellation cancellation, LimitsProperties limits) {
-        this.workflows = workflows;
+    public RunService(RunCreator creator, RunRepository runs, JsonSupport json, RunCancellation cancellation) {
+        this.creator = creator;
         this.runs = runs;
         this.json = json;
         this.cancellation = cancellation;
-        this.limits = limits;
     }
 
-    /**
-     * Creates a RUNNING run of the given (or latest) version: tasks without dependencies start READY,
-     * all others PENDING. Run, tasks and edges are written in one transaction, tasks before edges.
-     *
-     * <p>A fan-out entry (ADR 0006) gets no row: its source row carries the fan-out ({@code fan_out}, with the limits
-     * in force now stamped on it), every join gets the structural edge {@code from -> join} and {@code fan_in}. A
-     * definition whose worst-case size no longer fits the current limits is refused.
-     */
+    /** Creates a RUNNING run of the given (or latest) version in one transaction (see {@link RunCreator}). */
     @Transactional
     public UUID create(String workflowName, Integer version, JsonNode params) {
-        if (params != null && !params.isNull() && !params.isObject()) {
-            throw new BadRequestException("params must be a JSON object");
-        }
-        List<String> nul = params == null ? List.of() : NulCharacters.find(params, "params");
-        if (!nul.isEmpty()) {
-            throw new BadRequestException(String.join(", ", nul)
-                    + ": contains the character U+0000, which cannot be stored");
-        }
-        StoredWorkflow stored = workflows.get(workflowName, version);
-        WorkflowDefinition definition = clampFanOuts(workflows.parse(stored).normalized(limits.maxFanOutItems()));
-
-        UUID runId = UUID.randomUUID();
-        runs.insertRun(runId, stored.id(), RunState.RUNNING.name(),
-                params == null || params.isNull() ? "{}" : json.write(params));
-
-        Map<String, TaskDefinition> fanOuts = fanOuts(definition);
-        Map<String, List<String>> joins = joins(definition, fanOuts);
-        Map<String, List<FanOutSpec>> specsBySource = new HashMap<>();
-        for (TaskDefinition fanOut : fanOuts.values()) {
-            FanOut block = fanOut.fanOut();
-            specsBySource.computeIfAbsent(block.from(), k -> new ArrayList<>()).add(new FanOutSpec(
-                    FanOutSpec.VERSION, fanOut.key(), FanOut.members(block.path()), block.maxItems(),
-                    limits.maxInputBytes(), fanOut.handler(), fanOut.input(), fanOut.maxAttempts(),
-                    fanOut.backoffMillis(), fanOut.maxBackoffMillis(), fanOut.timeoutMillis(),
-                    IdempotencyKeys.renderFanOut(fanOut.idempotencyKey(), runId.toString(), stored.name()),
-                    joins.getOrDefault(fanOut.key(), List.of())));
-        }
-
-        List<NewTask> tasks = new ArrayList<>();
-        List<EdgeRow> edges = new ArrayList<>();
-        for (TaskDefinition task : definition.tasks()) {
-            if (task.hasFanOut()) {
-                continue;
-            }
-            TaskState state = task.dependencies().isEmpty() ? TaskState.READY : TaskState.PENDING;
-            String key = IdempotencyKeys.render(task.idempotencyKey(), runId.toString(), stored.name(), task.key());
-            List<String> fanInKeys = new ArrayList<>();
-            Set<String> parents = new LinkedHashSet<>();
-            for (String dep : task.dependencies()) {
-                TaskDefinition fanOut = fanOuts.get(dep);
-                if (fanOut != null) {
-                    fanInKeys.add(dep);
-                    parents.add(fanOut.fanOut().from()); // the structural edge, deduplicated
-                } else {
-                    parents.add(dep);
-                }
-            }
-            List<FanOutSpec> specs = specsBySource.get(task.key());
-            tasks.add(new NewTask(task.key(), task.handler(), state.name(), task.maxAttempts(), key,
-                    json.write(task.input()), task.backoffMillis(), task.maxBackoffMillis(), task.timeoutMillis(),
-                    specs == null ? null : json.write(specs),
-                    fanInKeys.isEmpty() ? null : json.write(new FanInSpec(fanInKeys, limits.maxFanInBytes()))));
-            parents.forEach(parent -> edges.add(new EdgeRow(parent, task.key())));
-        }
-        // Workers continue the trace of this request: their task spans are children of the current span.
-        runs.insertTasks(runId, tasks, Tracing.currentTraceParent());
-        runs.insertEdges(runId, edges);
-        return runId;
-    }
-
-    /**
-     * Applies the limits in force now: {@code maxItems} is clamped to {@code max-fan-out-items}, and a definition
-     * whose worst-case rows no longer fit {@code max-run-tasks} or {@code max-edges} is refused.
-     */
-    private WorkflowDefinition clampFanOuts(WorkflowDefinition definition) {
-        if (definition.tasks().stream().noneMatch(TaskDefinition::hasFanOut)) {
-            return definition;
-        }
-        if (limits.maxFanOutItems() == 0) {
-            throw new BadRequestException("workflow '" + definition.name() + "' has a fan-out, but fan-out is disabled "
-                    + "on this server (max-fan-out-items is 0)");
-        }
-        List<TaskDefinition> clamped = definition.tasks().stream().map(t -> !t.hasFanOut() ? t
-                : new TaskDefinition(t.key(), t.handler(), t.dependsOn(), t.input(), t.maxAttempts(),
-                        t.idempotencyKey(), t.backoffMillis(), t.maxBackoffMillis(), t.timeoutMillis(),
-                        new FanOut(t.fanOut().from(), t.fanOut().path(),
-                                Math.min(t.fanOut().maxItems(), limits.maxFanOutItems())))).toList();
-        WorkflowValidator.RunBounds bounds = WorkflowValidator.runBounds(clamped, limits.maxFanOutItems());
-        if (bounds.tasks() > limits.maxRunTasks()) {
-            throw new BadRequestException("a run of workflow '" + definition.name() + "' can have up to "
-                    + bounds.tasks() + " tasks; the limit (max-run-tasks) is " + limits.maxRunTasks());
-        }
-        if (bounds.edges() > limits.maxEdges()) {
-            throw new BadRequestException("a run of workflow '" + definition.name() + "' can have up to "
-                    + bounds.edges() + " dependencies; the limit (max-edges) is " + limits.maxEdges());
-        }
-        return new WorkflowDefinition(definition.name(), clamped);
+        return creator.create(workflowName, version, params);
     }
 
     /** Fan-out entries by key, in definition order. */
-    private static Map<String, TaskDefinition> fanOuts(WorkflowDefinition definition) {
+    static Map<String, TaskDefinition> fanOuts(WorkflowDefinition definition) {
         Map<String, TaskDefinition> fanOuts = new LinkedHashMap<>();
         definition.tasks().stream().filter(TaskDefinition::hasFanOut).forEach(t -> fanOuts.put(t.key(), t));
         return fanOuts;
     }
 
     /** Per fan-out key, the keys of the tasks that depend on it, in definition order. */
-    private static Map<String, List<String>> joins(WorkflowDefinition definition,
+    static Map<String, List<String>> joins(WorkflowDefinition definition,
             Map<String, TaskDefinition> fanOuts) {
         Map<String, List<String>> joins = new HashMap<>();
         for (TaskDefinition task : definition.tasks()) {
@@ -305,7 +197,18 @@ public class RunService {
 
     @Transactional(readOnly = true)
     public RunPage list(String workflowName, int page, int size) {
-        return new RunPage(runs.listRuns(workflowName, size, (long) page * size), page, size,
-                runs.countRuns(workflowName));
+        return list(workflowName, null, page, size);
+    }
+
+    @Transactional(readOnly = true)
+    public RunPage list(String workflowName, UUID triggerId, int page, int size) {
+        return new RunPage(runs.listRuns(workflowName, triggerId, size, (long) page * size), page, size,
+                runs.countRuns(workflowName, triggerId));
+    }
+
+    /** The trigger that started the run, if any (null once its firing row is pruned). */
+    @Transactional(readOnly = true)
+    public RunRepository.RunTriggerRow trigger(UUID runId) {
+        return runs.findTrigger(runId).orElse(null);
     }
 }

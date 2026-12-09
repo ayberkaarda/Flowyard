@@ -93,4 +93,36 @@ class EventHubTest {
         assertThat(new StreamEvent(7, "run.finished", null, "{\"state\":\"SUCCEEDED\"}").format())
                 .isEqualTo("id: 7\nevent: run.finished\ndata: {\"state\":\"SUCCEEDED\"}\n\n");
     }
+
+    /** ADR 0008 "Event routing": a run-filtered stream gets its run's events and the broadcast events only. */
+    @org.junit.jupiter.api.Test
+    void aRunFilteredStreamGetsItsTriggerEventsAndTheBroadcastsOnly() throws Exception {
+        EventHub hub = new EventHub(new EventsProperties(true, java.time.Duration.ofSeconds(15), 16, 10,
+                java.time.Duration.ofMillis(200), java.time.Duration.ofSeconds(5), java.time.Duration.ofMillis(20),
+                java.time.Duration.ofMillis(500), java.time.Duration.ofSeconds(30), java.time.Duration.ofSeconds(10),
+                10000, 10));
+        hub.start();
+        UUID mine = UUID.randomUUID();
+        try (Subscription filtered = hub.subscribe(mine); Subscription all = hub.subscribe(null)) {
+            hub.publish("trigger.changed", null, "{}");
+            hub.publish("trigger.fired", null, "{}");
+            hub.publish("trigger.fired", UUID.randomUUID(), "{}");
+            hub.publish("trigger.fired", mine, "{}");
+            hub.publish("stream.resync", null, "{}");
+            hub.publish("chaos.injected", null, "{}");
+            hub.publish("leader.changed", null, "{}");
+            java.util.List<String> got = new java.util.ArrayList<>();
+            StreamEvent e;
+            while ((e = filtered.nextNow()) != null) {
+                got.add(e.name() + (e.runId() == null ? "" : ":" + e.runId()));
+            }
+            org.assertj.core.api.Assertions.assertThat(got).containsExactly("trigger.fired:" + mine,
+                    "stream.resync", "chaos.injected", "leader.changed");
+            int count = 0;
+            while (all.nextNow() != null) {
+                count++;
+            }
+            org.assertj.core.api.Assertions.assertThat(count).isEqualTo(7);
+        }
+    }
 }

@@ -1,7 +1,10 @@
 package dev.flowyard.api.events;
 
+import java.util.List;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.function.BiConsumer;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicLong;
 import org.slf4j.Logger;
@@ -21,7 +24,14 @@ public class EventHub implements SmartLifecycle {
 
     private static final Logger log = LoggerFactory.getLogger(EventHub.class);
 
+    /**
+     * Events every stream receives, also one filtered on a run (ADR 0008, "Event routing"). Any other event without a
+     * run id (trigger events) only reaches unfiltered streams.
+     */
+    public static final Set<String> BROADCAST = Set.of("stream.resync", "chaos.injected", "leader.changed");
+
     private final Set<Subscription> subscriptions = ConcurrentHashMap.newKeySet();
+    private final List<BiConsumer<String, String>> listeners = new CopyOnWriteArrayList<>();
     private final AtomicLong sequence = new AtomicLong();
     private final EventsProperties properties;
     private volatile boolean running;
@@ -48,6 +58,11 @@ public class EventHub implements SmartLifecycle {
         subscriptions.remove(subscription);
     }
 
+    /** Called with every published event's name and data (on the publishing thread; must not block). */
+    public void addListener(BiConsumer<String, String> listener) {
+        listeners.add(listener);
+    }
+
     public int subscriberCount() {
         return subscriptions.size();
     }
@@ -62,6 +77,13 @@ public class EventHub implements SmartLifecycle {
      * its stream ends and the client reconnects (and should reload the state it shows).
      */
     public void publish(String name, UUID runId, String data) {
+        for (BiConsumer<String, String> listener : listeners) {
+            try {
+                listener.accept(name, data);
+            } catch (RuntimeException e) {
+                log.debug("Event listener failed: {}", e.getMessage());
+            }
+        }
         StreamEvent event = new StreamEvent(sequence.incrementAndGet(), name, runId, data);
         for (Subscription subscription : subscriptions) {
             if (subscription.matches(event) && !subscription.offer(event)) {
