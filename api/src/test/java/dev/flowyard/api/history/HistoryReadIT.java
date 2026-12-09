@@ -139,6 +139,17 @@ class HistoryReadIT {
     }
 
     @Test
+    void aCursorNearTheLargestNumberDoesNotOverflow() throws Exception {
+        UUID run = db.bareRun(1_000_000);
+        db.jdbc.queryForList("SELECT flowyard_history_append(?, 'RUN_STATE', NULL, NULL, clock_timestamp(), '{}') "
+                + "FROM generate_series(1, 3)", run);
+        db.settle();
+        HistoryService.Page page = db.historyService().page(run, Long.MAX_VALUE - 10, 500);
+        assertThat(seqs(page)).isEmpty();
+        assertThat(page.hasMore()).isFalse();
+    }
+
+    @Test
     void pruningBetweenTwoPagesOfOneTransactionReturnsAGap() throws Exception {
         UUID run = db.bareRun(1_000_000);
         db.jdbc.queryForList("SELECT flowyard_history_append(?, 'RUN_STATE', NULL, NULL, clock_timestamp(), '{}') "

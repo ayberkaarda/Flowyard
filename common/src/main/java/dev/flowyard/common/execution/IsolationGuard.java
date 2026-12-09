@@ -16,8 +16,8 @@ import org.springframework.jdbc.core.simple.JdbcClient;
  *
  * <p>The check covers the datasource default, which is what every execution transaction runs at: no code sets a
  * stricter level per transaction ({@code TransactionTemplate#setIsolationLevel}, {@code @Transactional(isolation)},
- * {@code SET TRANSACTION}). The one explicit level in the code base, the workflow registration, is READ COMMITTED
- * itself.
+ * {@code SET TRANSACTION}). The explicit levels in the code base are the workflow registration (READ COMMITTED
+ * itself) and the read-only run history snapshot read (REPEATABLE READ, which writes nothing and promotes nothing).
  */
 public final class IsolationGuard {
 

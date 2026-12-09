@@ -78,10 +78,10 @@ public class HistoryService {
                            ORDER BY h.seq), '[]')::text
                     FROM run_history h
                     WHERE h.run_id = r.id AND h.seq > greatest(:afterSeq, m.first_seq - 1)
-                      AND h.seq <= greatest(:afterSeq, m.first_seq - 1) + :limit) AS entries,
+                      AND h.seq - greatest(:afterSeq, m.first_seq - 1) <= :limit) AS entries,
                    (SELECT count(*) FROM run_history h
                     WHERE h.run_id = r.id AND h.seq > greatest(:afterSeq, m.first_seq - 1)
-                      AND h.seq <= greatest(:afterSeq, m.first_seq - 1) + :limit) AS returned
+                      AND h.seq - greatest(:afterSeq, m.first_seq - 1) <= :limit) AS returned
             FROM run r LEFT JOIN run_history_meta m ON m.run_id = r.id
             WHERE r.id = :runId""";
 
@@ -91,6 +91,7 @@ public class HistoryService {
     private final JdbcClient jdbc;
     private final JdbcTemplate streaming;
     private final TransactionTemplate readOnly;
+    private final TransactionTemplate consistent;
     private final RunService runs;
     private final HistoryProperties properties;
     private final ObjectMapper mapper;
@@ -100,6 +101,10 @@ public class HistoryService {
         this.jdbc = jdbc;
         this.streaming = streaming;
         this.readOnly = readOnly;
+        this.consistent = new TransactionTemplate(readOnly.getTransactionManager());
+        this.consistent.setReadOnly(true);
+        // Read-only and only for this read: the execution paths keep READ COMMITTED (IsolationGuard).
+        this.consistent.setIsolationLevel(TransactionTemplate.ISOLATION_REPEATABLE_READ);
         this.runs = runs;
         this.properties = properties;
         this.mapper = mapper;
@@ -154,19 +159,21 @@ public class HistoryService {
 
     /** The run after transaction {@code tx}: the fold of transactions {@code 1..tx}. */
     public Snapshot snapshot(UUID runId, long tx) {
-        RunGraph graph = runs.get(runId);   // 404 for an unknown run; definition order and current edges
-        Summary summary = summary(runId);
-        if (!summary.replayable()) {
-            throw new ConflictException("the history of run " + runId + " is not replayable");
-        }
-        if (tx < 1 || tx > summary.lastTx()) {
-            throw new BadRequestException("tx must be between 1 and " + summary.lastTx());
-        }
         HistoryFold fold = new HistoryFold();
         long[] last = {0, 0};   // expected next seq - 1, last tx seen
         String[] lastTs = {null};
         boolean[] broken = {false};
-        timed(() -> readOnly.execute(status -> {
+        // The graph, the summary and the entries come from one snapshot, under a statement timeout.
+        RunGraph graph = timed(() -> consistent.execute(status -> {
+            jdbc.sql("SET LOCAL statement_timeout = '10s'").update();
+            RunGraph g = runs.get(runId);   // 404 for an unknown run; definition order and current edges
+            Summary summary = summary(runId);
+            if (!summary.replayable()) {
+                throw new ConflictException("the history of run " + runId + " is not replayable");
+            }
+            if (tx < 1 || tx > summary.lastTx()) {
+                throw new BadRequestException("tx must be between 1 and " + summary.lastTx());
+            }
             streaming.query("""
                             SELECT seq, tx, tx_end, kind, task_id, task_key, flowyard_iso(ts) AS ts, data::text AS data
                             FROM run_history WHERE run_id = ? AND tx <= ? ORDER BY seq""",
@@ -185,7 +192,7 @@ public class HistoryService {
                             throw new IllegalStateException("unreadable history entry " + seq, e);
                         }
                     }, runId, tx);
-            return null;
+            return g;
         }));
         if (broken[0] || last[1] != tx) {
             throw new ConflictException("the history of run " + runId + " is not replayable");
