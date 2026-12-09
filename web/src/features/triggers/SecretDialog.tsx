@@ -1,4 +1,4 @@
-import { useEffect, useId, useState } from 'react';
+import { useId, useState } from 'react';
 import { Icon } from '../../components/icons';
 import { copyText } from './clipboard';
 import { Dialog } from './Dialog';
@@ -6,7 +6,7 @@ import { browserZone, zoneDayTime } from './time';
 
 /**
  * The one moment a webhook secret is visible: after creation and after a rotation. It cannot be
- * dismissed until the user says they stored it, and leaving the page meanwhile asks first.
+ * dismissed until the user says they stored it; the screen that opens it holds navigation (NavigationGuard).
  */
 export function SecretDialog({
   title,
@@ -27,16 +27,6 @@ export function SecretDialog({
   const [stored, setStored] = useState(false);
   const [copied, setCopied] = useState<'yes' | 'no' | null>(null);
   const checkId = useId();
-
-  useEffect(() => {
-    const warn = (e: BeforeUnloadEvent) => {
-      e.preventDefault();
-    };
-    window.addEventListener('beforeunload', warn);
-    return () => {
-      window.removeEventListener('beforeunload', warn);
-    };
-  }, []);
 
   return (
     <Dialog title={title} onClose={null} testId="secret-dialog">

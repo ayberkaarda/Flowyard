@@ -9,6 +9,7 @@ import { useToast } from '../../components/toastContext';
 import { shortId } from '../../domain/format';
 import { Dialog } from './Dialog';
 import { parseParams } from './form';
+import { NavigationGuard } from './NavigationGuard';
 import { SecretDialog } from './SecretDialog';
 import { browserZone, zoneDayTime } from './time';
 
@@ -198,6 +199,7 @@ export function RotateSecretButton({ trigger }: { trigger: Trigger }) {
   const [secret, setSecret] = useState<SecretResult | null>(null);
   const [error, setError] = useState<string | null>(null);
   const rotate = useRotateSecret(trigger.id);
+  const toast = useToast();
   const triggerRef = useRef<HTMLButtonElement>(null);
   const hook = trigger.webhook;
   const off = hook?.available === false;
@@ -245,15 +247,19 @@ export function RotateSecretButton({ trigger }: { trigger: Trigger }) {
               disabled={rotate.isPending}
               onClick={() => {
                 setError(null);
-                rotate.mutate(undefined, {
-                  onSuccess: (r) => {
-                    setStep('idle');
+                rotate.mutate(
+                  (r) => {
                     setSecret(r);
                   },
-                  onError: (e) => {
-                    setError(describeError(e));
+                  {
+                    onSuccess: () => {
+                      setStep('idle');
+                    },
+                    onError: (e) => {
+                      setError(describeError(e));
+                    },
                   },
-                });
+                );
               }}
             >
               {rotate.isPending ? 'Rotating…' : 'Rotate secret'}
@@ -261,6 +267,12 @@ export function RotateSecretButton({ trigger }: { trigger: Trigger }) {
           </div>
         </Dialog>
       )}
+      <NavigationGuard
+        active={rotate.isPending || secret !== null}
+        onBlocked={() => {
+          toast.show({ tone: 'error', key: 'secret-guard', sticky: false, message: 'Copy the secret and confirm before leaving: it is shown only once.' });
+        }}
+      />
       {secret && (
         <SecretDialog
           title="Copy the new secret now."

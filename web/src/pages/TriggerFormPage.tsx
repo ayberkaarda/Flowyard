@@ -1,5 +1,5 @@
 import { useQueryClient } from '@tanstack/react-query';
-import { useId, useMemo, useState, type ReactNode } from 'react';
+import { useEffect, useId, useMemo, useState, type ReactNode } from 'react';
 import { Link, useNavigate, useParams } from 'react-router';
 import { ApiError } from '../api/client';
 import { useWorkflow, useWorkflows } from '../api/queries';
@@ -11,8 +11,9 @@ import { useToast } from '../components/toastContext';
 import { Skeleton } from '../components/ui';
 import { cronInWords } from '../features/triggers/cronWords';
 import { MAX_MAPPINGS, POLICY_TEXT, checkForm, emptyForm, errorsFromApi, formFromTrigger, schedulingChanges, type Field, type FieldErrors, type FormState } from '../features/triggers/form';
+import { NavigationGuard } from '../features/triggers/NavigationGuard';
 import { SecretDialog } from '../features/triggers/SecretDialog';
-import { browserZone, intervalWords, relative, timeZoneOptions, zoneDay, zoneHasClockChanges, zoneTime } from '../features/triggers/time';
+import { browserZone, intervalWords, needsSeconds, relative, timeZoneOptions, zoneDay, zoneHasClockChanges, zoneTime } from '../features/triggers/time';
 import { webhooksAvailability } from '../features/triggers/triggerView';
 import { useDebounced } from '../hooks/useDebounced';
 import { useNow } from '../hooks/useNow';
@@ -59,6 +60,7 @@ function CronPreviewCard({ expression, policy, settled }: { expression: string; 
   const { settledExpr, settledZone, preview, typing, refused } = settled;
   const now = useNow(1000);
   const words = preview.data ? (cronInWords(preview.data.normalized) ?? cronInWords(settledExpr)) : null;
+  const seconds = preview.data ? needsSeconds(preview.data.nextFireTimes, preview.data.normalized) : false;
 
   return (
     <aside className="card tg-preview" aria-label="Preview" aria-live="polite" data-testid="cron-preview">
@@ -84,7 +86,7 @@ function CronPreviewCard({ expression, policy, settled }: { expression: string; 
               <li key={t}>
                 <span className="tg-rail__stop" aria-hidden="true" />
                 <span className="tg-rail__day">{zoneDay(t, settledZone)}</span>
-                <span className="tg-rail__t">{zoneTime(t, settledZone)}</span>
+                <span className="tg-rail__t">{zoneTime(t, settledZone, seconds)}</span>
                 <span className="tg-rail__in">{relative(t, now)}</span>
               </li>
             ))}
@@ -164,6 +166,8 @@ function TriggerForm({ original, initial }: { original?: Trigger; initial: FormS
   const [errors, setErrors] = useState<FieldErrors>({});
   const [general, setGeneral] = useState<string | null>(null);
   const [created, setCreated] = useState<{ id: string; name: string; secret: string } | null>(null);
+  // Where to go once nothing holds the page any more (the guard below is released first).
+  const [leaveTo, setLeaveTo] = useState<string | null>(null);
   const workflows = useWorkflows();
   const workflow = useWorkflow(state.workflow || null);
   const list = useTriggers();
@@ -222,18 +226,34 @@ function TriggerForm({ original, initial }: { original?: Trigger; initial: FormS
       });
       return;
     }
-    create.mutate(checked.input, {
-      onSuccess: ({ trigger, secret }) => {
-        if (trigger.kind === 'WEBHOOK' && secret) {
-          setCreated({ id: trigger.id, name: trigger.name, secret });
-          return;
-        }
-        toast.show({ tone: 'success', message: `${trigger.name} created.` });
-        void navigate(`/triggers/${trigger.id}`);
+    // The secret is handed over beside the mutation, never as its result (see useCreateTrigger).
+    const box: { secret: string | null } = { secret: null };
+    create.mutate(
+      {
+        input: checked.input,
+        onSecret: (secret) => {
+          box.secret = secret;
+        },
       },
-      onError,
-    });
+      {
+        onSuccess: (trigger) => {
+          if (trigger.kind === 'WEBHOOK' && box.secret) {
+            setCreated({ id: trigger.id, name: trigger.name, secret: box.secret });
+            box.secret = null;
+            return;
+          }
+          toast.show({ tone: 'success', message: `${trigger.name} created.` });
+          setLeaveTo(`/triggers/${trigger.id}`);
+        },
+        onError,
+      },
+    );
   };
+
+  const holding = create.isPending || created !== null;
+  useEffect(() => {
+    if (leaveTo && !holding) void navigate(leaveTo);
+  }, [leaveTo, holding, navigate]);
 
   const input = (key: 'name' | 'description' | 'catchUpLimit' | 'bodyParam' | 'rateLimit' | 'expression', extra: { mono?: boolean; placeholder?: string; inputMode?: 'numeric' } = {}) => (
     <input
@@ -541,6 +561,12 @@ function TriggerForm({ original, initial }: { original?: Trigger; initial: FormS
           </aside>
         )}
       </div>
+      <NavigationGuard
+        active={holding}
+        onBlocked={() => {
+          toast.show({ tone: 'error', key: 'secret-guard', sticky: false, message: 'Copy the secret and confirm before leaving: it is shown only once.' });
+        }}
+      />
       {created && (
         <SecretDialog
           title={`${created.name} is ready. Copy its secret.`}
@@ -549,7 +575,7 @@ function TriggerForm({ original, initial }: { original?: Trigger; initial: FormS
           onDone={() => {
             const id = created.id;
             setCreated(null);
-            void navigate(`/triggers/${id}`);
+            setLeaveTo(`/triggers/${id}`);
           }}
         />
       )}
