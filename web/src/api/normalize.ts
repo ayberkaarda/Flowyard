@@ -8,7 +8,11 @@ import type {
   RunFanOut,
   RunSummary,
   RunTask,
+  RunHistoryMeta,
+  RunRerunOrigin,
+  RunRerunRef,
   RunTrigger,
+  TaskCopiedFrom,
   TaskDetail,
   TaskFanOut,
 } from './types';
@@ -71,6 +75,53 @@ export function toTask(raw: unknown): RunTask {
     finishedAt: strOrNull(o.finishedAt),
     leaseRenewedAt: null,
     fanOut: toTaskFanOut(o.fanOut),
+    copiedFrom: toCopiedFrom(o.copiedFrom),
+  };
+}
+
+export function toCopiedFrom(value: unknown): TaskCopiedFrom | null {
+  const o = obj(value);
+  const runId = str(o.runId);
+  const taskId = str(o.taskId);
+  return runId && taskId ? { runId, taskId } : null;
+}
+
+export function toRerunOrigin(value: unknown): RunRerunOrigin | null {
+  const o = obj(value);
+  const sourceRunId = str(o.sourceRunId);
+  if (!sourceRunId) return null;
+  return {
+    sourceRunId,
+    fromTaskKey: str(o.fromTaskKey),
+    fromTaskId: str(o.fromTaskId),
+    copied: num(o.copied),
+    rerun: num(o.rerun),
+    run: num(o.run),
+    dropped: num(o.dropped),
+    createdAt: strOrNull(o.createdAt),
+  };
+}
+
+export function toRerunRefs(value: unknown): RunRerunRef[] {
+  return arr(value)
+    .map((raw) => {
+      const o = obj(raw);
+      return { runId: str(o.runId), fromTaskKey: str(o.fromTaskKey), state: str(o.state, 'RUNNING'), createdAt: strOrNull(o.createdAt) };
+    })
+    .filter((r) => r.runId !== '');
+}
+
+export function toHistoryMeta(value: unknown): RunHistoryMeta | null {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return null;
+  const o = obj(value);
+  const truncated = o.truncatedAfterSeq;
+  return {
+    recorded: o.recorded === true,
+    replayable: o.replayable === true,
+    firstSeq: num(o.firstSeq),
+    lastSeq: num(o.lastSeq),
+    lastTx: num(o.lastTx),
+    truncatedAfterSeq: typeof truncated === 'number' && Number.isFinite(truncated) ? truncated : null,
   };
 }
 
@@ -119,6 +170,9 @@ export function toRunDetail(raw: unknown): RunDetail {
     edges,
     fanOuts: arr(o.fanOuts).map(toFanOut).filter((f) => f.key !== ''),
     trigger: toRunTrigger(o.trigger),
+    rerun: toRerunOrigin(o.rerun),
+    reruns: toRerunRefs(o.reruns),
+    history: toHistoryMeta(o.history),
   };
 }
 

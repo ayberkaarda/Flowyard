@@ -27,6 +27,13 @@ export interface RunTask {
   leaseRenewedAt: string | null;
   /** A materialised child of a fan-out: its fan-out key and item index. Null for a task of the definition. */
   fanOut: TaskFanOut | null;
+  /** A row a re-run copied from its source run (output reused, not run again); null otherwise. */
+  copiedFrom?: TaskCopiedFrom | null;
+}
+
+export interface TaskCopiedFrom {
+  runId: string;
+  taskId: string;
 }
 
 export interface TaskFanOut {
@@ -80,6 +87,39 @@ export interface RunDetail {
   fanOuts: RunFanOut[];
   /** Absent from APIs older than triggers. */
   trigger?: RunTrigger | null;
+  /** The source of a re-run; null for any other run. Absent from APIs older than replay. */
+  rerun?: RunRerunOrigin | null;
+  /** The newest re-runs of this run. */
+  reruns?: RunRerunRef[];
+  /** What history the run has (absent from APIs older than replay). */
+  history?: RunHistoryMeta | null;
+}
+
+export interface RunRerunOrigin {
+  sourceRunId: string;
+  fromTaskKey: string;
+  fromTaskId: string;
+  copied: number;
+  rerun: number;
+  run: number;
+  dropped: number;
+  createdAt: string | null;
+}
+
+export interface RunRerunRef {
+  runId: string;
+  fromTaskKey: string;
+  state: string;
+  createdAt: string | null;
+}
+
+export interface RunHistoryMeta {
+  recorded: boolean;
+  replayable: boolean;
+  firstSeq: number;
+  lastSeq: number;
+  lastTx: number;
+  truncatedAfterSeq: number | null;
 }
 
 export interface RunSummary {
