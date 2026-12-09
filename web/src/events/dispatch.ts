@@ -134,6 +134,12 @@ export function createDispatcher(client: QueryClient) {
       void client.invalidateQueries({ queryKey: chaosKeys.status });
       return;
     }
+    // A re-run: the source's page lists its re-runs, and the lists gain a run.
+    if (event.type === 'run.rerun_created') {
+      void client.invalidateQueries({ queryKey: keys.run(event.sourceRunId) });
+      refetchLists();
+      return;
+    }
     if (event.type !== 'task.log' && event.type !== 'run.graph_extended') {
       updateJournal(client, (journal) => recordRunEvent(journal, event, Date.now()));
     }
