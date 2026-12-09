@@ -67,6 +67,10 @@ public class TriggerFiring {
         default void afterLock(UUID triggerId, String source) {
         }
 
+        /** A webhook delivery was looked up by its deduplication key (under the lock, unless it is bypassed). */
+        default void afterDuplicateCheck(UUID triggerId) {
+        }
+
         /** After the run creation (or its failure), still inside the outer transaction. */
         default void afterRunCreation(UUID triggerId, TransactionStatus outer) {
         }
@@ -264,17 +268,20 @@ public class TriggerFiring {
             hooks.afterLock(id, "WEBHOOK");
             TriggerRow row = locked.get();
             Instant now = triggers.now();
+            // The credential first: a receipt (firing, run, reason) is only disclosed to a valid signature.
+            WebhookStatus credential = verify(row, delivery, now);
+            if (credential != null) {
+                return answer(credential);
+            }
             Optional<FiringRow> known = triggers.findByDedupeKey(id, delivery.dedupeKey());
+            hooks.afterDuplicateCheck(id);
             if (known.isPresent()) {
                 return new Outcome<>(new WebhookAnswer(WebhookStatus.DUPLICATE, known.get(), 0), null);
             }
             long timestamp = Long.parseLong(delivery.timestamp());
-            if (Math.abs(now.getEpochSecond() - timestamp) > properties.webhook().timestampTolerance().toSeconds()) {
+            // In milliseconds: whole seconds would stretch the window by up to one second.
+            if (Math.abs(now.toEpochMilli() - timestamp * 1000) > properties.webhook().timestampTolerance().toMillis()) {
                 return answer(WebhookStatus.STALE);
-            }
-            WebhookStatus credential = verify(row, delivery, now);
-            if (credential != null) {
-                return answer(credential);
             }
             if (!row.enabled()) {
                 return answer(WebhookStatus.PAUSED);
@@ -304,9 +311,16 @@ public class TriggerFiring {
         return result.value();
     }
 
-    /** Null when one of the signatures matches the current secret or the previous one within its grace. */
+    /**
+     * Null when one of the signatures matches the current secret, or the previous one within its grace by the
+     * database clock. An unreadable current secret is a key mismatch, also when the previous one still decrypts.
+     * Every candidate is compared, so the time taken does not tell which one matched.
+     */
     private WebhookStatus verify(TriggerRow row, Delivery delivery, Instant now) {
         String current = secrets.open(row.id(), row.secretRevision(), row.secretEnc(), row.secretKeyId());
+        if (current == null) {
+            return WebhookStatus.KEY_MISMATCH;
+        }
         String previous = null;
         if (row.previousSecretEnc() != null && row.previousSecretUntil() != null
                 && row.previousSecretUntil().toInstant().isAfter(now)) {
@@ -314,18 +328,17 @@ public class TriggerFiring {
                     row.previousSecretKeyId());
         }
         byte[] signed = delivery.signedBytes();
+        boolean match = false;
         for (String secret : new String[] {current, previous}) {
             if (secret == null) {
                 continue;
             }
             byte[] expected = SecretBox.hmac(secret.getBytes(StandardCharsets.UTF_8), signed);
             for (byte[] signature : delivery.signatures()) {
-                if (MessageDigest.isEqual(expected, signature)) {
-                    return null;
-                }
+                match |= MessageDigest.isEqual(expected, signature);
             }
         }
-        return current == null ? WebhookStatus.KEY_MISMATCH : WebhookStatus.UNAUTHORIZED;
+        return match ? null : WebhookStatus.UNAUTHORIZED;
     }
 
     private static Outcome<WebhookAnswer> answer(WebhookStatus status) {

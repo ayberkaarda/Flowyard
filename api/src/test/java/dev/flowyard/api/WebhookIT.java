@@ -203,6 +203,11 @@ class WebhookIT extends PostgresIT {
         jdbc.update("UPDATE trigger_def SET previous_secret_until = clock_timestamp() - interval '1 second' "
                 + "WHERE id = ?", id);
         assertThat(deliver(dbNow(), "{\"late\": true}", secret).statusCode()).isEqualTo(401);
+        // A known delivery is not disclosed to a credential that is no longer valid (review finding).
+        HttpResponse<String> expiredReplay = deliver(ts, body, secret);
+        assertThat(expiredReplay.statusCode()).isEqualTo(401);
+        assertThat(expiredReplay.body()).doesNotContain("firingId").doesNotContain("runId");
+        assertThat(deliver(ts, body, fresh).statusCode()).isEqualTo(200);
         assertThat(deliver(dbNow(), "{\"late\": true}", fresh).statusCode()).isEqualTo(202);
     }
 
@@ -252,8 +257,13 @@ class WebhookIT extends PostgresIT {
         assertThat(send(id, tts, sign(secret, tts, nul), nul, "application/json").statusCode()).isEqualTo(400);
         String broken = "{\"x\": ";
         assertThat(send(id, tts, sign(secret, tts, broken), broken, "application/json").statusCode()).isEqualTo(400);
+        String blank = "   \n";
+        assertThat(send(id, tts, sign(secret, tts, blank), blank, "application/json").statusCode()).isEqualTo(400);
+        String explicitNull = "null";
+        assertThat(send(id, tts, sign(secret, tts, explicitNull), explicitNull, "application/json").statusCode())
+                .isEqualTo(202);
         assertThat(send(id, tts, sign(secret, tts, ""), "", null).statusCode()).isEqualTo(202);
-        assertThat(firings()).isEqualTo(2);
+        assertThat(firings()).isEqualTo(3);
     }
 
     @Test
