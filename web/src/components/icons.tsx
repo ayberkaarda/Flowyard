@@ -124,6 +124,25 @@ const ICON_PATHS = {
     </>
   ),
   play: <path d="M4.8 3.2v9.6L12.6 8z" />,
+  stepBack: (
+    <>
+      <path d="M3.5 3v10" />
+      <path d="M12.5 3.5 6 8l6.5 4.5z" />
+    </>
+  ),
+  stepForward: (
+    <>
+      <path d="M12.5 3v10" />
+      <path d="M3.5 3.5 10 8l-6.5 4.5z" />
+    </>
+  ),
+  history: (
+    <>
+      <path d="M2.6 8A5.4 5.4 0 1 0 4.2 4.2" />
+      <path d="M2.2 2.2v2.6h2.6" />
+      <path d="M8 5v3.2l2 1.3" />
+    </>
+  ),
   pause: <path d="M5.5 3.5v9M10.5 3.5v9" />,
   warning: (
     <>

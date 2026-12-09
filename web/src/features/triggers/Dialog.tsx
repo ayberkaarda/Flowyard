@@ -13,6 +13,7 @@ export function Dialog({
   role = 'dialog',
   initialFocus,
   testId,
+  wide = false,
 }: {
   title: ReactNode;
   children: ReactNode;
@@ -20,6 +21,8 @@ export function Dialog({
   role?: 'dialog' | 'alertdialog';
   initialFocus?: RefObject<HTMLElement | null>;
   testId?: string;
+  /** A wider modal for content with a figure (the re-run plan). */
+  wide?: boolean;
 }) {
   const ref = useRef<HTMLDivElement>(null);
   const titleId = useId();
@@ -56,7 +59,7 @@ export function Dialog({
         if (e.target === e.currentTarget) onClose?.();
       }}
     >
-      <div ref={ref} className="modal" role={role} aria-modal="true" aria-labelledby={titleId} onKeyDown={onKeyDown} data-testid={testId}>
+      <div ref={ref} className={wide ? 'modal modal--wide' : 'modal'} role={role} aria-modal="true" aria-labelledby={titleId} onKeyDown={onKeyDown} data-testid={testId}>
         <h2 id={titleId} className="disp modal__title">
           {title}
         </h2>

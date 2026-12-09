@@ -1,6 +1,7 @@
 import { Handle, Position, ReactFlow, type Edge, type EdgeProps, type Node, type NodeProps } from '@xyflow/react';
 import '@xyflow/react/dist/base.css';
 import { memo, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import type { RerunPlan } from '../../api/history';
 import type { RunEdge, RunFanOut, RunTask } from '../../api/types';
 import { Icon, StateGlyph } from '../../components/icons';
 import { displayStateOf, type DisplayState } from '../../domain/taskState';
@@ -15,8 +16,14 @@ interface MetroNodeData extends Record<string, unknown> {
   caption: string;
   selected: boolean;
   entering: boolean;
+  /** Changed by the transaction shown in replay. */
+  changed: boolean;
+  /** What a re-run would do with this task (the re-run preview). */
+  plan: RerunPlan | null;
   onSelect: (key: string) => void;
 }
+
+const PLAN_CAPTION: Record<RerunPlan, string> = { COPY: 'copy, output reused', RERUN: 're-run', RUN: 'runs again', DROP: 'dropped' };
 
 interface PlaceholderNodeData extends Record<string, unknown> {
   fanOutKey: string;
@@ -40,33 +47,43 @@ type MetroEdge = Edge<MetroEdgeData, 'metro'>;
 const HANDLE_STYLE = { left: '50%', top: '50%', width: 1, height: 1, minWidth: 0, minHeight: 0, border: 0, background: 'transparent', opacity: 0, transform: 'none' } as const;
 
 const MetroNodeView = memo(function MetroNodeView({ data }: NodeProps<MetroNode>) {
-  const { task, display, caption, selected, entering, onSelect } = data;
+  const { task, display, caption, selected, entering, changed, plan, onSelect } = data;
   const size = selected ? DISC_SELECTED : DISC;
+  const copied = !!task.copiedFrom;
+  const label = plan ? `${task.key}, ${PLAN_CAPTION[plan]}` : `${task.key}, ${caption}${copied ? ', copied from the source run' : ''}${changed ? ', changed here' : ''}`;
   return (
     <div className={`mnode${entering ? ' is-entering' : ''}`} style={{ width: size, height: size }}>
       <Handle type="target" position={Position.Left} isConnectable={false} style={HANDLE_STYLE} />
       <button
         type="button"
-        className={`gn dot s-${display}${selected ? ' sel' : ''}`}
+        className={`gn dot s-${display}${selected ? ' sel' : ''}${changed ? ' is-changed' : ''}${plan ? ` pl pl-${plan.toLowerCase()}` : ''}`}
         style={{ width: size, height: size }}
-        aria-label={`${task.key}, ${caption}`}
+        aria-label={label}
         aria-pressed={selected}
         data-task-key={task.key}
         data-state={task.state}
+        data-changed={changed ? 'true' : undefined}
+        data-copied={copied ? 'true' : undefined}
+        data-plan={plan ?? undefined}
         onClick={() => {
           onSelect(task.key);
         }}
       >
         <StateGlyph state={display} size={selected ? 24 : 20} strokeWidth={2.2} />
       </button>
-      {task.attempt >= 2 && (
+      {task.attempt >= 2 && !plan && (
         <span className="gn-badge disp" aria-hidden="true">
           {task.attempt}
         </span>
       )}
-      <div className={`gl s-${display}`} style={{ width: LABEL_WIDTH, left: size / 2 - LABEL_WIDTH / 2, top: size + 9 }} aria-hidden="true">
+      {copied && !plan && (
+        <span className="gn-copy" aria-hidden="true" title="Copied from the source run">
+          <Icon name="copy" size={12} strokeWidth={2.4} />
+        </span>
+      )}
+      <div className={`gl s-${display}${changed ? ' gl--changed' : ''}`} style={{ width: LABEL_WIDTH, left: size / 2 - LABEL_WIDTH / 2, top: size + 9 }} aria-hidden="true">
         <b>{task.key}</b>
-        <i>{caption}</i>
+        <i>{plan ? PLAN_CAPTION[plan] : copied && task.state === 'SUCCEEDED' ? 'copied' : caption}</i>
       </div>
       <Handle type="source" position={Position.Right} isConnectable={false} style={HANDLE_STYLE} />
     </div>
@@ -122,7 +139,13 @@ export interface DagViewProps {
   selectedKey: string | null;
   onSelect: (key: string) => void;
   now: number;
+  /** Keys of the tasks the replayed transaction changed. */
+  highlighted?: ReadonlySet<string>;
+  /** A re-run plan per key: colours the graph by plan instead of state. */
+  plan?: ReadonlyMap<string, RerunPlan>;
 }
+
+const NO_PLAN: ReadonlyMap<string, RerunPlan> = new Map();
 
 function runLayout(shape: string): MetroLayout {
   const [nodes, edges, inline] = JSON.parse(shape) as [[string, number, number, number][], [string, string][], string[][]];
@@ -148,6 +171,8 @@ export function DagView({
   selectedKey,
   onSelect,
   now,
+  highlighted = NONE,
+  plan = NO_PLAN,
 }: DagViewProps) {
   const view = useMemo(() => buildGraphView({ tasks, edges, fanOuts, expanded }), [tasks, edges, fanOuts, expanded]);
   const shape = useMemo(() => graphShape(view), [view]);
@@ -201,7 +226,7 @@ export function DagView({
             position: { x: center.x - size / 2, y: center.y - size / 2 },
             width: size,
             height: size,
-            data: { task, display, caption, selected, entering: isEntering, onSelect },
+            data: { task, display, caption, selected, entering: isEntering, changed: highlighted.has(task.key), plan: plan.get(task.key) ?? null, onSelect },
             draggable: false,
             selectable: false,
             focusable: false,
@@ -249,7 +274,7 @@ export function DagView({
           zIndex: holdsSelection ? 2 : 1,
         };
       }),
-    [view, layout, entering, selectedKey, onSelect, now, joins, byKey, toggle],
+    [view, layout, entering, selectedKey, onSelect, now, joins, byKey, toggle, highlighted, plan],
   );
 
   const flowEdges = useMemo<MetroEdge[]>(() => {
