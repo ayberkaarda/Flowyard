@@ -1,9 +1,12 @@
 import type { QueryClient } from '@tanstack/react-query';
 import { chaosKeys } from '../api/chaos';
+import { clusterKeys } from '../api/cluster';
 import { keys } from '../api/queries';
 import type { LogLine, Page, RunDetail, RunSummary } from '../api/types';
 import { recordRunEvent, recordStreamInjection } from '../features/chaos/journal';
 import { cachedRuns, updateJournal } from '../features/chaos/journalStore';
+import { updateCluster } from '../features/cluster/clusterStore';
+import { applyLeaderChanged } from '../features/cluster/clusterView';
 import type { FlowEvent, TaskStateChanged } from './eventTypes';
 import {
   applyGraphExtended,
@@ -109,6 +112,16 @@ export function createDispatcher(client: QueryClient) {
   };
 
   const dispatch = (event: FlowEvent) => {
+    // A new control-plane term: fold it in at once, then read the replica list again.
+    if (event.type === 'leader.changed') {
+      const now = Date.now();
+      updateCluster(client, (state) => {
+        const view = applyLeaderChanged(state.view, event, now);
+        return view === state.view ? state : { ...state, view };
+      });
+      void client.invalidateQueries({ queryKey: clusterKeys.snapshot });
+      return;
+    }
     // The chaos timeline keeps its own copy of what happened after an injection, before the
     // caches below move on (the task a killed worker held must be read as it was).
     if (event.type === 'chaos.injected') {
@@ -178,6 +191,8 @@ export function createDispatcher(client: QueryClient) {
     if (runId) void client.invalidateQueries({ queryKey: keys.run(runId) });
     void client.invalidateQueries({ queryKey: ['task'] });
     void client.invalidateQueries({ queryKey: ['task-logs'] });
+    // The stream may now be on another replica, and the leader may have changed meanwhile.
+    void client.invalidateQueries({ queryKey: clusterKeys.snapshot });
   };
 
   const dispose = () => {

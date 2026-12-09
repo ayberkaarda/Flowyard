@@ -1,0 +1,24 @@
+# High-availability override (ADR 0007, docs/deployment.md#several-api-replicas): two API replicas behind the
+# dashboard's nginx, which balances REST and event streams over both (no sticky sessions). One replica is the
+# control-plane leader (lease reaper, safety sweep, outbox cleanup, database gauges); the other takes over within about
+# a second when the leader dies, at most 7 s when it freezes.
+#
+#   docker compose -f docker-compose.yml -f compose.ha.yml up -d --build --wait
+#
+# A published host port cannot be shared by two containers, so the API's port is removed: reach it through the
+# proxy, http://127.0.0.1:3000/api (API_URL for scripts/smoke.sh). Two workers run, so a killed one has a peer
+# (scripts/failover-demo.sh). Every replica must use the same operator token (it derives the stream ticket key) and
+# the same FLOWYARD_EVENTS_OUTBOX_CLEANUP_INTERVAL; each holds 12 database connections (pool 10, event reader,
+# leader election).
+services:
+  api:
+    ports: !reset []
+    deploy:
+      replicas: 2
+    # The instance id defaults to the host name, i.e. the container id: `docker kill <instanceId>` works.
+    environment:
+      FLOWYARD_EVENTS_OUTBOX_CLEANUP_INTERVAL: "10s"
+
+  worker:
+    deploy:
+      replicas: 2

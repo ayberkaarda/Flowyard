@@ -14,8 +14,9 @@ import org.springframework.stereotype.Service;
 
 /**
  * Chaos actions (docs/chaos.md): kill a worker, stall the database. Only when {@code flowyard.chaos.enabled} is set
- * and the operator token is enforced; at most one accepted action per {@code min-interval}; only fixed targets (a
- * live worker by id, the task table), never SQL or anything else a client could choose.
+ * and the operator token is enforced; at most one accepted action per {@code min-interval} across every API replica
+ * (the gate lives in the database); only fixed targets (a live worker by id, the task table), never SQL or anything
+ * else a client could choose.
  */
 @Service
 public class ChaosService {
@@ -38,8 +39,8 @@ public class ChaosService {
         private final long retryAfterSeconds;
 
         RateLimitedException(long retryAfterSeconds, long intervalMillis) {
-            super("only one chaos action per " + intervalMillis + " ms is accepted; retry in " + retryAfterSeconds
-                    + " s");
+            super("only one chaos action per " + intervalMillis + " ms is accepted (across all API replicas); retry in "
+                    + retryAfterSeconds + " s");
             this.retryAfterSeconds = retryAfterSeconds;
         }
 
@@ -52,16 +53,12 @@ public class ChaosService {
     private final ChaosRepository repository;
     private final DatabaseStaller staller;
     private final boolean enabled;
-    private final long minIntervalNanos;
-    private long lastActionNanos;
-    private boolean anyAction;
 
     ChaosService(ChaosProperties properties, SecurityProperties security, ChaosRepository repository,
             DatabaseStaller staller) {
         this.properties = properties;
         this.repository = repository;
         this.staller = staller;
-        this.minIntervalNanos = properties.minInterval().toNanos();
         if (properties.enabled() && !security.enforced()) {
             log.warn("flowyard.chaos.enabled=true is ignored: chaos actions need the operator token, and this API "
                     + "runs without authentication (allow-anonymous)");
@@ -105,10 +102,14 @@ public class ChaosService {
         UUID live = repository.liveIncarnation(workerId, properties.workerLiveness())
                 .filter(current -> requested == null || current.equals(requested))
                 .orElseThrow(ChaosService::noLiveWorker);
-        long slot = acquireSlot();
-        ChaosEvent event = repository.queueKill(workerId, live, properties.commandTtl(), properties.workerLiveness());
+        ChaosEvent event;
+        try {
+            event = repository.queueKill(workerId, live, properties.commandTtl(), properties.workerLiveness(),
+                    properties.minInterval());
+        } catch (ChaosRepository.GateClosedException e) {
+            throw rateLimited(e);
+        }
         if (event == null) {
-            releaseSlot(slot);
             throw noLiveWorker();
         }
         log.warn("Chaos: worker {} (incarnation {}) told to halt (event {})", workerId, live, event.id());
@@ -134,26 +135,25 @@ public class ChaosService {
         if (seconds < 1 || seconds > ChaosProperties.MAX_STALL_SECONDS) {
             throw new BadRequestException("seconds must be between 1 and " + ChaosProperties.MAX_STALL_SECONDS);
         }
-        if (!staller.tryBegin()) {
+        DatabaseStaller.Slot slot = staller.tryBegin();
+        if (slot == null) {
             throw new ConflictException("a database stall is still in progress");
         }
         boolean started = false;
-        long slot = 0;
-        boolean slotTaken = false;
         try {
-            slot = acquireSlot();
-            slotTaken = true;
-            ChaosEvent event = repository.recordStall(DatabaseStaller.TARGET, seconds);
-            staller.start(seconds);
+            ChaosEvent event;
+            try {
+                event = repository.recordStall(DatabaseStaller.TARGET, seconds, properties.minInterval());
+            } catch (ChaosRepository.GateClosedException e) {
+                throw rateLimited(e);
+            }
+            staller.start(slot, seconds);
             started = true;
             log.warn("Chaos: database stall of {} s started (event {})", seconds, event.id());
             return event;
         } finally {
             if (!started) {
-                staller.abandon();
-                if (slotTaken) {
-                    releaseSlot(slot);
-                }
+                slot.close();
             }
         }
     }
@@ -164,28 +164,7 @@ public class ChaosService {
         }
     }
 
-    /**
-     * One accepted action per {@code min-interval}. Returns the window's previous start, for {@link #releaseSlot}
-     * when the action is refused after all: a refused request does not move the window.
-     */
-    private synchronized long acquireSlot() {
-        long now = System.nanoTime();
-        if (anyAction && now - lastActionNanos < minIntervalNanos) {
-            long remainingNanos = minIntervalNanos - (now - lastActionNanos);
-            throw new RateLimitedException(Math.max(1, (remainingNanos + 999_999_999L) / 1_000_000_000L),
-                    properties.minInterval().toMillis());
-        }
-        long previous = anyAction ? lastActionNanos : Long.MIN_VALUE;
-        anyAction = true;
-        lastActionNanos = now;
-        return previous;
-    }
-
-    private synchronized void releaseSlot(long previous) {
-        if (previous == Long.MIN_VALUE) {
-            anyAction = false;
-        } else {
-            lastActionNanos = previous;
-        }
+    private RateLimitedException rateLimited(ChaosRepository.GateClosedException e) {
+        return new RateLimitedException(e.retryAfterSeconds(), properties.minInterval().toMillis());
     }
 }

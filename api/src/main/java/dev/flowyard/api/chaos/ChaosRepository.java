@@ -1,5 +1,6 @@
 package dev.flowyard.api.chaos;
 
+import dev.flowyard.api.leader.AdvisoryLocks;
 import java.sql.SQLException;
 import java.time.Duration;
 import java.time.OffsetDateTime;
@@ -26,6 +27,30 @@ class ChaosRepository {
 
     record ChaosEvent(long id, String kind, String target, Integer seconds, OffsetDateTime ts) {
     }
+
+    /** Another action was accepted less than {@code min-interval} ago, by any replica. */
+    static final class GateClosedException extends RuntimeException {
+        private final long retryAfterSeconds;
+
+        GateClosedException(long retryAfterSeconds) {
+            super(null, null, false, false);
+            this.retryAfterSeconds = retryAfterSeconds;
+        }
+
+        long retryAfterSeconds() {
+            return retryAfterSeconds;
+        }
+    }
+
+    static final String GATE_LOCK = "SELECT pg_advisory_xact_lock(" + AdvisoryLocks.CLASS + ", "
+            + AdvisoryLocks.CHAOS_GATE + ")";
+
+    /** Seconds until the window of the newest accepted action closes, if it is still open. */
+    static final String GATE_REMAINING = """
+            SELECT extract(epoch FROM ts + :intervalMillis * interval '1 millisecond' - clock_timestamp())::float8
+            FROM chaos_event
+            WHERE ts > clock_timestamp() - :intervalMillis * interval '1 millisecond'
+            ORDER BY ts DESC LIMIT 1""";
 
     private final JdbcClient jdbc;
     private final TransactionTemplate tx;
@@ -118,7 +143,7 @@ class ChaosRepository {
      * {@code null}, writing nothing, when that incarnation is no longer the live one. Expired commands, workers gone
      * for a day and events older than a week are removed on the way.
      */
-    ChaosEvent queueKill(String workerId, UUID incarnation, Duration ttl, Duration liveness) {
+    ChaosEvent queueKill(String workerId, UUID incarnation, Duration ttl, Duration liveness, Duration minInterval) {
         return tx.execute(status -> {
             housekeeping();
             int removed = jdbc.sql("""
@@ -132,6 +157,7 @@ class ChaosRepository {
             if (removed == 0) {
                 return null;
             }
+            passGate(minInterval);
             jdbc.sql("""
                             INSERT INTO chaos_command (worker_id, incarnation, kind, expires_at)
                             VALUES (:workerId, :incarnation, 'halt', now() + :ttlMillis * interval '1 millisecond')
@@ -147,11 +173,29 @@ class ChaosRepository {
     }
 
     /** Records a stall; its {@code chaos.injected} event commits with it, before the stall begins. */
-    ChaosEvent recordStall(String target, int seconds) {
+    ChaosEvent recordStall(String target, int seconds, Duration minInterval) {
         return tx.execute(status -> {
             housekeeping();
+            passGate(minInterval);
             return insertEvent("database.stall", target, seconds);
         });
+    }
+
+    /**
+     * The cluster-wide rate limit (ADR 0007): under the transaction advisory lock {@code (CLASS, CHAOS_GATE)}, refuses
+     * with {@link GateClosedException} when an action was accepted less than {@code minInterval} ago. The caller then
+     * inserts its own event in the same transaction, so the lock covers check and insert; a refused or failed action
+     * rolls back and does not move the window. Touches chaos tables only (no task or run row).
+     */
+    private void passGate(Duration minInterval) {
+        jdbc.sql(GATE_LOCK).query().singleValue();
+        if (minInterval.isZero()) {
+            return;
+        }
+        jdbc.sql(GATE_REMAINING).param("intervalMillis", minInterval.toMillis()).query(Double.class).optional()
+                .ifPresent(remaining -> {
+                    throw new GateClosedException(Math.max(1, (long) Math.ceil(remaining)));
+                });
     }
 
     private ChaosEvent insertEvent(String kind, String target, Integer seconds) {

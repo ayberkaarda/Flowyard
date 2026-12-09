@@ -340,13 +340,13 @@ A security review of the whole stack was carried out and its findings were fixed
 | P5 | Observability and performance: Prometheus metrics on a management port, OpenTelemetry traces from request to every task, Grafana dashboard, throughput and recovery benchmark, task completion without the run lock (ADR-0004) | Done |
 | Next | Event outbox instead of `pg_notify` in worker transactions, to lift the `NOTIFY` throughput ceiling (ADR-0005) | In design |
 
-Optional modules may follow, among them a highly available scheduler with leader election; they are not scheduled yet.
+The optional highly available control plane is done (ADR-0007): several API replicas, leader election through a PostgreSQL advisory lock, a failover demo ([Deployment notes](docs/deployment.md#several-api-replicas), `compose.ha.yml`). Further optional modules are not scheduled yet.
 
 ### Known limitations
 
 - **One operator token.** There are no user accounts, roles or per-user audit; whoever holds the token can do everything (see [Security notes](#security-notes)).
 - **At-least-once, not exactly-once.** A worker that loses its lease, or whose run is cancelled, can still have caused side effects before it noticed; handlers must be idempotent, which is what idempotency keys are for.
-- **One API instance.** The event hub, the stream tickets, the lease reaper, the safety sweep and the database gauges live in a single API process. A second instance would run the reaper and the sweep again (safe, since every change is fenced and re-checked, but redundant), and its event-stream ids and tickets are its own. There is no leader election; high availability is a possible optional module.
+- **One leader at a time.** The API can run as several replicas behind the dashboard's proxy (`docker compose -f docker-compose.yml -f compose.ha.yml up -d --build --wait`, see [Deployment notes](docs/deployment.md#several-api-replicas)). Exactly one replica, elected through a PostgreSQL advisory lock, runs the lease reaper, the safety sweep, the outbox cleanup and the database gauges; another takes over in about a second when it dies and within 7 s when it freezes, and during that gap reclaims of crashed workers' tasks wait. Stream tickets and the chaos limits are shared through the database; event ids are numbered per replica, so a client that reconnects reloads. The election needs a direct connection or a session-mode pooler.
 - **Throughput is bounded by `NOTIFY`.** There is no event outbox yet: every claim, completion and log line notifies inside its transaction, and PostgreSQL serialises notifying commits, so on the benchmark host throughput stays near 290 to 297 tasks/s for 1 to 16 workers ([Benchmarks](#benchmarks)). An outbox is the next step (ADR-0005, in design).
 - **Claiming polls.** Workers poll the database with an adaptive interval (200 ms, backing off to 2 s when idle), so a task that becomes ready on idle workers waits up to one poll interval.
 - **No event replay.** A client that reconnects to the event stream reloads the run instead of resuming from `Last-Event-ID`.

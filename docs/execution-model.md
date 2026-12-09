@@ -270,17 +270,19 @@ definition and are copied to each task instance at run creation.
 
 ## Lease reaper
 
-The API runs the reaper every `flowyard.scheduler.reaper-interval` (default 5 s). It reads `RUNNING` tasks
+The control-plane leader runs the reaper every `flowyard.scheduler.reaper-interval` (default 5 s). It reads `RUNNING` tasks
 with `lease_until < now()` (oldest first, `reaper-batch-size` per query, at most `reaper-max-batches` queries
 per pass) and records a `LEASE_EXPIRED` failure for each in its own transaction, re-checked under lock. A
 task that cannot be reaped (an error in its transaction) is logged and skipped, so it never blocks the others.
 An expired lease therefore counts as a failed attempt: the task is retried after backoff, or dead-lettered
 when it was the last attempt. A crashed worker's task is back in the queue at most one lease plus one reaper
-interval after the worker's last heartbeat (plus its backoff).
+interval plus the leader handover time ([Control plane](#control-plane)) after the worker's last heartbeat (plus its
+backoff). With a healthy leader the handover time is zero.
 
-The reaper runs in the single API instance. Two instances would both reap; that is safe (every reclaim is
-fenced and re-checked) but redundant. It is also the backstop for tasks a live worker could neither
-complete nor release.
+Only the leader reaps; the pass asks before every batch and every task whether the leader's term is still current
+and stops otherwise. Two replicas that both act as leader for a moment are still safe: every reclaim is fenced by the
+lease token and re-checked under the row lock, so the second one finds the token gone (`LEASE_LOST`) and writes
+nothing. The reaper is also the backstop for tasks a live worker could neither complete nor release.
 
 ## Dead-letter queue
 
@@ -374,7 +376,7 @@ surrogates) as `\uXXXX` (`LogText` in `common`), so they cannot forge log lines.
 
 ## Safety sweep
 
-The API runs a sweep every `flowyard.scheduler.sweep-interval` (default 5 s,
+The control-plane leader runs a sweep every `flowyard.scheduler.sweep-interval` (default 5 s,
 `FLOWYARD_SCHEDULER_SWEEP_INTERVAL`). It re-applies, under the run lock and the locks of the run's open tasks
 (ascending `id`), the rules a completion applies:
 propagate `UPSTREAM_FAILED` below `DEAD` tasks, promote `PENDING` tasks whose parents have all succeeded,
@@ -389,7 +391,49 @@ whose parents all succeeded or one of whose parents failed, or a `RUNNING` run t
 `DEAD` task. At most `sweep-batch-size` (default 200) such runs are visited, one short transaction each.
 Runs that are simply in progress cost nothing beyond that query, and finished runs with leftover `PENDING`
 tasks stop being candidates once those are marked. Disable the sweep and the reaper with
-`flowyard.scheduler.enabled=false`.
+`flowyard.scheduler.enabled=false`. Two sweeps of one run (an overlap of leaders) serialize on the run row; the second
+changes nothing.
+
+## Control plane
+
+The API may run as several replicas ([ADR 0007](adr/0007-highly-available-control-plane.md),
+[deployment.md](deployment.md#several-api-replicas)). Workers never talk to the API, so an API outage does not stop
+running tasks; it stops the REST and event API, the reaper and the sweep. Those survive the loss of a replica:
+
+- Every replica holds one dedicated connection (`application_name` `flowyard-control/<instanceId>`) and competes for
+  the session advisory lock `(1179408708, 1)`; the holder is the leader. Taking the lock starts a term: the epoch in
+  `control_plane_leader` is incremented and `leader.changed` is written to the event outbox.
+- The leader probes every `probe-interval` (1 s). The connection sets `idle_session_timeout` (`session-timeout`,
+  6 s), so PostgreSQL ends the session of a leader that stopped probing (frozen, partitioned, host lost), which
+  releases the lock. The leader stops acting `demote-after` (4 s) after the send time of its last successful probe,
+  on its own monotonic clock, before the server can hand the lock to someone else.
+- Leader only: lease reaper, safety sweep, the outbox cleaner's deletes and the database gauges. Every loop starts at
+  once when a term begins and checks the term before every unit of work (one task, one run, one delete statement,
+  one refresh), so a term that ends during a pass costs at most the unit in flight.
+- Leadership is an optimisation, not a safety argument: every job stays correct when two replicas run it at once
+  (fenced reclaims, idempotent sweep under the run lock, per-cleaner snapshots of ADR 0005).
+
+| Failure | New leader acts |
+|---|---|
+| Leader process dies (SIGKILL, crash) or stops (SIGTERM) | within `acquire-interval` (1 s) |
+| Leader connection ends, process fine | within 1 s |
+| Leader frozen, partitioned or host lost (no FIN) | within 7 s; nobody acts for 2 to 3 s |
+| Database restart | first replica to reconnect (backoff up to 2 s) after the database is back |
+
+Measured in `LeaderFailoverContainerIT` (two API containers, default timing): see the ADR's implementation notes.
+
+| Property | Environment | Default |
+|---|---|---|
+| `flowyard.instance-id` | `FLOWYARD_INSTANCE_ID` | the host name (container id in compose); 1 to 40 of `[A-Za-z0-9._-]` |
+| `flowyard.leader.acquire-interval` | `FLOWYARD_LEADER_ACQUIRE_INTERVAL` | 1s |
+| `flowyard.leader.probe-interval` | `FLOWYARD_LEADER_PROBE_INTERVAL` | 1s |
+| `flowyard.leader.demote-after` | `FLOWYARD_LEADER_DEMOTE_AFTER` | 4s |
+| `flowyard.leader.session-timeout` | `FLOWYARD_LEADER_SESSION_TIMEOUT` | 6s |
+| `flowyard.leader.enabled` | - | true; `false` makes this replica always the leader, without a connection (one replica only, for a transaction-mode pooler) |
+
+Startup refuses `probe-interval < 200ms`, `demote-after < 2 x probe-interval + 1s`,
+`session-timeout < demote-after + 1s` and `acquire-interval >= session-timeout`, and a server without
+`idle_session_timeout` (PostgreSQL before 14).
 
 ## Shutdown
 
@@ -462,4 +506,6 @@ process and two real worker processes in containers (`eclipse-temurin:21-jre` wi
 kills the worker that runs a long task with `SIGKILL` and asserts that the other worker takes it over within
 lease + reaper interval and that the run succeeds. It is tagged `container` and runs in the `containerTest`
 Gradle task, which `check` and `build` include (CI runs it); skip it locally with
-`./gradlew build -x containerTest`.
+`./gradlew build -x containerTest`. `LeaderFailoverContainerIT` runs the API boot jar itself in containers (two and
+then three replicas): SIGKILL of the leader and of the worker holding a task, `docker pause` of the leader and a
+PostgreSQL restart; the handover times it measures are logged.

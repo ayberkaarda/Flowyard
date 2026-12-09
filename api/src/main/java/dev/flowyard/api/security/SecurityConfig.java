@@ -1,7 +1,6 @@
 package dev.flowyard.api.security;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
-import java.time.Clock;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
@@ -9,6 +8,7 @@ import org.springframework.boot.web.servlet.FilterRegistrationBean;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.core.Ordered;
+import org.springframework.jdbc.core.JdbcTemplate;
 
 /**
  * Operator authentication. Fails closed: the API does not start without a token of at least 24 characters unless
@@ -47,9 +47,10 @@ class SecurityConfig {
         }
     }
 
+    /** Tickets are shared by every replica through the database; the MAC key derives from the operator token. */
     @Bean
-    EventTickets eventTickets() {
-        return new EventTickets(properties.ticketTtl(), Clock.systemUTC());
+    EventTickets eventTickets(JdbcTemplate jdbc) {
+        return new EventTickets(properties.enforced() ? properties.apiToken() : null, properties.ticketTtl(), jdbc);
     }
 
     /** Runs first, before any other filter reads or buffers the request. */

@@ -19,7 +19,7 @@ when the data volume is first initialised; changing them later means `ALTER ROLE
 
 ## Network exposure
 
-- The API (`8080`) and the dashboard (`3000`) are published on `127.0.0.1` only. To serve other machines, put a
+- The API (`8080`, not published with `compose.ha.yml`) and the dashboard (`3000`) are published on `127.0.0.1` only. To serve other machines, put a
   reverse proxy with TLS in front of them; the token travels in a header and must not cross a network in clear text.
 - PostgreSQL is not published at all; only the services on the compose network reach it.
 - The worker's actuator (`8081`) is not published either.
@@ -67,6 +67,56 @@ An existing volume from before these roles keeps its old `flowyard` superuser an
 it. Recreate it (`docker compose down -v`, which deletes the data) or create the two roles by hand with the script's
 statements and transfer ownership (`REASSIGN OWNED BY flowyard TO flowyard_owner`).
 
+## Several API replicas
+
+The API can run as several replicas ([ADR 0007](adr/0007-highly-available-control-plane.md)). Exactly one is the
+control-plane leader (lease reaper, safety sweep, outbox cleanup, database gauges); every replica serves REST and
+event streams. The override file `compose.ha.yml` runs two API replicas and two workers:
+
+```bash
+docker compose -f docker-compose.yml -f compose.ha.yml up -d --build --wait
+API_URL=http://127.0.0.1:3000/api bash scripts/smoke.sh
+bash scripts/failover-demo.sh
+```
+
+- A published host port cannot be shared by two containers, so the override removes the API's port
+  (`ports: !reset []`, Docker Compose 2.24 or later). The API is reached through the dashboard's proxy,
+  `http://127.0.0.1:3000/api`.
+- The proxy (`web/nginx.conf`, nginx 1.27.3 or later for `resolve`) re-resolves the service name `api` every 2 s
+  (Docker's DNS answers one address per replica) and balances with `least_conn`, so a replica that comes back gets
+  the new streams. There are no sticky sessions: a stream ticket works on every replica, and a client whose stream
+  drops fetches a new ticket and reconnects to whichever replica answers.
+- Failover is transparent for idempotent requests: a `GET` or `HEAD` whose replica cannot be reached (500 ms connect
+  timeout), times out or answers `502`/`503`/`504` is tried on another replica (at most 3 attempts within 5 s), and
+  a replica that failed is skipped for 2 s. A `POST` is only tried elsewhere when it never reached a replica, so it
+  is never sent twice.
+- The healthcheck stays `/actuator/health` and does not depend on leadership: a standby is fully ready.
+- `GET /cluster` lists the replicas and names the leader; every authenticated response carries
+  `X-Flowyard-Instance` ([api.md](api.md#cluster)). The instance id defaults to the host name, which is the container
+  id in compose, so `docker kill <instanceId>` stops that replica.
+
+Rules for several replicas:
+
+- the same operator token everywhere (it derives the key that signs stream tickets);
+- the same `FLOWYARD_EVENTS_OUTBOX_CLEANUP_INTERVAL` everywhere (each event reader's stall threshold is half of its
+  own interval) and the same `FLOWYARD_CHAOS_ENABLED`;
+- replicas are replaced together when a migration changes what an older build reads; Flyway serializes migrations
+  of replicas that start together;
+- each replica uses 12 database connections (pool 10, event reader, leader election). The election needs a direct
+  connection or a session-mode pooler; behind a transaction-mode pooler run a single replica with
+  `flowyard.leader.enabled=false`.
+
+Handover: about a second after a replica dies or stops, at most 7 s after it freezes or loses the network (the
+database ends its silent session after 6 s); see [execution-model.md](execution-model.md#control-plane). During a
+handover running tasks continue (workers only need PostgreSQL); only reclaims of crashed workers' tasks and the
+sweep wait. Watch it in Grafana's "Control plane" row or in the logs (`Leadership acquired: epoch N`,
+`Leadership lost (reason)`).
+
+`scripts/failover-demo.sh` starts a run, kills a worker that holds a task and the leader replica, prints the time
+until the other replica leads (it fails above 5 s) and waits for the run to succeed. A container stopped with
+`docker kill` counts as stopped by hand, so its restart policy does not bring it back; the script starts it again
+and shows it as standby.
+
 ## Restarts
 
 API, worker and web restart automatically (`restart: unless-stopped`) after a crash, for example an out-of-memory
@@ -90,5 +140,7 @@ crash, a lost host), its tasks come back through the lease reaper after their le
 `StopWorkerContainerIT` checks this path against a real worker process: `docker stop` with the 35 s period, the task
 back in `READY` with its attempt not counted, and the process gone well before the period ends.
 
-The API stops its event streams first, then lets running requests finish (Spring's graceful shutdown).
+The API gives up the control-plane leadership first (its election connection closes, so a standby takes over within
+a second while this replica still answers), then stops its event streams, then lets running requests finish
+(Spring's graceful shutdown).
 

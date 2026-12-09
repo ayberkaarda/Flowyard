@@ -1,5 +1,8 @@
 package dev.flowyard.api.events;
 
+import dev.flowyard.api.leader.Leadership;
+import dev.flowyard.api.leader.LoopPasses;
+import dev.flowyard.api.leader.Term;
 import io.micrometer.core.instrument.Gauge;
 import io.micrometer.core.instrument.MeterRegistry;
 import java.util.concurrent.Executors;
@@ -8,6 +11,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.context.SmartLifecycle;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Component;
@@ -30,11 +34,17 @@ import org.springframework.stereotype.Component;
  * <p>Several API instances: each cleaner keeps its own snapshot and skips rows another one has locked, so the
  * guarantee holds for each separately, provided every instance uses the same {@code outbox-cleanup-interval}
  * (a reader's stall threshold is half of its own interval, the guarantee rests on the shortest cleaner interval).
+ *
+ * <p>Control-plane leader only (ADR 0007): the thread and its interval are the same on every replica, but the
+ * snapshot and the deletes happen only while this replica's term is current, and a new term discards the kept
+ * snapshot, so its first pass only takes one. The age of the oldest row ({@code flowyard_events_outbox_oldest_seconds})
+ * is refreshed by every replica on every pass.
  */
 @Component
 public class OutboxCleaner implements SmartLifecycle {
 
     static final String THREAD_NAME = "outbox-cleaner";
+    public static final String LOOP = "outbox-cleaner";
 
     private static final Logger log = LoggerFactory.getLogger(OutboxCleaner.class);
 
@@ -51,13 +61,25 @@ public class OutboxCleaner implements SmartLifecycle {
 
     private final JdbcTemplate jdbc;
     private final EventsProperties properties;
+    private final Leadership leadership;
+    private final LoopPasses passes;
     private final AtomicReference<Double> oldest = new AtomicReference<>(0.0);
     private String previous;
+    private long previousEpoch = -1;
     private ScheduledExecutorService executor;
 
+    /** A cleaner that always acts (no election): for tests and tools. */
     public OutboxCleaner(JdbcTemplate jdbc, EventsProperties properties, MeterRegistry registry) {
+        this(jdbc, properties, registry, Leadership.ALWAYS, new LoopPasses(registry));
+    }
+
+    @Autowired
+    public OutboxCleaner(JdbcTemplate jdbc, EventsProperties properties, MeterRegistry registry,
+            Leadership leadership, LoopPasses passes) {
         this.jdbc = jdbc;
         this.properties = properties;
+        this.leadership = leadership;
+        this.passes = passes;
         Gauge.builder("flowyard.events.outbox.oldest", oldest, AtomicReference::get)
                 .description("Age of the oldest event outbox row (refreshed by every cleaner pass)")
                 .baseUnit("seconds")
@@ -101,22 +123,40 @@ public class OutboxCleaner implements SmartLifecycle {
 
     /**
      * One pass: takes the snapshot for the next pass first, then deletes with the previous one, at most
-     * {@code outbox-cleanup-max-batches} statements. Returns the number of rows deleted.
+     * {@code outbox-cleanup-max-batches} statements, each only while this replica's term is current. Without a
+     * current term nothing is taken or deleted; a new term starts without a snapshot. Returns the number of rows
+     * deleted.
      */
     synchronized long pass() {
-        String next = jdbc.queryForObject(OutboxCursor.SNAPSHOT, String.class);
+        Term term = leadership.currentTerm();
         long deleted = 0;
-        if (previous != null) {
-            int batch = properties.outboxCleanupBatch();
-            int n;
-            int statements = 0;
-            do {
-                n = jdbc.update(DELETE_BATCH, properties.outboxRetention().toMillis(), previous, batch);
-                deleted += n;
-                statements++;
-            } while (n == batch && statements < properties.outboxCleanupMaxBatches());
+        if (term == null) {
+            previous = null;
+            previousEpoch = -1;
+        } else {
+            if (term.epoch() != previousEpoch) {
+                previous = null;
+                previousEpoch = term.epoch();
+            }
+            String next = jdbc.queryForObject(OutboxCursor.SNAPSHOT, String.class);
+            if (previous != null) {
+                int batch = properties.outboxCleanupBatch();
+                int n;
+                int statements = 0;
+                do {
+                    if (!term.isCurrent()) {
+                        break;
+                    }
+                    n = jdbc.update(DELETE_BATCH, properties.outboxRetention().toMillis(), previous, batch);
+                    deleted += n;
+                    statements++;
+                } while (n == batch && statements < properties.outboxCleanupMaxBatches());
+            }
+            previous = next;
+            if (term.isCurrent()) {
+                passes.passed(LOOP);
+            }
         }
-        previous = next;
         Double age = jdbc.queryForObject(OLDEST_AGE, Double.class);
         oldest.set(age == null ? 0.0 : age);
         return deleted;

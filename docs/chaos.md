@@ -77,10 +77,14 @@ below the time a worker goes without a successful renewal before it gives a leas
 stall can still run out of that margin; the worker then gives the lease up and the task is retried, which is the
 recovery path the demo is about, not a loss. The hold is bounded by the database too
 (`pg_sleep`, `statement_timeout` of `seconds + 10` s); if the API dies mid-stall its connection closes and the lock
-is released. Only one stall runs at a time (`409` while one is in progress).
+is released. Only one stall runs at a time across every API replica (`409` while one is in progress): the stall's
+connection holds the session advisory lock `(1179408708, 2)` from before the request is accepted until the stall
+ends. The stall never touches the control plane's election connections and the leader's probe does not read
+`task_instance`, so a stall does not cause a failover; it runs on the replica that accepted it, leader or not.
 
 `GET /chaos` keeps answering during a stall: `stallInProgress` is `true` from the accepted request until the lock
-is released, and `busySlots` is `null` (counting them would wait for the lock; the worker list itself comes from
+is released, on every replica (it asks `pg_locks` whether some session holds the stall lock; the database clears it
+when the stalling replica dies), and `busySlots` is `null` (counting them would wait for the lock; the worker list itself comes from
 `chaos_worker`, which the stall does not lock).
 
 A stall also blocks the API's own requests that touch `task_instance` (run and task reads, run creation, cancel),
@@ -116,7 +120,7 @@ The actions are destructive by design, so they are fenced in on every side:
 |---|---|
 | Anyone on the network triggers chaos | Operator token required (default deny filter); chaos is never on without a token (anonymous mode disables it); off by default. |
 | Chaos left on by accident | Off unless `FLOWYARD_CHAOS_ENABLED=true` on both API and workers; loud startup warnings on both. |
-| Flooding actions (restart loops, permanent stall) | At most one accepted action per 2 s per API instance (`FLOWYARD_CHAOS_MIN_INTERVAL`), `429` with `Retry-After` beyond; refused requests do not move the window. One stall at a time (`409`). |
+| Flooding actions (restart loops, permanent stall) | At most one accepted action per 2 s per deployment, across every API replica (`FLOWYARD_CHAOS_MIN_INTERVAL`): the action's transaction takes the advisory lock `(1179408708, 3)` and refuses when `chaos_event` has an event newer than the interval, `429` with `Retry-After` beyond; refused requests roll back and do not move the window. One stall at a time (`409`). |
 | Long or unbounded stall | `seconds` must be 1 to 15 (`400` otherwise); enforced again in the database by `pg_sleep` and `statement_timeout`; the lock dies with the API's connection. |
 | Arbitrary targets or SQL injection | Targets are fixed: a worker id that must exist among live workers (1 to 200 characters, no control characters, bound as a parameter), or the task table. No action takes SQL, a table name, a host or a signal. |
 | Killing other processes or containers | No Docker socket; the API cannot reach any process. Only a worker that runs the poller (chaos enabled on it) can be told to halt, and it halts only itself. |
