@@ -451,6 +451,7 @@ gate_main() {
   dc up -d --wait --wait-timeout 300 --scale "worker=$started_workers" postgres api worker >&2
 
   for w in $WORKERS; do
+    [ "${RARE_ONLY:-0}" = 1 ] && break   # --rare-only: only the rare-path probes
     log "scaling to $w worker(s)"
     dc up -d --wait --wait-timeout 300 --no-recreate --scale "worker=$w" postgres api worker >&2
     if [ "$WARMUP" -gt 0 ]; then

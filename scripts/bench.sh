@@ -40,6 +40,7 @@ Gate mode (ADR 0009, see scripts/bench/method.md, "Gate mode"):
   --rare-children N       Children of the wide-promotion fixture (default 2000)
   --rare-tasks N          Tasks of the cancel and requeue fixtures (default 10000)
   --rare-no-meta          Do not give the fixture runs a run_history_meta row when that table exists
+  --rare-only             Gate mode: run only the rare-path probes (throughput and probe run skipped)
   --no-rare               Skip the rare paths
 
 Environment: FYBENCH_API_PORT (default 18080), FLOWYARD_API_TOKEN (default: a throwaway bench token).
@@ -92,6 +93,7 @@ while [ $# -gt 0 ]; do
     --rare-children) RARE_CHILDREN="$2"; shift 2 ;;
     --rare-tasks) RARE_TASKS="$2"; shift 2 ;;
     --rare-no-meta) RARE_META=0; shift ;;
+    --rare-only) RARE_ONLY=1; shift ;;
     --no-rare) RARE=0; shift ;;
     -h|--help) usage; exit 0 ;;
     *) echo "unknown option: $1 (see --help)" >&2; exit 2 ;;
