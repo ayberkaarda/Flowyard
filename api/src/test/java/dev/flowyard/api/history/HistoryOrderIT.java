@@ -419,6 +419,7 @@ class HistoryOrderIT {
         HistoryProperties small = db.properties(20, 10_000_000, 1);
         List<Integer> advancesPerSequencer = new ArrayList<>();
         List<Long> observed = new ArrayList<>();
+        List<String> phases = new ArrayList<>();
         for (HistorySequencer sequencer : List.of(db.sequencer(small), db.sequencer(small))) {
             AtomicBoolean phase = new AtomicBoolean(true);
             CompletableFuture<Void> passes = CompletableFuture.runAsync(() -> {
@@ -429,8 +430,11 @@ class HistoryOrderIT {
             int advances = 0;
             long last = db.jdbc.queryForObject("SELECT next_seq - 1 FROM run_history_meta WHERE run_id = ?",
                     Long.class, run);
-            long until = System.nanoTime() + Duration.ofSeconds(4).toNanos();
-            while (System.nanoTime() < until) {
+            // Until a few advances were seen (deadline generous for a slow, shared runner). The writers outpace the
+            // sequencer with K = 20, so each pinned target lies further ahead than the last: lingering in a phase would
+            // only grow the backlog the next sequencer starts with, not test more.
+            long until = System.nanoTime() + Duration.ofSeconds(60).toNanos();
+            while (advances < 3 && System.nanoTime() < until) {
                 long now = db.jdbc.queryForObject("SELECT next_seq - 1 FROM run_history_meta WHERE run_id = ?",
                         Long.class, run);
                 if (now > last) {
@@ -443,12 +447,17 @@ class HistoryOrderIT {
             phase.set(false);
             passes.get(60, TimeUnit.SECONDS);
             advancesPerSequencer.add(advances);
+            phases.add(db.jdbc.queryForMap("SELECT (SELECT count(*) FROM run_history_inbox WHERE run_id = ?) AS inbox, "
+                    + "(SELECT count(*) FROM run_history_pending WHERE run_id = ?) AS pending, next_seq, "
+                    + "staged_xid::text AS staged, target_xid::text AS target, settled_id, "
+                    + "pg_snapshot_xmax(pg_current_snapshot())::text AS now FROM run_history_meta WHERE run_id = ?", run, run, run)
+                    .toString());
             sequencer.close();   // handover: the next sequencer continues the pinned target
         }
         stop.set(true);
         CompletableFuture.allOf(writers.toArray(CompletableFuture[]::new)).get(30, TimeUnit.SECONDS);
         assertThat(advancesPerSequencer).as("lastSeq advanced while the writers were active, before and after the "
-                + "handover: " + observed).allMatch(n -> n >= 2);
+                + "handover: " + observed + " " + phases).allMatch(n -> n >= 2);
         db.settle();
         long total = db.jdbc.queryForObject("SELECT count(*) FROM run_history WHERE run_id = ?", Long.class, run);
         assertThat(total).isEqualTo(db.jdbc.queryForObject("SELECT next_seq - 1 FROM run_history_meta "
