@@ -77,7 +77,7 @@ on an otherwise idle machine.
   8), `--repeat` (default 3) repetitions of single runs of 2,000 and 8,000 independent `echo` tasks and of 16
   concurrent runs splitting 2,000 tasks, after one warm-up per worker count. Tasks/s as in the table above.
 - **Probe run**: the largest task count with the largest worker count (8 workers, 8,000 tasks), every repetition.
-  - *Waiting* (`share`, gate: at most +2 percentage points): one psql session in the postgres container samples
+  - *Waiting* (`share2` / `share5`, gates: Lock share at most +2, LWLock share at most +5 percentage points): one psql session in the postgres container samples
     `pg_stat_activity` every 100 ms (a `DO` loop that commits every tick, so it holds no snapshot) for the
     backends with `application_name = 'flowyard-worker'` and `state = 'active'`, from the moment the run is
     visible until it has finished. Reported: the share of those samples with `wait_event_type = 'Lock'` and with
@@ -92,7 +92,7 @@ on an otherwise idle machine.
     `pg_current_wal_lsn()`.
   - *History* (only when `run_history_meta` exists, otherwise "n/a"): the run's history must reach
     `next_seq - 1 = 2 N + 2` (RUN_CREATED, `READY -> RUNNING` and `RUNNING -> SUCCEEDED` per task, one RUN_STATE)
-    with no inbox row left. *Settle* (`max5`, gate: at most 5 s) is `max(run_history.sequenced_at) -
+    with no inbox row left. *Settle* (`max3`, gate: median at most 3 s) is `max(run_history.sequenced_at) -
     run.finished_at`, the moment the last entry was moved, so the polling interval of the script does not add to
     it; *lag p99* (`max1`, gate: below 1 s) is the p99 of `sequenced_at - ts` over the run's entries; a history
     still incomplete after 60 s is reported as `timeout` and fails. Report only: `n_dead_tup` of

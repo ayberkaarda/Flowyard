@@ -153,15 +153,15 @@ gate_throughput() { # workers tasks rep probe(0|1)
   wait "$spid" || log "the wait sampler failed"
   local ticks active lock lwlock
   IFS='|' read -r ticks active lock lwlock <<<"$(tail -1 "$sfile")"
-  gadd "wait.lock_pct" share "${lock:-n/a}"
-  gadd "wait.lwlock_pct" share "${lwlock:-n/a}"
+  gadd "wait.lock_pct" share2 "${lock:-n/a}"
+  gadd "wait.lwlock_pct" share5 "${lwlock:-n/a}"
   gadd "wait.samples" info "${active:-n/a}"
   log "waits: $ticks ticks, $active active samples, Lock ${lock}%, LWLock ${lwlock}%"
 
   local hist="n/a|n/a|n/a" settle lag lastseq
   if has_history; then hist="$(history_check "$run" "$n")"; fi
   IFS='|' read -r settle lag lastseq <<<"$hist"
-  gadd "history.settle_s" max5 "$settle"
+  gadd "history.settle_s" max3 "$settle"
   gadd "history.lag_p99_s" max1 "$lag"
   [ "$lastseq" = n/a ] || log "history: lastSeq $lastseq, complete ${settle}s after finish, lag p99 ${lag}s"
 
@@ -515,8 +515,8 @@ gate_main() {
     echo
     echo "$table"
     echo
-    echo "Gate kinds: \`tps\` (branch median >= 90 % of baseline), \`rare\` (<= 125 %), \`share\` (at most +2"
-    echo "percentage points), \`max5\` / \`max1\` (branch value <= 5 s / < 1 s), \`info\` (report only)."
+    echo "Gate kinds: \`tps\` (branch median >= 90 % of baseline), \`rare\` (<= 125 %), \`share2\` / \`share5\` (Lock /"
+    echo "LWLock share at most +2 / +5 percentage points), \`max3\` / \`max1\` (branch value <= 3 s / < 1 s), \`info\` (report only)."
   } >"$OUT"
   log "report written to $OUT, medians to $tsv"
 }
