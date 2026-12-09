@@ -27,6 +27,21 @@ Options:
   --keep                  Leave the stack running (default: docker compose -p fybench down -v)
   -h, --help              Show this help
 
+Gate mode (ADR 0009, see scripts/bench/method.md, "Gate mode"):
+  --gate                  Instead of the table above: throughput of --gate-tasks echo tasks and of
+                          --parallel-runs runs splitting --parallel-tasks tasks, per worker count (default
+                          workers "1 8"), the wait sampler, completion timer, WAL and history check during the
+                          largest run, then the rare-path transactions; medians over --repeat repetitions.
+                          Writes --out (default build/bench/gate-LABEL.md) and the medians next to it (.tsv).
+  --label NAME            Name of the measurement, e.g. baseline or branch (default "gate")
+  --repeat N              Repetitions per case (default 3)
+  --gate-tasks "LIST"     Task counts of the single-run throughput cases (default "2000 8000")
+  --parallel-tasks N      Tasks split over the --parallel-runs concurrent runs (default 2000)
+  --rare-children N       Children of the wide-promotion fixture (default 2000)
+  --rare-tasks N          Tasks of the cancel and requeue fixtures (default 10000)
+  --rare-no-meta          Do not give the fixture runs a run_history_meta row when that table exists
+  --no-rare               Skip the rare paths
+
 Environment: FYBENCH_API_PORT (default 18080), FLOWYARD_API_TOKEN (default: a throwaway bench token).
 EOF
 }
@@ -43,10 +58,21 @@ OUT="build/bench/benchmarks.md"
 RUN_TIMEOUT=900
 BUILD=1
 KEEP=0
+GATE=0
+LABEL="gate"
+REPEAT=3
+GATE_TASKS="2000 8000"
+PARALLEL_TASKS=2000
+RARE_CHILDREN=2000
+RARE_TASKS=10000
+RARE_META=1
+RARE=1
+WORKERS_SET=0
+OUT_SET=0
 
 while [ $# -gt 0 ]; do
   case "$1" in
-    --workers) WORKERS="${2//,/ }"; shift 2 ;;
+    --workers) WORKERS="${2//,/ }"; WORKERS_SET=1; shift 2 ;;
     --tasks) TASKS="$2"; shift 2 ;;
     --warmup) WARMUP="$2"; shift 2 ;;
     --chain) CHAIN="$2"; shift 2 ;;
@@ -54,19 +80,35 @@ while [ $# -gt 0 ]; do
     --concurrency) CONCURRENCY="$2"; shift 2 ;;
     --recovery-sleep-ms) RECOVERY_SLEEP_MS="$2"; shift 2 ;;
     --no-recovery) RECOVERY=0; shift ;;
-    --out) OUT="$2"; shift 2 ;;
+    --out) OUT="$2"; OUT_SET=1; shift 2 ;;
     --timeout) RUN_TIMEOUT="$2"; shift 2 ;;
     --no-build) BUILD=0; shift ;;
     --keep) KEEP=1; shift ;;
+    --gate) GATE=1; shift ;;
+    --label) LABEL="$2"; shift 2 ;;
+    --repeat) REPEAT="$2"; shift 2 ;;
+    --gate-tasks) GATE_TASKS="${2//,/ }"; shift 2 ;;
+    --parallel-tasks) PARALLEL_TASKS="$2"; shift 2 ;;
+    --rare-children) RARE_CHILDREN="$2"; shift 2 ;;
+    --rare-tasks) RARE_TASKS="$2"; shift 2 ;;
+    --rare-no-meta) RARE_META=0; shift ;;
+    --no-rare) RARE=0; shift ;;
     -h|--help) usage; exit 0 ;;
     *) echo "unknown option: $1 (see --help)" >&2; exit 2 ;;
   esac
 done
 
-for n in $TASKS $WARMUP $CHAIN $PARALLEL_RUNS $CONCURRENCY $RECOVERY_SLEEP_MS $RUN_TIMEOUT $WORKERS; do
+if [ "$GATE" = 1 ]; then
+  [ "$WORKERS_SET" = 1 ] || WORKERS="1 8"
+  [ "$OUT_SET" = 1 ] || OUT="build/bench/gate-$LABEL.md"
+  case "$LABEL" in ''|*[!A-Za-z0-9._-]*) echo "--label: letters, digits, '.', '_' and '-' only" >&2; exit 2 ;; esac
+fi
+for n in $REPEAT $GATE_TASKS $PARALLEL_TASKS $RARE_CHILDREN $RARE_TASKS $TASKS $WARMUP $CHAIN $PARALLEL_RUNS $CONCURRENCY $RECOVERY_SLEEP_MS $RUN_TIMEOUT $WORKERS; do
   case "$n" in ''|*[!0-9]*) echo "not a non-negative integer: $n" >&2; exit 2 ;; esac
 done
 [ "$TASKS" -ge 1 ] || { echo "--tasks must be at least 1" >&2; exit 2; }
+[ "$REPEAT" -ge 1 ] || { echo "--repeat must be at least 1" >&2; exit 2; }
+[ "$RARE_TASKS" -ge 2 ] && [ "$RARE_CHILDREN" -ge 1 ] || { echo "--rare-tasks must be at least 2, --rare-children 1" >&2; exit 2; }
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
@@ -152,6 +194,13 @@ machine() {
   printf -- '- Docker Engine %s, %s\n' "$(docker version --format '{{.Server.Version}}' 2>/dev/null || echo '?')" \
     "$(docker compose version 2>/dev/null | head -1)"
 }
+
+if [ "$GATE" = 1 ]; then
+  # shellcheck source=bench/gate.sh
+  . scripts/bench/gate.sh
+  gate_main
+  exit 0
+fi
 
 # ---------------------------------------------------------------------------------------------------------------
 log "settings: workers [$WORKERS], tasks $TASKS, warm-up $WARMUP, chain $CHAIN, concurrency $CONCURRENCY per worker"
