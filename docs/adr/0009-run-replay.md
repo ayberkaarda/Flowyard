@@ -1182,4 +1182,17 @@ Backend:
   per session, and a plan made for a single-row statement (a nested loop) made bulk statements quadratic (requeue
   of 10,000 rows: 6 s). With the hash join the rare probes measured 105 % (wide promotion), 124 % (cancel) and 117 %
   (requeue) of main.
+- Final shape of the task-state recording (after two more bench rounds; full gate `build/bench/gate-branch6.md`: every
+  gate PASS against `main`, throughput 94 % to 116 %, wide promotion 121 %, cancel 114 %, requeue 112 %, Lock -1.5 pp,
+  LWLock +0.5 pp, settle 0.23 s, lag p99 0.86 s; WAL per task 175 %, report only):
+  - Two writers split the transitions by kind so each change is recorded once: a row trigger with `WHEN (OLD.state IS
+    DISTINCT FROM NEW.state AND NOT <bulk kind>)` for claims, completions, retries, releases, dead letters and the
+    requeued task (no work at all for heartbeats), and the statement trigger for the bulk kinds (into `PENDING`,
+    `UPSTREAM_FAILED` or `CANCELLED`, or out of `PENDING` or `UPSTREAM_FAILED`), which returns at once when the
+    statement has none and turns nested loops off only around its insert. Both run at the end of the UPDATE that made
+    the change, with its row locks held; the ordering proof is unchanged.
+  - `TASK_STATE` entries are stored in typed inbox columns (`t_state`, `t_previous_state`, ..., `t_ended_failure`)
+    instead of a jsonb object; `data` is null for them. The sequencer's move builds the documented `data` object with
+    `flowyard_history_entry_data`, so `run_history` and the API are unchanged. This removes the per-row jsonb and
+    timestamp formatting from the writing transactions.
 
