@@ -171,6 +171,67 @@ class WebhookReplicasIT {
         assertThat(statements.get()).isEqualTo(before);
     }
 
+    // ---- Review findings ----
+
+    /** A secret rotated on the other replica a moment ago is accepted at once (one reload on the mismatch). */
+    @Test
+    void aSecretRotatedJustNowOnTheOtherReplicaIsAccepted() {
+        Map.Entry<UUID, String> hook = a.webhook("hook", a.workflow("wf"), null, null);
+        UUID id = hook.getKey();
+        assertThat(a.deliver(id, a.epochNow(), "{\"n\": 1}", hook.getValue()).getStatusCode())
+                .isEqualTo(HttpStatus.ACCEPTED);
+        String fresh = (String) b.service.rotate(id).get("secret");
+        assertThat(a.deliver(id, a.epochNow(), "{\"n\": 2}", fresh).getStatusCode()).isEqualTo(HttpStatus.ACCEPTED);
+    }
+
+    /** A request that waits for the lock past its window is judged by the clock after the lock, not before it. */
+    @Test
+    void freshnessIsDecidedAfterWaitingForTheRowLock() throws Exception {
+        Replica c = new Replica(db, Replica.webhookProperties(Replica.KEY, null, Duration.ofSeconds(3)));
+        Map.Entry<UUID, String> hook = c.webhook("hook", c.workflow("wf"), null, null);
+        UUID id = hook.getKey();
+        long ts = c.epochNow() - 2;
+        try (Connection holder = db.dataSource().getConnection()) {
+            holder.setAutoCommit(false);
+            holder.createStatement().execute("SELECT 1 FROM trigger_def WHERE id = '" + id + "' FOR UPDATE");
+            CompletableFuture<ResponseEntity<Object>> request = CompletableFuture.supplyAsync(
+                    () -> c.deliver(id, ts, "{}", hook.getValue()));
+            TestDatabases.await("the request to wait for the row lock", Duration.ofSeconds(5), () -> db.jdbc()
+                    .queryForObject("SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock' "
+                            + "AND datname = current_database()", Long.class) == 1);
+            Thread.sleep(1_600);
+            holder.rollback();
+            assertThat(request.get(10, TimeUnit.SECONDS).getStatusCode()).isEqualTo(HttpStatus.UNAUTHORIZED);
+        }
+        assertThat(c.metrics.webhookCount(WebhookResult.STALE)).isEqualTo(1.0);
+        assertThat(c.firings(id)).isEmpty();
+    }
+
+    /** NUL checks are linear: a long field name is not copied once per descendant (signed body within 64 KiB). */
+    @Test
+    void aBodyWithALongFieldNameAndManyChildrenIsCheckedCheaply() {
+        Map.Entry<UUID, String> hook = a.webhook("hook", a.workflow("wf"), null, 600);
+        StringBuilder body = new StringBuilder("{\"").append("k".repeat(30_000)).append("\": {");
+        for (int i = 0; body.length() < 64_000; i++) {
+            body.append(i == 0 ? "" : ",").append("\"a").append(i).append("\":0");
+        }
+        String json = body.append("}}").toString();
+        assertThat(json.length()).isLessThanOrEqualTo(65_536);
+        com.sun.management.ThreadMXBean threads =
+                (com.sun.management.ThreadMXBean) java.lang.management.ManagementFactory.getThreadMXBean();
+        long before = threads.getCurrentThreadAllocatedBytes();
+        assertThat(dev.flowyard.api.web.NulCharacters.contains(a.json.tree(json))).isFalse();
+        assertThat(dev.flowyard.api.web.NulCharacters.find(a.json.tree(json), "body")).isEmpty();
+        long checked = threads.getCurrentThreadAllocatedBytes() - before;
+        assertThat(checked).as("bytes allocated by the NUL checks").isLessThan(20_000_000L);
+        assertThat(a.deliver(hook.getKey(), a.epochNow(), json, hook.getValue()).getStatusCode())
+                .isEqualTo(HttpStatus.ACCEPTED);
+        assertThat(dev.flowyard.api.web.NulCharacters.find(a.json.tree("{\"x\": [1, {\"y\": \"a\\u0000\"}]}"), "params"))
+                .containsExactly("params.x[1].y");
+        assertThat(dev.flowyard.api.web.NulCharacters.find(a.json.tree("{\"x\": {\"a\\u0000\": 1}}"), ""))
+                .containsExactly("x");
+    }
+
     /** A chunked webhook request whose body stream counts the bytes read. */
     static final class CountingRequest extends MockHttpServletRequest {
 

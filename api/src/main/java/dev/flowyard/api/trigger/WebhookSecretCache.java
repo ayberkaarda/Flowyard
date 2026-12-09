@@ -24,7 +24,7 @@ public class WebhookSecretCache {
      * replica's clock (the binding check is by the database clock, under the lock).
      */
     public record Entry(long loadedNanos, boolean exists, String kind, boolean enabled, int revision, byte[] current,
-            byte[] previous) {
+            byte[] previous, java.time.Instant previousUntil) {
 
         boolean webhook() {
             return exists && "WEBHOOK".equals(kind);
@@ -72,11 +72,27 @@ public class WebhookSecretCache {
     public Entry reload(UUID id) {
         Optional<TriggerRow> found = triggers.find(id);
         Entry entry = found.map(this::entry).orElseGet(() -> new Entry(nanoClock.getAsLong(), false, null, false, 0,
-                null, null));
+                null, null, null));
         synchronized (entries) {
             entries.put(id, entry);
         }
         return entry;
+    }
+
+    /**
+     * Reloads after a signature mismatch, unless another request already reloaded the entry since {@code seen} was
+     * read (then that newer entry is used: concurrent mismatches cost one query). The pre-body throttle bounds how
+     * often this can happen per trigger.
+     */
+    public Entry reloadNewerThan(UUID id, Entry seen) {
+        Entry latest;
+        synchronized (entries) {
+            latest = entries.get(id);
+        }
+        if (latest != null && latest.loadedNanos() - seen.loadedNanos() > 0) {
+            return latest;
+        }
+        return reload(id);
     }
 
     public void invalidate(UUID id) {
@@ -87,13 +103,18 @@ public class WebhookSecretCache {
 
     private Entry entry(TriggerRow row) {
         if (!row.isWebhook()) {
-            return new Entry(nanoClock.getAsLong(), true, row.kind(), row.enabled(), row.secretRevision(), null, null);
+            return new Entry(nanoClock.getAsLong(), true, row.kind(), row.enabled(), row.secretRevision(), null, null,
+                    null);
         }
         String current = secrets.open(row.id(), row.secretRevision(), row.secretEnc(), row.secretKeyId());
-        String previous = row.previousSecretEnc() == null || row.previousSecretUntil() == null ? null
+        // The previous secret is kept only with its deadline, and only while that has not passed.
+        boolean previousValid = row.previousSecretEnc() != null && row.previousSecretUntil() != null
+                && row.previousSecretUntil().toInstant().isAfter(java.time.Instant.now());
+        String previous = !previousValid ? null
                 : secrets.open(row.id(), row.secretRevision() - 1, row.previousSecretEnc(), row.previousSecretKeyId());
         return new Entry(nanoClock.getAsLong(), true, row.kind(), row.enabled(), row.secretRevision(),
                 current == null ? null : current.getBytes(StandardCharsets.UTF_8),
-                previous == null ? null : previous.getBytes(StandardCharsets.UTF_8));
+                previous == null ? null : previous.getBytes(StandardCharsets.UTF_8),
+                previous == null ? null : row.previousSecretUntil().toInstant());
     }
 }

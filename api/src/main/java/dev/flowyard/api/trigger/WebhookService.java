@@ -14,10 +14,12 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.time.Duration;
+import java.time.Instant;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import org.springframework.dao.DuplicateKeyException;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.InvalidMediaTypeException;
@@ -31,8 +33,6 @@ import org.springframework.http.ResponseEntity;
  * key, and the final decision under the row lock ({@link TriggerFiring#webhook}). Every 401 has the same body.
  */
 public class WebhookService {
-
-    static final Duration RELOAD_AFTER = Duration.ofSeconds(1);
 
     private final WebhookSecretCache cache;
     private final TriggerFiring firing;
@@ -51,17 +51,18 @@ public class WebhookService {
 
     public ResponseEntity<Object> handle(UUID id, String timestamp, List<byte[]> signatures, byte[] body,
             String contentType, String client) {
-        // 6. Trigger and secret from the cache.
+        // 6. Trigger and secret from the cache; a mismatch reloads the entry once (coalesced with a reload another
+        // request already made), so a secret rotated a moment ago on another replica is never refused.
         byte[] signed = signedBytes(timestamp, body);
         WebhookSecretCache.Entry entry = cache.get(id);
-        if (!matches(entry, signed, signatures) && cache.age(entry) > RELOAD_AFTER.toNanos()) {
-            entry = cache.reload(id);
+        if (!matches(entry, signed, signatures)) {
+            entry = cache.reloadNewerThan(id, entry);
         }
         if (!matches(entry, signed, signatures)) {
             boolean keyMismatch = entry.webhook() && entry.current() == null;
             return reject(id, client, keyMismatch ? WebhookResult.KEY_MISMATCH : WebhookResult.UNAUTHORIZED);
         }
-        // 7. Body.
+        // 7. Body: zero bytes is JSON null; anything else must be one JSON document.
         JsonNode parsed;
         if (body.length == 0) {
             parsed = NullNode.getInstance();
@@ -73,13 +74,13 @@ public class WebhookService {
             try {
                 parsed = mapper.reader().with(DeserializationFeature.FAIL_ON_TRAILING_TOKENS).readTree(body);
             } catch (IOException e) {
+                parsed = null;
+            }
+            if (parsed == null || parsed.isMissingNode()) {
                 return problem(id, client, WebhookResult.BAD_REQUEST, HttpStatus.BAD_REQUEST, "Bad request",
                         "body is not valid JSON", Map.of());
             }
-            if (parsed == null || parsed.isMissingNode()) {
-                parsed = NullNode.getInstance();
-            }
-            if (!NulCharacters.find(parsed, "body").isEmpty()) {
+            if (NulCharacters.contains(parsed)) {
                 return problem(id, client, WebhookResult.BAD_REQUEST, HttpStatus.BAD_REQUEST, "Bad request",
                         "body contains the character U+0000, which cannot be stored", Map.of());
             }
@@ -88,7 +89,13 @@ public class WebhookService {
         Delivery delivery = new Delivery(timestamp, signatures, body, parsed, Delivery.dedupeKey(timestamp, body));
         WebhookAnswer answer;
         try {
-            answer = firing.webhook(id, delivery);
+            try {
+                answer = firing.webhook(id, delivery);
+            } catch (DuplicateKeyException e) {
+                // A concurrent copy of this delivery committed first (only possible without the row lock): the
+                // unique receipt rolled this one back, run included; answer with the committed receipt.
+                answer = firing.webhook(id, delivery);
+            }
         } catch (TriggerFiring.TriggerBusyException e) {
             return problem(id, client, WebhookResult.BUSY, HttpStatus.SERVICE_UNAVAILABLE, "Service unavailable",
                     e.getMessage(), Map.of(HttpHeaders.RETRY_AFTER, "1"));
@@ -116,22 +123,28 @@ public class WebhookService {
         return new Delivery(timestamp, List.of(), body, null, null).signedBytes();
     }
 
+    /**
+     * A readable current secret is required (an unreadable one is a key mismatch even when the previous one still
+     * decrypts); the previous one counts only within its grace by this replica's clock. Every candidate is compared,
+     * so the time taken does not tell which one matched.
+     */
     private static boolean matches(WebhookSecretCache.Entry entry, byte[] signed, List<byte[]> signatures) {
-        if (!entry.webhook()) {
+        if (!entry.webhook() || entry.current() == null) {
             return false;
         }
-        for (byte[] secret : new byte[][] {entry.current(), entry.previous()}) {
+        byte[] previous = entry.previous() != null && entry.previousUntil() != null
+                && entry.previousUntil().isAfter(Instant.now()) ? entry.previous() : null;
+        boolean match = false;
+        for (byte[] secret : new byte[][] {entry.current(), previous}) {
             if (secret == null) {
                 continue;
             }
             byte[] expected = SecretBox.hmac(secret, signed);
             for (byte[] signature : signatures) {
-                if (MessageDigest.isEqual(expected, signature)) {
-                    return true;
-                }
+                match |= MessageDigest.isEqual(expected, signature);
             }
         }
-        return false;
+        return match;
     }
 
     static boolean isJson(String contentType) {
