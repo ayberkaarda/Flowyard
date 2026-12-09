@@ -38,20 +38,34 @@ public class HistoryConfig {
         return lineage;
     }
 
-    /** The sequencer holds one dedicated connection outside the pool (application_name flowyard-history). */
+    /**
+     * The sequencer holds one dedicated connection outside the pool (application_name flowyard-history), opened with the
+     * pool's URL, credentials and driver properties (ssl, options, ...), with a session statement timeout for the
+     * mark, ripeness and discovery statements (units set their own).
+     */
     @Bean
-    HistorySequencer historySequencer(JdbcConnectionDetails database, HistoryProperties properties,
-            HistoryMetrics metrics, HistoryLineage lineage) {
+    HistorySequencer historySequencer(JdbcConnectionDetails database, DataSource dataSource,
+            HistoryProperties properties, HistoryMetrics metrics, HistoryLineage lineage) {
         return new HistorySequencer(() -> {
             Properties props = new Properties();
-            props.setProperty("user", database.getUsername());
+            if (dataSource instanceof com.zaxxer.hikari.HikariDataSource hikari) {
+                props.putAll(hikari.getDataSourceProperties());
+            }
+            if (database.getUsername() != null) {
+                props.setProperty("user", database.getUsername());
+            }
             if (database.getPassword() != null) {
                 props.setProperty("password", database.getPassword());
             }
             props.setProperty("ApplicationName", HistorySequencer.APPLICATION_NAME);
+            props.setProperty("tcpKeepAlive", "true");
             props.setProperty("connectTimeout", "10");
             props.setProperty("socketTimeout", "60");
-            return DriverManager.getConnection(database.getJdbcUrl(), props);
+            java.sql.Connection c = DriverManager.getConnection(database.getJdbcUrl(), props);
+            try (java.sql.Statement st = c.createStatement()) {
+                st.execute("SET statement_timeout = '30s'");
+            }
+            return c;
         }, properties, metrics);
     }
 
