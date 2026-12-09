@@ -11,7 +11,7 @@
   "liveNow": false,
   "refresh": "5s",
   "schemaVersion": 39,
-  "version": 1,
+  "version": 2,
   "time": {
     "from": "now-15m",
     "to": "now"
@@ -140,7 +140,7 @@
       "type": "stat",
       "id": 1,
       "title": "Tasks running",
-      "description": "Tasks currently leased by a worker (state RUNNING), from the API's state gauge.",
+      "description": "Tasks currently leased by a worker (state RUNNING), from the API's state gauge. Exported by the control-plane leader only; max by (state), so two replicas overlapping during a failover cannot double a value.",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -158,7 +158,7 @@
             "uid": "prometheus"
           },
           "refId": "A",
-          "expr": "sum(flowyard_tasks{state=\"RUNNING\"})",
+          "expr": "max by (state) (flowyard_tasks{state=\"RUNNING\"})",
           "legendFormat": "Tasks running",
           "range": true,
           "instant": false,
@@ -207,7 +207,7 @@
       "type": "stat",
       "id": 2,
       "title": "Ready backlog",
-      "description": "Tasks waiting for a free worker slot (state READY). A backlog that keeps growing means the workers cannot keep up.",
+      "description": "Tasks waiting for a free worker slot (state READY). A backlog that keeps growing means the workers cannot keep up. Exported by the control-plane leader only; max by (state), so two replicas overlapping during a failover cannot double a value.",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -225,7 +225,7 @@
             "uid": "prometheus"
           },
           "refId": "A",
-          "expr": "sum(flowyard_tasks{state=\"READY\"})",
+          "expr": "max by (state) (flowyard_tasks{state=\"READY\"})",
           "legendFormat": "Ready backlog",
           "range": true,
           "instant": false,
@@ -586,7 +586,7 @@
       "type": "timeseries",
       "id": 8,
       "title": "Queue depth by state",
-      "description": "Non-terminal tasks by state, stacked. RUNNING is bounded by the worker slots; READY is the backlog; FAILED_RETRYABLE waits for its backoff; PENDING waits for upstream tasks.",
+      "description": "Non-terminal tasks by state, stacked. RUNNING is bounded by the worker slots; READY is the backlog; FAILED_RETRYABLE waits for its backoff; PENDING waits for upstream tasks. Exported by the control-plane leader only; max by (state), so two replicas overlapping during a failover cannot double a value.",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -604,7 +604,7 @@
             "uid": "prometheus"
           },
           "refId": "A",
-          "expr": "sum(flowyard_tasks{state=\"RUNNING\"})",
+          "expr": "max by (state) (flowyard_tasks{state=\"RUNNING\"})",
           "legendFormat": "RUNNING",
           "range": true,
           "instant": false,
@@ -616,7 +616,7 @@
             "uid": "prometheus"
           },
           "refId": "B",
-          "expr": "sum(flowyard_tasks{state=\"READY\"})",
+          "expr": "max by (state) (flowyard_tasks{state=\"READY\"})",
           "legendFormat": "READY",
           "range": true,
           "instant": false,
@@ -628,7 +628,7 @@
             "uid": "prometheus"
           },
           "refId": "C",
-          "expr": "sum(flowyard_tasks{state=\"FAILED_RETRYABLE\"})",
+          "expr": "max by (state) (flowyard_tasks{state=\"FAILED_RETRYABLE\"})",
           "legendFormat": "FAILED_RETRYABLE",
           "range": true,
           "instant": false,
@@ -640,7 +640,7 @@
             "uid": "prometheus"
           },
           "refId": "D",
-          "expr": "sum(flowyard_tasks{state=\"PENDING\"})",
+          "expr": "max by (state) (flowyard_tasks{state=\"PENDING\"})",
           "legendFormat": "PENDING",
           "range": true,
           "instant": false,
@@ -2266,7 +2266,7 @@
       "type": "bargauge",
       "id": 20,
       "title": "Tasks by state",
-      "description": "Current number of tasks in each state, terminal states included (all runs kept in the database).",
+      "description": "Current number of tasks in each state, terminal states included (all runs kept in the database). Exported by the control-plane leader only; max by (state), so two replicas overlapping during a failover cannot double a value.",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -2284,7 +2284,7 @@
             "uid": "prometheus"
           },
           "refId": "A",
-          "expr": "sum by (state) (flowyard_tasks)",
+          "expr": "max by (state) (flowyard_tasks)",
           "legendFormat": "{{state}}",
           "range": false,
           "instant": true,
@@ -2490,7 +2490,7 @@
       "type": "bargauge",
       "id": 21,
       "title": "Runs by state",
-      "description": "Current number of workflow runs in each state.",
+      "description": "Current number of workflow runs in each state. Exported by the control-plane leader only; max by (state), so two replicas overlapping during a failover cannot double a value.",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -2508,7 +2508,7 @@
             "uid": "prometheus"
           },
           "refId": "A",
-          "expr": "sum by (state) (flowyard_runs)",
+          "expr": "max by (state) (flowyard_runs)",
           "legendFormat": "{{state}}",
           "range": false,
           "instant": true,
@@ -2664,6 +2664,347 @@
     },
     {
       "type": "row",
+      "id": 24,
+      "title": "Control plane",
+      "collapsed": false,
+      "panels": [],
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 46
+      }
+    },
+    {
+      "type": "state-timeline",
+      "id": 25,
+      "title": "Leader by replica",
+      "description": "flowyard_leader per API replica: 1 while its leadership term is current. Exactly one replica should be leader at any time; a gap is an election, an overlap is bounded by demote-after (ADR 0007).",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 10,
+        "x": 0,
+        "y": 47
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "refId": "A",
+          "expr": "max by (instance_id) (flowyard_leader)",
+          "legendFormat": "{{instance_id}}",
+          "range": true,
+          "instant": false,
+          "editorMode": "code"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "thresholds"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "#8E8E8E",
+                "value": null
+              },
+              {
+                "color": "#3FB97A",
+                "value": 1
+              }
+            ]
+          },
+          "mappings": [
+            {
+              "type": "value",
+              "options": {
+                "0": {
+                  "text": "standby",
+                  "index": 0
+                },
+                "1": {
+                  "text": "leader",
+                  "index": 1
+                }
+              }
+            }
+          ],
+          "custom": {
+            "fillOpacity": 80,
+            "lineWidth": 0
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "mergeValues": true,
+        "showValue": "never",
+        "alignValue": "left",
+        "rowHeight": 0.8,
+        "legend": {
+          "showLegend": false,
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "single",
+          "sort": "none"
+        }
+      }
+    },
+    {
+      "type": "stat",
+      "id": 26,
+      "title": "Leaders",
+      "description": "sum(flowyard_leader): 1 in a healthy cluster. 0 while an election is under way, 2 only for the seconds an old leader needs to notice it was replaced. Alert suggestion: != 1 for 30 s.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 4,
+        "x": 10,
+        "y": 47
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "refId": "A",
+          "expr": "sum(flowyard_leader)",
+          "legendFormat": "Leaders",
+          "range": true,
+          "instant": false,
+          "editorMode": "code"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "#F2706B",
+                "value": null
+              },
+              {
+                "color": "#3FB97A",
+                "value": 1
+              },
+              {
+                "color": "#F2706B",
+                "value": 2
+              }
+            ]
+          },
+          "color": {
+            "mode": "thresholds"
+          },
+          "noValue": "0",
+          "mappings": [],
+          "decimals": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "orientation": "auto",
+        "textMode": "value",
+        "colorMode": "value",
+        "graphMode": "area",
+        "justifyMode": "center",
+        "wideLayout": true,
+        "showPercentChange": false
+      }
+    },
+    {
+      "type": "stat",
+      "id": 27,
+      "title": "Handovers (1 h)",
+      "description": "Leadership terms started in the last hour, summed over the replicas: every failover, restart and redeploy adds one.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 4,
+        "x": 14,
+        "y": 47
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "refId": "A",
+          "expr": "sum(increase(flowyard_leader_acquisitions_total[1h]))",
+          "legendFormat": "Handovers",
+          "range": true,
+          "instant": false,
+          "editorMode": "code"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "#3FB97A",
+                "value": null
+              },
+              {
+                "color": "#E5B45A",
+                "value": 3
+              }
+            ]
+          },
+          "color": {
+            "mode": "thresholds"
+          },
+          "noValue": "0",
+          "mappings": [],
+          "decimals": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "orientation": "auto",
+        "textMode": "value",
+        "colorMode": "value",
+        "graphMode": "area",
+        "justifyMode": "center",
+        "wideLayout": true,
+        "showPercentChange": false
+      }
+    },
+    {
+      "type": "timeseries",
+      "id": 28,
+      "title": "Seconds since the last leader pass",
+      "description": "time() - max by (loop) of the last finished pass of each leader-only loop (reaper, sweep, outbox-cleaner, gauges). Its peak during a failover is the time nobody did the work.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 6,
+        "x": 18,
+        "y": 47
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "refId": "A",
+          "expr": "time() - max by (loop) (flowyard_leader_loop_last_pass_timestamp_seconds)",
+          "legendFormat": "{{loop}}",
+          "range": true,
+          "instant": false,
+          "editorMode": "code"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "custom": {
+            "drawStyle": "line",
+            "lineInterpolation": "smooth",
+            "lineWidth": 2,
+            "fillOpacity": 10,
+            "gradientMode": "opacity",
+            "showPoints": "never",
+            "pointSize": 4,
+            "spanNulls": 30000,
+            "axisBorderShow": false,
+            "axisPlacement": "auto",
+            "axisLabel": "",
+            "axisCenteredZero": false,
+            "axisColorMode": "text",
+            "axisSoftMin": 0,
+            "barAlignment": 0,
+            "insertNulls": false,
+            "stacking": {
+              "mode": "none",
+              "group": "A"
+            },
+            "scaleDistribution": {
+              "type": "linear"
+            },
+            "thresholdsStyle": {
+              "mode": "off"
+            },
+            "hideFrom": {
+              "legend": false,
+              "tooltip": false,
+              "viz": false
+            }
+          },
+          "color": {
+            "mode": "palette-classic"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "#3FB97A",
+                "value": null
+              }
+            ]
+          },
+          "mappings": []
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "showLegend": true,
+          "calcs": [
+            "lastNotNull",
+            "max"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "type": "row",
       "id": 22,
       "title": "Traces",
       "collapsed": false,
@@ -2672,7 +3013,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 46
+        "y": 55
       }
     },
     {
@@ -2688,7 +3029,7 @@
         "h": 9,
         "w": 24,
         "x": 0,
-        "y": 47
+        "y": 56
       },
       "targets": [
         {
