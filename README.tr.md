@@ -13,7 +13,7 @@
 
 </div>
 
-> **Yayın öncesi.** Faz 0-5 tamamlandı: döngü tespitli, sürümlenen iş akışı tanımları, çalıştırmalar, SKIP LOCKED ile görev alma döngüsü, fencing'li tamamlama ve alt görevlerin terfisi, heartbeat ile yenilenen lease'ler, lease reaper, full-jitter backoff ile yeniden denemeler, yeniden kuyruğa alınabilen dead-letter kuyruğu, canlı olay akışı ve React dashboard; operatör token'ı ile kimlik doğrulama ve çalıştırma iptali; Faz 5'te de Prometheus metrikleri, OpenTelemetry trace'leri, bir Grafana dashboard'u, bir benchmark ve run kilidi olmadan görev tamamlama. Hepsi entegrasyon, container ve tarayıcı üzerinden uçtan uca testlerle kapsanıyor. Ardından ADR-0005'teki olay outbox'ı satır başına `NOTIFY`'ın yerini aldı. Dört isteğe bağlı modül de tamamlandı: dinamik fan-out/fan-in (M3), yüksek erişilebilir kontrol düzlemi (M6), kaos eylemleri (M7) ve claim planı görünümü (M9); bkz. [Modüller](#modüller). M1, M2, M4, M5 ve M8 planlanıyor. Ayrıntılar için [Proje durumu](#proje-durumu).
+> **Yayın öncesi.** Faz 0-5 tamamlandı: döngü tespitli, sürümlenen iş akışı tanımları, çalıştırmalar, SKIP LOCKED ile görev alma döngüsü, fencing'li tamamlama ve alt görevlerin terfisi, heartbeat ile yenilenen lease'ler, lease reaper, full-jitter backoff ile yeniden denemeler, yeniden kuyruğa alınabilen dead-letter kuyruğu, canlı olay akışı ve React dashboard; operatör token'ı ile kimlik doğrulama ve çalıştırma iptali; Faz 5'te de Prometheus metrikleri, OpenTelemetry trace'leri, bir Grafana dashboard'u, bir benchmark ve run kilidi olmadan görev tamamlama. Hepsi entegrasyon, container ve tarayıcı üzerinden uçtan uca testlerle kapsanıyor. Ardından ADR-0005'teki olay outbox'ı satır başına `NOTIFY`'ın yerini aldı. Beş isteğe bağlı modül de tamamlandı: cron ve webhook tetikleyicileri (M2), dinamik fan-out/fan-in (M3), yüksek erişilebilir kontrol düzlemi (M6), kaos eylemleri (M7) ve claim planı görünümü (M9); bkz. [Modüller](#modüller). M1, M4, M5 ve M8 planlanıyor. Ayrıntılar için [Proje durumu](#proje-durumu).
 
 **Göz atmaya değer:**
 
@@ -185,6 +185,22 @@ Tasarım aşamasından: her görev durumu için renk token'ları, tipografi (IBM
 ## Modüller
 
 Çekirdek motorun üzerine kurulan isteğe bağlı modüller. Her birinin kendi karar kaydı ya da belgesi var ve hiçbiri çekirdeğin garantilerini değiştirmiyor.
+
+### Tetikleyiciler (M2)
+
+Tetikleyici, bir operatörün çalıştırma uç noktasını çağırmasına gerek kalmadan çalıştırma başlatır: bir iş akışına (en son sürüme ya da sabitlenmiş bir sürüme) statik çalıştırma `params` değerleriyle bağlanan bir cron zamanlaması ya da imzalı bir webhook. Zamanlamaları lider kopya, ayarlanan IANA saat diliminde tetikler; kaçırılan çalıştırmalar için bir politika (`SKIP`, varsayılan olarak `RUN_ONCE` ya da yakalama sınırına kadar `RUN_ALL`) ve yaz saati geçişlerindeki boşluklar ile tekrarlar için sabit bir kural vardır. Webhook, operatör token'ı yerine kendi HMAC-SHA256 sırrıyla `POST /hooks/{triggerId}` üzerinden çağrılır; böylece gönderen sistem hiçbir zaman her şeyi yapabilen bir kimlik bilgisi tutmaz. Sır yalnızca bir kez gösterilir, şifreli saklanır ve 24 saatlik bir geçiş süresiyle yenilenir. Her tetikleme tetikleyici satırını kilitler ve benzersiz bir anahtarla güvenceye alınır; bu yüzden bir zamanlama dilimi ya da bir teslimat, lider değişse ya da istek yeniden denense bile en fazla bir çalıştırma başlatır.
+
+Deneyin: cron tetikleyicileri varsayılan yığında çalışır. Webhook'lar yalnızca sırlarını şifreleyen bir anahtarla kullanılabilir; bu anahtar her API kopyasında aynı olmalıdır:
+
+```sh
+FLOWYARD_TRIGGERS_SECRET_KEY=$(openssl rand -base64 32) docker compose up -d --build --wait
+```
+
+Dashboard'da *Triggers* sayfasını açın, *New trigger*'a basın ve bir cron ya da webhook tetikleyicisi oluşturun; bir webhook'un `openssl` ya da Node.js ile nasıl çağrılacağı [Sign a webhook request](docs/triggers.md#sign-a-webhook-request) bölümünde anlatılıyor.
+
+![Triggers sayfası: üçü etkin, biri duraklatılmış dört tetikleyici; UTC, Europe/Istanbul ve Europe/Berlin saat dilimlerinde sonraki tetiklenme zamanlarıyla cron zamanlamaları, dakikada en fazla 60 istekle sınırlı bir webhook tetikleyicisi ve her birinin son tetiklenmesi ile başlattığı çalıştırmanın bağlantısı](docs/images/app/14-triggers.png)
+
+Cron sözdizimi, kaçırılan çalıştırmalar, saat dilimleri, imzalama, sır yenileme, sınırlar ve durum kodları: [docs/triggers.md](docs/triggers.md). Tam bir kez tetikleme, zamanlamanın liderde yürütülmesi ve webhook güvenlik modeli: [ADR-0008](docs/adr/0008-triggers.md).
 
 ### Dinamik fan-out ve fan-in (M3)
 
@@ -403,12 +419,12 @@ Yığının tamamı için bir güvenlik incelemesi yapıldı ve bulguları düze
 
 | Modül | Kapsam | Durum |
 |---|---|---|
+| M2 | Tetikleyiciler: çalıştırma başlatan, kaçırılan çalıştırma politikalı cron zamanlamaları ve imzalı webhook'lar; her zamanlama dilimi ya da teslimat için en fazla bir çalıştırma (ADR-0008, [docs/triggers.md](docs/triggers.md)) | Tamamlandı |
 | M3 | Dinamik fan-out/fan-in: bir görevin çıktısından, onun başarı transaction'ı içinde oluşturulan alt görevler, fan-in verisi alan join'ler, grafiğin canlı büyümesi (ADR-0006) | Tamamlandı |
 | M6 | Yüksek erişilebilir kontrol düzlemi: birden çok API kopyası, PostgreSQL advisory lock ile lider seçimi, kopyalar arasında paylaşılan akış biletleri, failover demosu (ADR-0007) | Tamamlandı |
 | M7 | Kaos eylemleri: dashboard'dan bir worker'ı öldürmek ya da veritabanını durdurmak, kurtarma zaman çizelgesi ([docs/chaos.md](docs/chaos.md)) | Tamamlandı |
 | M9 | Claim planı görünümü: Internals sayfasında claim sorgusunun `EXPLAIN ANALYZE` çıktısı | Tamamlandı |
 | M1 | Kod olarak iş akışı: iş akışlarını JSON yerine kodla tanımlamak için bir DSL ya da SDK | Planlandı |
-| M2 | Tetikleyiciler: çalıştırma başlatan cron zamanlamaları ve webhook'lar | Planlandı |
 | M4 | Çalıştırma tekrarı ve zamanda yolculuk: bitmiş bir çalıştırmanın geçmişinde adım adım gezinmek | Planlandı |
 | M5 | Worker havuzunu paylaşan iş akışları ya da kiracılar arasında adil zamanlama | Planlandı |
 | M8 | Çok dilli worker: Java dışındaki dillerde yazılmış görev handler'ları | Planlandı |
@@ -455,8 +471,9 @@ Belgeler İngilizcedir.
 | [docs/execution-model.md](docs/execution-model.md) | Claim, heartbeat'ler, deneme zaman aşımı, fencing, tamamlama ve terfi, yeniden deneme politikası, lease reaper, dead-letter kuyruğu, iptal, güvenlik taraması, kapanış, ayarlar, testler |
 | [docs/observability.md](docs/observability.md) | `observability` profili, yönetim portları, bütün metrikler, örnek PromQL sorguları, trace yapısı, tracing'i açıp kapatma |
 | [docs/benchmarks.md](docs/benchmarks.md) | İş hacmi, claim gecikmesi ve kurtarma rakamları, ADR-0004 öncesi ve sonrası, yöntem, iş hacminin worker sayısıyla neden artmadığı, çekinceler |
-| [docs/adr/](docs/adr/) | Mimari karar kayıtları: [0001](docs/adr/0001-postgres-skip-locked-queue.md) görev kuyruğu olarak PostgreSQL SKIP LOCKED, [0002](docs/adr/0002-lease-fencing-tokens.md) lease'ler, heartbeat'ler ve fencing token'lar, [0003](docs/adr/0003-sse-over-websockets.md) canlı dashboard için Server-Sent Events, [0004](docs/adr/0004-completion-without-run-lock.md) run kilidi olmadan görev tamamlama, [0005](docs/adr/0005-event-delivery-without-per-row-notify.md) satır başına `NOTIFY` olmadan olay teslimi, [0006](docs/adr/0006-dynamic-fan-out.md) dinamik fan-out ve fan-in, [0007](docs/adr/0007-highly-available-control-plane.md) yüksek erişilebilir kontrol düzlemi |
+| [docs/adr/](docs/adr/) | Mimari karar kayıtları: [0001](docs/adr/0001-postgres-skip-locked-queue.md) görev kuyruğu olarak PostgreSQL SKIP LOCKED, [0002](docs/adr/0002-lease-fencing-tokens.md) lease'ler, heartbeat'ler ve fencing token'lar, [0003](docs/adr/0003-sse-over-websockets.md) canlı dashboard için Server-Sent Events, [0004](docs/adr/0004-completion-without-run-lock.md) run kilidi olmadan görev tamamlama, [0005](docs/adr/0005-event-delivery-without-per-row-notify.md) satır başına `NOTIFY` olmadan olay teslimi, [0006](docs/adr/0006-dynamic-fan-out.md) dinamik fan-out ve fan-in, [0007](docs/adr/0007-highly-available-control-plane.md) yüksek erişilebilir kontrol düzlemi, [0008](docs/adr/0008-triggers.md) cron ve webhook tetikleyicileri |
 | [docs/chaos.md](docs/chaos.md) | Kaos eylemleri: açma, worker öldürme ve veritabanını durdurma, olaylar ve zaman çizelgesi, kötüye kullanıma karşı önlemler, ayarlar, testler |
+| [docs/triggers.md](docs/triggers.md) | Cron ve webhook tetikleyicileri: cron sözdizimi, kaçırılan çalıştırma politikaları, saat dilimleri ve yaz saati, webhook eşlemeleri ve imzalama, sır ve şifreleme anahtarı yenileme, sınırlar, durum kodları |
 
 ## Katkı
 

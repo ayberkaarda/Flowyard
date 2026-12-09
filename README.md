@@ -13,7 +13,7 @@ English | [Türkçe](README.tr.md)
 
 </div>
 
-> **Pre-release.** Phases 0 to 5 are done: versioned workflow definitions with cycle detection, runs, the SKIP LOCKED claim loop, fenced completion and child promotion, heartbeated leases, the lease reaper, retries with full-jitter backoff, the dead-letter queue with requeue, the live event stream and the React dashboard, operator-token authentication and run cancellation, and in Phase 5 Prometheus metrics, OpenTelemetry traces, a Grafana dashboard, a benchmark and task completion without the run lock, all covered by integration, container and browser end-to-end tests. The event outbox of ADR-0005 has since replaced per-row `NOTIFY`. Four optional modules are done as well: dynamic fan-out/fan-in (M3), a highly available control plane (M6), chaos actions (M7) and the claim plan view (M9); see [Modules](#modules). M1, M2, M4, M5 and M8 are planned. See [Project status](#project-status).
+> **Pre-release.** Phases 0 to 5 are done: versioned workflow definitions with cycle detection, runs, the SKIP LOCKED claim loop, fenced completion and child promotion, heartbeated leases, the lease reaper, retries with full-jitter backoff, the dead-letter queue with requeue, the live event stream and the React dashboard, operator-token authentication and run cancellation, and in Phase 5 Prometheus metrics, OpenTelemetry traces, a Grafana dashboard, a benchmark and task completion without the run lock, all covered by integration, container and browser end-to-end tests. The event outbox of ADR-0005 has since replaced per-row `NOTIFY`. Five optional modules are done as well: cron and webhook triggers (M2), dynamic fan-out/fan-in (M3), a highly available control plane (M6), chaos actions (M7) and the claim plan view (M9); see [Modules](#modules). M1, M4, M5 and M8 are planned. See [Project status](#project-status).
 
 **Worth a look:**
 
@@ -185,6 +185,22 @@ Colour tokens for every task state, typography (IBM Plex Sans and Mono) and the 
 ## Modules
 
 Optional modules built on top of the core engine. Each one has its own decision record or document, and none of them changes the guarantees of the core.
+
+### Triggers (M2)
+
+A trigger starts a run without an operator calling the run endpoint: a cron schedule or a signed webhook, pointed at a workflow (the latest version or a pinned one) with static run `params`. Schedules are fired by the leader replica in the configured IANA time zone, with a missed-run policy (`SKIP`, `RUN_ONCE` by default, or `RUN_ALL` up to a catch-up limit) and a fixed rule for daylight-saving gaps and repeats. A webhook is called at `POST /hooks/{triggerId}` with its own HMAC-SHA256 secret instead of the operator token, so the sending system never holds a credential that can do everything; the secret is shown once, encrypted at rest and rotated with a 24-hour grace period. Every firing locks the trigger row and is backed by a unique key, so a schedule slot or a delivery starts at most one run, even across a leader handover or a retried request.
+
+Try it: cron triggers work on the default stack. Webhooks are available only with a wrapping key for their secrets, the same on every API replica:
+
+```sh
+FLOWYARD_TRIGGERS_SECRET_KEY=$(openssl rand -base64 32) docker compose up -d --build --wait
+```
+
+Open *Triggers* in the dashboard, press *New trigger* and create a cron or a webhook trigger; [Sign a webhook request](docs/triggers.md#sign-a-webhook-request) shows how to call a webhook with `openssl` or Node.js.
+
+![Triggers page: four triggers, three enabled and one paused, cron schedules in UTC, Europe/Istanbul and Europe/Berlin with their next fire times, a webhook trigger limited to 60 requests per minute, and the last firing of each with a link to the run it started](docs/images/app/14-triggers.png)
+
+Cron syntax, missed runs, time zones, signing, secret rotation, limits and status codes: [docs/triggers.md](docs/triggers.md). Exactly-once firing, scheduling on the leader and the webhook security model: [ADR-0008](docs/adr/0008-triggers.md).
 
 ### Dynamic fan-out and fan-in (M3)
 
@@ -403,12 +419,12 @@ Optional modules ([Modules](#modules)):
 
 | Module | Scope | Status |
 |---|---|---|
+| M2 | Triggers: cron schedules with a missed-run policy and signed webhooks that start runs, at most one run per schedule slot or delivery (ADR-0008, [docs/triggers.md](docs/triggers.md)) | Done |
 | M3 | Dynamic fan-out/fan-in: children created from a task's output in its success transaction, joins with fan-in data, live graph growth (ADR-0006) | Done |
 | M6 | Highly available control plane: several API replicas, leader election through a PostgreSQL advisory lock, shared stream tickets, failover demo (ADR-0007) | Done |
 | M7 | Chaos actions: kill a worker or stall the database from the dashboard, recovery timeline ([docs/chaos.md](docs/chaos.md)) | Done |
 | M9 | Claim plan view: `EXPLAIN ANALYZE` of the claim query on the Internals page | Done |
 | M1 | Workflow-as-code: a DSL or SDK to define workflows in code instead of JSON | Planned |
-| M2 | Triggers: cron schedules and webhooks that start runs | Planned |
 | M4 | Run replay and time travel: step through a finished run's history | Planned |
 | M5 | Fair scheduling between workflows or tenants sharing the worker pool | Planned |
 | M8 | Polyglot worker: task handlers written in languages other than Java | Planned |
@@ -453,8 +469,9 @@ Flowyard/
 | [docs/execution-model.md](docs/execution-model.md) | Claim, heartbeats, attempt timeout, fencing, completion and promotion, retry policy, lease reaper, dead-letter queue, cancel, safety sweep, shutdown, settings, tests |
 | [docs/observability.md](docs/observability.md) | The `observability` profile, management ports, every metric, example PromQL queries, trace layout, switching tracing on and off |
 | [docs/benchmarks.md](docs/benchmarks.md) | Throughput, claim latency and recovery numbers, before and after ADR-0004, method, why throughput does not grow with workers, caveats |
-| [docs/adr/](docs/adr/) | Architecture decision records: [0001](docs/adr/0001-postgres-skip-locked-queue.md) PostgreSQL SKIP LOCKED as the task queue, [0002](docs/adr/0002-lease-fencing-tokens.md) leases, heartbeats and fencing tokens, [0003](docs/adr/0003-sse-over-websockets.md) Server-Sent Events for the live dashboard, [0004](docs/adr/0004-completion-without-run-lock.md) task completion without the run lock, [0005](docs/adr/0005-event-delivery-without-per-row-notify.md) event delivery without per-row `NOTIFY`, [0006](docs/adr/0006-dynamic-fan-out.md) dynamic fan-out and fan-in, [0007](docs/adr/0007-highly-available-control-plane.md) highly available control plane |
+| [docs/adr/](docs/adr/) | Architecture decision records: [0001](docs/adr/0001-postgres-skip-locked-queue.md) PostgreSQL SKIP LOCKED as the task queue, [0002](docs/adr/0002-lease-fencing-tokens.md) leases, heartbeats and fencing tokens, [0003](docs/adr/0003-sse-over-websockets.md) Server-Sent Events for the live dashboard, [0004](docs/adr/0004-completion-without-run-lock.md) task completion without the run lock, [0005](docs/adr/0005-event-delivery-without-per-row-notify.md) event delivery without per-row `NOTIFY`, [0006](docs/adr/0006-dynamic-fan-out.md) dynamic fan-out and fan-in, [0007](docs/adr/0007-highly-available-control-plane.md) highly available control plane, [0008](docs/adr/0008-triggers.md) cron and webhook triggers |
 | [docs/chaos.md](docs/chaos.md) | Chaos actions: turning them on, worker kill and database stall, events and timeline, abuse resistance, settings, tests |
+| [docs/triggers.md](docs/triggers.md) | Cron and webhook triggers: cron syntax, missed-run policies, time zones and daylight saving, webhook mappings and signing, secret and wrapping-key rotation, limits, status codes |
 
 ## Contributing
 
