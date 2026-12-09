@@ -46,6 +46,16 @@ const SECRET_SHAPE = /^fys_[A-Za-z0-9_-]{43}$/;
 test.use({ trace: 'off', screenshot: 'off', video: 'off' });
 
 test.describe('webhook triggers', () => {
+  // Without operator auth and FLOWYARD_TRIGGERS_SECRET_KEY the stack has webhooks off: say so at once.
+  test.beforeAll(async ({ request }) => {
+    const answer = await request.get('/api/triggers', { headers: auth });
+    expect(answer.status(), 'GET /api/triggers').toBe(200);
+    const { webhooksAvailable } = (await answer.json()) as { webhooksAvailable?: boolean };
+    expect(
+      webhooksAvailable,
+      'webhooks are off on this stack: start it with FLOWYARD_TRIGGERS_SECRET_KEY set (32 random bytes, base64) and operator auth enforced',
+    ).toBe(true);
+  });
 
   test('a webhook made in the form fires once per signed request and its run succeeds live', async ({ page, request }) => {
     const workflow = `hooked-${suffix()}`;
