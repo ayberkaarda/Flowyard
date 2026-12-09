@@ -1178,4 +1178,8 @@ Backend:
   before, both whole within the transaction). `flowyard_notify_task` is V9's again (events only). The inbox has two
   writers: `flowyard_history_append` and this trigger function. `HistoryBulkEquivalenceIT` checks that a bulk
   promotion, cancel and requeue record the same history as the row trigger did.
+- The task-state trigger function runs with `enable_nestloop = off`: its plan of the transition-table join is cached
+  per session, and a plan made for a single-row statement (a nested loop) made bulk statements quadratic (requeue
+  of 10,000 rows: 6 s). With the hash join the rare probes measured 105 % (wide promotion), 124 % (cancel) and 117 %
+  (requeue) of main.
 
