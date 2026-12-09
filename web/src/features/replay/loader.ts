@@ -264,7 +264,7 @@ export class ReplayLoader {
     }
     if (page.gap) {
       // Retention deleted entries the cursor had not passed: never fold across it.
-      this.set({ meta, view: 'list', gap: s.view === 'replay', list: page.entries });
+      this.set({ meta, view: 'list', gap: s.view === 'replay' || s.timeline.entryCount > 0, list: page.entries });
       return page.hasMore;
     }
     let windowed = s.windowed;
