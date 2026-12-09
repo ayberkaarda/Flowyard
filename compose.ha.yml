@@ -10,7 +10,9 @@
 # (scripts/failover-demo.sh). Every replica must use the same operator token (it derives the stream ticket key), the
 # same FLOWYARD_TRIGGERS_SECRET_KEY (webhook secrets) and
 # the same FLOWYARD_EVENTS_OUTBOX_CLEANUP_INTERVAL; each holds 12 database connections (pool 10, event reader,
-# leader election).
+# leader election), and the leader one more for the run history sequencer. The history cap
+# (FLOWYARD_HISTORY_MAX_ENTRIES_PER_RUN) is copied into each run when it is created, so replicas configured
+# differently never disagree about an existing run.
 services:
   api:
     ports: !reset []

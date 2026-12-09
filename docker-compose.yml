@@ -53,6 +53,11 @@ services:
       # replica needs the same key; FLOWYARD_TRIGGERS_SECRET_KEY_PREVIOUS holds the old one during a key rotation.
       FLOWYARD_TRIGGERS_SECRET_KEY: ${FLOWYARD_TRIGGERS_SECRET_KEY:-}
       FLOWYARD_TRIGGERS_SECRET_KEY_PREVIOUS: ${FLOWYARD_TRIGGERS_SECRET_KEY_PREVIOUS:-}
+      # Run history and re-run (docs/api.md#run-history): retention after a run's last entry (0 keeps it forever),
+      # entries kept per run, re-run on or off.
+      FLOWYARD_HISTORY_RETENTION: ${FLOWYARD_HISTORY_RETENTION:-30d}
+      FLOWYARD_HISTORY_MAX_ENTRIES_PER_RUN: ${FLOWYARD_HISTORY_MAX_ENTRIES_PER_RUN:-200000}
+      FLOWYARD_RERUN_ENABLED: ${FLOWYARD_RERUN_ENABLED:-true}
       <<: *telemetry
       # Prometheus scrape (GET /actuator/prometheus), no authentication: never publish this port.
       FLOWYARD_MANAGEMENT_PORT: "9464"
