@@ -196,14 +196,15 @@ class HistoryOrderIT {
 
     /** The append function evaluates the transaction's xid before it draws the id. */
     @Test
-    void theAppendFunctionTakesTheXidBeforeTheId() {
-        String body = db.jdbc.queryForObject("SELECT pg_get_functiondef('flowyard_history_append'::regproc)",
-                String.class);
-        int xid = body.indexOf("pg_current_xact_id()");
-        int id = body.indexOf("nextval(");
-        assertThat(xid).isPositive();
-        assertThat(id).isGreaterThan(xid);
-        assertThat(body.substring(xid, id)).contains(";");   // a separate statement, not an argument after nextval
+    void theInboxWritersTakeTheXidBeforeTheId() {
+        for (String function : List.of("flowyard_history_append", "flowyard_history_task_states")) {
+            String body = db.jdbc.queryForObject("SELECT pg_get_functiondef(?::regproc)", String.class, function);
+            int xid = body.indexOf("pg_current_xact_id()");
+            int id = body.indexOf("nextval(");
+            assertThat(xid).as(function).isPositive();
+            assertThat(id).as(function).isGreaterThan(xid);
+            assertThat(body.substring(xid, id)).as(function).contains(";");   // its own statement, before nextval
+        }
     }
 
     @Test
