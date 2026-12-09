@@ -37,13 +37,13 @@ public class HistoryLineage {
     /** Checks the lineage and rebases when it changed; returns true when it rebased. */
     public boolean check() {
         String cluster = jdbc.sql(CLUSTER).query(String.class).single();
-        if (cluster.equals(jdbc.sql(STORED).query(String.class).optional().orElse(null))) {
+        if (cluster.equals(jdbc.sql(STORED).query(String.class).optional().orElse(null)) && !cursorsAhead()) {
             return false;
         }
         Boolean rebased = tx.execute(status -> {
             jdbc.sql("LOCK TABLE run_history_inbox IN EXCLUSIVE MODE").update();
             String stored = jdbc.sql(STORED).query(String.class).optional().orElse(null);
-            if (cluster.equals(stored)) {
+            if (cluster.equals(stored) && !cursorsAhead()) {
                 return false;   // another replica rebased first
             }
             log.warn("Run history: database lineage {} differs from the stored one ({}); rebasing the history "
@@ -54,6 +54,19 @@ public class HistoryLineage {
             return true;
         });
         return Boolean.TRUE.equals(rebased);
+    }
+
+    /**
+     * A persisted xid cursor at or above the cluster's next xid: the cursors come from another xid counter although
+     * the identifier matches (a restore into a clone of the source cluster that is behind the dump).
+     */
+    static final String CURSORS_AHEAD = """
+            SELECT coalesce(greatest((SELECT max(staged_xid) FROM run_history_meta),
+                                     (SELECT max(target_xid) FROM run_history_meta),
+                                     (SELECT max(xid) FROM run_history_pending)) >= pg_current_xact_id(), false)""";
+
+    private boolean cursorsAhead() {
+        return Boolean.TRUE.equals(jdbc.sql(CURSORS_AHEAD).query(Boolean.class).single());
     }
 
     static final String RESET = """

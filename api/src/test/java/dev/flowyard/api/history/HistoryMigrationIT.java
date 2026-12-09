@@ -129,6 +129,21 @@ class HistoryMigrationIT {
         }
     }
 
+    /** Same identifier, but persisted xid cursors ahead of the cluster's counter (a restore into a lagging clone). */
+    @Test
+    void cursorsAheadOfTheXidCounterAreRebasedEvenWithTheSameIdentifier() {
+        try (HistoryDb db = HistoryDb.create()) {
+            HistoryLineage lineage = new HistoryLineage(db.client, db.tx, HistoryProperties.defaults());
+            assertThat(lineage.check()).isTrue();
+            UUID run = db.bareRun(1_000_000);
+            db.admin().update("UPDATE run_history_meta SET staged_xid = '900000000' WHERE run_id = ?", run);
+            assertThat(lineage.check()).isTrue();
+            assertThat(db.jdbc.queryForObject("SELECT staged_xid::text FROM run_history_meta WHERE run_id = ?",
+                    String.class, run)).isEqualTo("0");
+            assertThat(lineage.check()).isFalse();
+        }
+    }
+
     /** Only flowyard_history_append inserts into the inbox (a code convention, checked here). */
     @Test
     void noSourceFileOtherThanTheAppendFunctionInsertsIntoTheInbox() throws IOException {
