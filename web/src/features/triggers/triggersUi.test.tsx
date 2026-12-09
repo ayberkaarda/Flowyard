@@ -1,8 +1,10 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
-import { MemoryRouter, Route, Routes } from 'react-router';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { RouterProvider, createMemoryRouter } from 'react-router';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { toRunDetail } from '../../api/normalize';
+import { createDispatcher } from '../../events/dispatch';
+import { parseEvent } from '../../events/eventTypes';
 import { TriggerDetailPage } from '../../pages/TriggerDetailPage';
 import { TriggerFormPage } from '../../pages/TriggerFormPage';
 import { TriggersPage } from '../../pages/TriggersPage';
@@ -55,7 +57,8 @@ const hook = (over: Record<string, unknown> = {}) => ({
   ...over,
 });
 
-type Handler = (method: string, path: string, body: unknown) => { status: number; body?: unknown } | undefined;
+type Answer = { status: number; body?: unknown };
+type Handler = (method: string, path: string, body: unknown) => Answer | Promise<Answer> | undefined;
 
 function json(status: number, body?: unknown): Response {
   return new Response(body === undefined ? null : JSON.stringify(body), {
@@ -74,28 +77,39 @@ function stubApi(handler: Handler) {
       const method = init?.method ?? 'GET';
       const body = typeof init?.body === 'string' ? (JSON.parse(init.body) as unknown) : undefined;
       calls.push({ method, path, body });
-      const answer = handler(method, path, body) ?? { status: 404, body: { detail: `no stub for ${method} ${path}` } };
-      return Promise.resolve(json(answer.status, answer.body));
+      const fallback: Answer = { status: 404, body: { detail: `no stub for ${method} ${path}` } };
+      return Promise.resolve(handler(method, path, body) ?? fallback).then((answer) => json(answer.status, answer.body));
     }),
   );
   return calls;
 }
 
-function renderAt(path: string) {
+/** Renders the trigger screens in a data router, as the app does (main.tsx), so guards work. */
+function renderAt(path: string, before: string[] = []) {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } });
+  const router = createMemoryRouter(
+    [
+      { path: '/triggers', element: <TriggersPage /> },
+      { path: '/triggers/new', element: <TriggerFormPage /> },
+      { path: '/triggers/:triggerId', element: <TriggerDetailPage /> },
+      { path: '/triggers/:triggerId/edit', element: <TriggerFormPage /> },
+      { path: '/runs/:runId', element: <p>run page</p> },
+    ],
+    { initialEntries: [...before, path], initialIndex: before.length },
+  );
   render(
     <QueryClientProvider client={client}>
-      <MemoryRouter initialEntries={[path]}>
-        <Routes>
-          <Route path="/triggers" element={<TriggersPage />} />
-          <Route path="/triggers/new" element={<TriggerFormPage />} />
-          <Route path="/triggers/:triggerId" element={<TriggerDetailPage />} />
-          <Route path="/triggers/:triggerId/edit" element={<TriggerFormPage />} />
-        </Routes>
-      </MemoryRouter>
+      <RouterProvider router={router} />
     </QueryClientProvider>,
   );
-  return client;
+  return { client, router };
+}
+
+/** Everything TanStack Query keeps: query data and mutation state (variables and results). */
+function cachedText(client: QueryClient): string {
+  const queries = client.getQueryCache().getAll().map((q) => q.state.data);
+  const mutations = client.getMutationCache().getAll().map((m) => ({ data: m.state.data, variables: m.state.variables, context: m.state.context }));
+  return JSON.stringify({ queries, mutations });
 }
 
 afterEach(() => {
@@ -415,7 +429,7 @@ describe('the trigger detail', () => {
 
   it('says so when the open trigger is deleted elsewhere', async () => {
     stubApi(detail({ ...cron(), upcoming: [] }));
-    const client = renderAt(`/triggers/${CRON_ID}`);
+    const { client } = renderAt(`/triggers/${CRON_ID}`);
     await screen.findByRole('heading', { level: 1, name: 'nightly-etl' });
     client.setQueryData(['trigger-deleted', CRON_ID], true);
     expect(await screen.findByTestId('trigger-deleted')).toHaveTextContent('This trigger was deleted.');
@@ -428,5 +442,234 @@ describe('a run started by a trigger', () => {
     const run = toRunDetail({ id: 'r', workflow: { name: 'etl', version: 1 }, state: 'RUNNING', tasks: [], trigger: { id: CRON_ID, name: 'nightly-etl', kind: 'CRON', firingId: 812, source: 'SCHEDULE', scheduledFor: '2026-12-09T23:00:00.000Z' } });
     expect(run.trigger).toEqual({ id: CRON_ID, name: 'nightly-etl', kind: 'CRON', firingId: 812, source: 'SCHEDULE', scheduledFor: '2026-12-09T23:00:00.000Z' });
     expect(toRunDetail({ id: 'r', trigger: null }).trigger).toBeNull();
+  });
+});
+
+describe('review fixes: the one-time secret', () => {
+  const workflows: Handler = (method, path) => {
+    if (method === 'GET' && path === '/triggers') return { status: 200, body: { items: [], webhooksAvailable: true } };
+    if (method === 'GET' && path === '/workflows') return { status: 200, body: { items: [{ name: 'build', latestVersion: 1, versionCount: 1 }] } };
+    if (method === 'GET' && path.startsWith('/workflows/')) return { status: 200, body: { name: 'build', latest: { id: 'v', name: 'build', version: 1, createdAt: '', definition: { name: 'build', tasks: [] } }, versions: [{ id: 'a', version: 1, createdAt: '' }] } };
+    if (method === 'GET' && path === `/triggers/${HOOK_ID}`) return { status: 200, body: hook() };
+    if (method === 'GET' && path.startsWith(`/triggers/${HOOK_ID}/firings`)) return { status: 200, body: { items: [], nextBeforeId: null } };
+    return undefined;
+  };
+
+  async function fillWebhookForm() {
+    fireEvent.click(await screen.findByRole('radio', { name: /Webhook/ }));
+    fireEvent.change(screen.getByLabelText('Name'), { target: { value: 'on-push' } });
+    const workflow = screen.getByLabelText('Workflow');
+    await waitFor(() => {
+      expect(within(workflow).getByRole('option', { name: 'build' })).toBeInTheDocument();
+    });
+    fireEvent.change(workflow, { target: { value: 'build' } });
+  }
+
+  it('never lands in the query or mutation caches, before or after it is acknowledged', async () => {
+    stubApi((method, path, body) => (method === 'POST' && path === '/triggers' ? { status: 201, body: { ...hook(), secret: SECRET } } : workflows(method, path, body)));
+    const { client } = renderAt('/triggers/new');
+    await fillWebhookForm();
+    fireEvent.click(screen.getByRole('button', { name: 'Create trigger' }));
+    const dialog = await screen.findByTestId('secret-dialog');
+    expect(dialog).toHaveTextContent(SECRET);
+    expect(client.getMutationCache().getAll()).not.toHaveLength(0);
+    expect(cachedText(client).includes(SECRET)).toBe(false);
+    fireEvent.click(within(dialog).getByLabelText("I've stored the secret"));
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Open the trigger' }));
+    await screen.findByRole('heading', { level: 1, name: 'on-push' });
+    expect(cachedText(client).includes(SECRET)).toBe(false);
+  });
+
+  it('keeps a rotated secret out of the caches too', async () => {
+    stubApi((method, path, body) =>
+      method === 'POST' && path === `/triggers/${HOOK_ID}/secret`
+        ? { status: 200, body: { secret: SECRET, secretHint: 'x9Qa', secretRevision: 2, previousSecretValidUntil: '2030-01-01T00:00:00.000Z' } }
+        : workflows(method, path, body),
+    );
+    const { client } = renderAt(`/triggers/${HOOK_ID}`);
+    fireEvent.click(await screen.findByRole('button', { name: 'Rotate secret' }));
+    fireEvent.click(within(screen.getByRole('alertdialog')).getByRole('button', { name: 'Rotate secret' }));
+    expect(await screen.findByTestId('secret-dialog')).toHaveTextContent(SECRET);
+    expect(cachedText(client).includes(SECRET)).toBe(false);
+    expect(cachedText(client)).toContain('"secretRevision":2');
+  });
+
+  it('holds router navigation and Back from submission until the secret is acknowledged', async () => {
+    let release: (a: Answer) => void = () => undefined;
+    const answer = new Promise<Answer>((resolve) => {
+      release = resolve;
+    });
+    stubApi((method, path, body) => (method === 'POST' && path === '/triggers' ? answer : workflows(method, path, body)));
+    const { router } = renderAt('/triggers/new', ['/triggers']);
+    await fillWebhookForm();
+    fireEvent.click(screen.getByRole('button', { name: 'Create trigger' }));
+
+    // Still waiting for the answer: leaving now would lose the secret on its way.
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: 'Saving…' })).toBeInTheDocument();
+    });
+    await act(async () => {
+      await router.navigate('/triggers');
+    });
+    expect(router.state.location.pathname).toBe('/triggers/new');
+
+    release({ status: 201, body: { ...hook(), secret: SECRET } });
+    const dialog = await screen.findByTestId('secret-dialog');
+    await act(async () => {
+      await router.navigate(-1);
+    });
+    expect(router.state.location.pathname).toBe('/triggers/new');
+    await act(async () => {
+      await router.navigate('/runs/x');
+    });
+    expect(router.state.location.pathname).toBe('/triggers/new');
+    expect(screen.getByTestId('secret-dialog')).toBeInTheDocument();
+
+    fireEvent.click(within(dialog).getByLabelText("I've stored the secret"));
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Open the trigger' }));
+    await waitFor(() => {
+      expect(router.state.location.pathname).toBe(`/triggers/${HOOK_ID}`);
+    });
+  });
+});
+
+describe('review fixes: live history and caches', () => {
+  const firing = (id: number, over: Record<string, unknown> = {}) => ({
+    id,
+    triggerId: CRON_ID,
+    source: 'SCHEDULE',
+    scheduledFor: '2026-12-08T23:00:00.000Z',
+    firedAt: '2026-12-08T23:00:00.000Z',
+    outcome: 'STARTED',
+    reason: null,
+    runId: `run-${id}`,
+    missedCount: null,
+    leaderEpoch: 7,
+    ...over,
+  });
+  const fired = (id: number) =>
+    parseEvent('trigger.fired', JSON.stringify({ ...firing(id), firingId: id, triggerName: 'nightly-etl', kind: 'CRON', nextFireAt: '2030-12-10T23:00:00.000Z', ts: '2026-12-09T23:00:00.000Z' }));
+
+  it('keeps a firing that arrives during the first history read, and when an older answer lands later', async () => {
+    const reads: ((a: Answer) => void)[] = [];
+    stubApi((method, path) => {
+      if (method === 'GET' && path === `/triggers/${CRON_ID}`) return { status: 200, body: { ...cron(), upcoming: [] } };
+      if (method === 'GET' && path.startsWith(`/triggers/${CRON_ID}/firings`)) {
+        return new Promise<Answer>((resolve) => {
+          reads.push(resolve);
+        });
+      }
+      if (method === 'GET' && path.startsWith('/runs')) return { status: 200, body: { items: [], total: 0 } };
+      if (method === 'POST' && path === '/triggers/preview') return { status: 200, body: { normalized: '0 0 2 * * *', minIntervalSeconds: 86400, nextFireTimes: [] } };
+      return undefined;
+    });
+    const { client } = renderAt(`/triggers/${CRON_ID}`);
+    await waitFor(() => {
+      expect(reads).toHaveLength(1);
+    });
+    const dispatcher = createDispatcher(client);
+    const event = fired(813);
+    if (!event) throw new Error('not parsed');
+    act(() => {
+      dispatcher.dispatch(event);
+    });
+    // The first read answers with what it saw before the firing.
+    reads[0]?.({ status: 200, body: { items: [firing(811)], nextBeforeId: null } });
+    await waitFor(() => {
+      expect(screen.getAllByTestId('firing-row').map((r) => r.getAttribute('data-firing-id'))).toEqual(['813', '811']);
+    });
+
+    // A refetch that started before the firing committed answers without it: the row stays.
+    act(() => {
+      void client.invalidateQueries({ queryKey: ['trigger-firings', CRON_ID] });
+    });
+    await waitFor(() => {
+      expect(reads).toHaveLength(2);
+    });
+    reads[1]?.({ status: 200, body: { items: [firing(811)], nextBeforeId: null } });
+    await waitFor(() => {
+      expect(client.isFetching({ queryKey: ['trigger-firings', CRON_ID] })).toBe(0);
+    });
+    expect(screen.getAllByTestId('firing-row').map((r) => r.getAttribute('data-firing-id'))).toEqual(['813', '811']);
+    dispatcher.dispose();
+  });
+
+  it('reads the detail after creating a cron trigger instead of trusting the POST answer', async () => {
+    const calls = stubApi((method, path) => {
+      if (method === 'GET' && path === '/triggers') return { status: 200, body: { items: [], webhooksAvailable: true } };
+      if (method === 'GET' && path === '/workflows') return { status: 200, body: { items: [{ name: 'etl', latestVersion: 1, versionCount: 1 }] } };
+      if (method === 'GET' && path.startsWith('/workflows/')) return { status: 200, body: { name: 'etl', latest: { id: 'v', name: 'etl', version: 1, createdAt: '', definition: { name: 'etl', tasks: [] } }, versions: [] } };
+      if (method === 'POST' && path === '/triggers/preview') return { status: 200, body: { normalized: '0 0 2 * * *', minIntervalSeconds: 86400, nextFireTimes: [] } };
+      if (method === 'POST' && path === '/triggers') return { status: 201, body: cron() };
+      if (method === 'GET' && path === `/triggers/${CRON_ID}`) return { status: 200, body: { ...cron(), upcoming: ['2030-12-09T23:00:00.000Z'] } };
+      if (method === 'GET' && path.startsWith(`/triggers/${CRON_ID}/firings`)) return { status: 200, body: { items: [], nextBeforeId: null } };
+      return undefined;
+    });
+    renderAt('/triggers/new');
+    fireEvent.change(await screen.findByLabelText('Name'), { target: { value: 'nightly-etl' } });
+    const workflow = screen.getByLabelText('Workflow');
+    await waitFor(() => {
+      expect(within(workflow).getByRole('option', { name: 'etl' })).toBeInTheDocument();
+    });
+    fireEvent.change(workflow, { target: { value: 'etl' } });
+    fireEvent.change(screen.getByLabelText('Cron expression'), { target: { value: '0 2 * * *' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Create trigger' }));
+    const upcoming = await screen.findByTestId('upcoming');
+    expect(within(upcoming).getAllByRole('listitem')).toHaveLength(1);
+    expect(screen.queryByText('This expression never fires again.')).toBeNull();
+    expect(calls.some((c) => c.method === 'GET' && c.path === `/triggers/${CRON_ID}`)).toBe(true);
+  });
+
+  it('says it is reading, not that a live schedule never fires, while upcoming is unknown', async () => {
+    stubApi((method, path) => {
+      if (method === 'GET' && path === `/triggers/${CRON_ID}`) return { status: 200, body: { ...cron(), upcoming: [] } };
+      if (method === 'GET' && path.startsWith(`/triggers/${CRON_ID}/firings`)) return { status: 200, body: { items: [], nextBeforeId: null } };
+      if (method === 'POST' && path === '/triggers/preview') return { status: 200, body: { normalized: '0 0 2 * * *', minIntervalSeconds: 86400, nextFireTimes: [] } };
+      return undefined;
+    });
+    renderAt(`/triggers/${CRON_ID}`);
+    expect(await screen.findByText('Reading the next fire times…')).toBeInTheDocument();
+    expect(screen.queryByText('This expression never fires again.')).toBeNull();
+  });
+
+  it('shows the live state of runs beyond the first runs page', async () => {
+    const calls = stubApi((method, path) => {
+      if (method === 'GET' && path === `/triggers/${CRON_ID}`) return { status: 200, body: { ...cron(), upcoming: [] } };
+      if (method === 'GET' && path.startsWith(`/triggers/${CRON_ID}/firings`)) return { status: 200, body: { items: [firing(2), firing(1)], nextBeforeId: null } };
+      if (method === 'GET' && path.startsWith('/runs?')) return { status: 200, body: { items: [{ id: 'run-2', workflowName: 'etl', workflowVersion: 1, state: 'SUCCEEDED', createdAt: '', taskCounts: {} }], total: 2 } };
+      if (method === 'GET' && path === '/runs/run-1') return { status: 200, body: { id: 'run-1', workflow: { name: 'etl', version: 1 }, state: 'RUNNING', tasks: [] } };
+      if (method === 'POST' && path === '/triggers/preview') return { status: 200, body: { normalized: '0 0 2 * * *', minIntervalSeconds: 86400, nextFireTimes: [] } };
+      return undefined;
+    });
+    renderAt(`/triggers/${CRON_ID}`);
+    const rows = await screen.findAllByTestId('firing-row');
+    await waitFor(() => {
+      expect(rows[0]).toHaveTextContent('Succeeded');
+      expect(rows[1]).toHaveTextContent('Running');
+    });
+    expect(calls.find((c) => c.path.startsWith('/runs?'))?.path).toContain('size=100');
+  });
+
+  it('asks for as many runs pages as the loaded firings need', async () => {
+    const many = Array.from({ length: 150 }, (_, i) => firing(1000 - i));
+    const calls = stubApi((method, path) => {
+      if (method === 'GET' && path === `/triggers/${CRON_ID}`) return { status: 200, body: { ...cron(), upcoming: [] } };
+      if (method === 'GET' && path.startsWith(`/triggers/${CRON_ID}/firings`)) return { status: 200, body: { items: many, nextBeforeId: null } };
+      if (method === 'GET' && path.startsWith('/runs?')) {
+        const page = Number(new URLSearchParams(path.split('?')[1]).get('page'));
+        const items = many.slice(page * 100, page * 100 + 100).map((f) => ({ id: f.runId, workflowName: 'etl', workflowVersion: 1, state: 'SUCCEEDED', createdAt: '', taskCounts: {} }));
+        return { status: 200, body: { items, total: 150 } };
+      }
+      if (method === 'POST' && path === '/triggers/preview') return { status: 200, body: { normalized: '0 0 2 * * *', minIntervalSeconds: 86400, nextFireTimes: [] } };
+      return undefined;
+    });
+    renderAt(`/triggers/${CRON_ID}`);
+    await screen.findAllByTestId('firing-row');
+    await waitFor(() => {
+      expect(screen.getAllByTestId('firing-row')[149]).toHaveTextContent('Succeeded');
+    });
+    const pages = calls.filter((c) => c.path.startsWith('/runs?')).map((c) => new URLSearchParams(c.path.split('?')[1]).get('page'));
+    expect([...new Set(pages)].sort()).toEqual(['0', '1']);
+    expect(calls.some((c) => /^\/runs\/run-/.test(c.path))).toBe(false);
   });
 });

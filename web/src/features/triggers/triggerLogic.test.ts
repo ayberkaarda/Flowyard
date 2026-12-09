@@ -8,7 +8,8 @@ import { EVENT_NAMES, parseEvent, type TriggerFired } from '../../events/eventTy
 import { arrivedRecently } from './arrivals';
 import { cronInWords } from './cronWords';
 import { checkForm, emptyForm, errorsFromApi, formFromTrigger, schedulingChanges } from './form';
-import { relative, intervalWords, untilClock, zoneDay, zoneDayTime, zoneHasClockChanges, zoneTime } from './time';
+import { liveFiringsFor, mergeLive, rememberLiveFiring } from './liveFirings';
+import { intervalWords, localNote, needsSeconds, relative, untilClock, zoneDay, zoneDayTime, zoneHasClockChanges, zoneTime } from './time';
 import { applyFired, flattenFirings, prependFiring, webhooksAvailability, type FiringPages } from './triggerView';
 
 const ID = '3b9e2f4a-6c1d-4e8f-9a7b-0c5d1e2f3a4b';
@@ -327,5 +328,72 @@ describe('the trigger form', () => {
     expect(schedulingChanges(t, form)).toEqual([]);
     expect(schedulingChanges(t, { ...form, name: 'renamed', policy: 'SKIP', params: '{}' })).toEqual([]);
     expect(schedulingChanges(t, { ...form, expression: '0 3 * * *', timezone: 'UTC' })).toEqual(['expression', 'time zone']);
+  });
+});
+
+describe('review fixes: pure folds and helpers', () => {
+  it('treats a replay of the same firing id as already applied', () => {
+    const once = applyFired(cronTrigger(), fired());
+    // A resume moved the cursor after that firing; the same event again must not restore the old one.
+    const resumed: Trigger = { ...once, updatedAt: '2026-12-10T08:00:00.000Z', cron: once.cron && { ...once.cron, nextFireAt: '2026-12-11T23:00:00.000Z' } };
+    expect(applyFired(resumed, fired())).toBe(resumed);
+  });
+
+  it('takes a newer firing but not its cursor when the schedule changed after it fired', () => {
+    const edited = cronTrigger({ updatedAt: '2026-12-10T08:00:00.000Z', upcoming: ['2026-12-11T00:00:00.000Z'] });
+    const next = applyFired(edited, fired());
+    expect(next.lastFiring?.id).toBe(812);
+    expect(next.cron?.nextFireAt).toBe(edited.cron?.nextFireAt);
+    expect(next.upcoming).toEqual(edited.upcoming);
+  });
+
+  it('merges live rows into a first page without moving its cursor', () => {
+    const page = { items: [{ ...fired().firing, id: 800 }, { ...fired().firing, id: 751 }], nextBeforeId: 750 };
+    const merged = mergeLive(page, [{ ...fired().firing, id: 900 }, { ...fired().firing, id: 720 }, { ...fired().firing, id: 800 }]);
+    expect(merged.items.map((f) => f.id)).toEqual([900, 800, 751]);
+    expect(merged.nextBeforeId).toBe(750);
+    expect(mergeLive({ items: [], nextBeforeId: null }, [{ ...fired().firing, id: 3 }]).items.map((f) => f.id)).toEqual([3]);
+  });
+
+  it('remembers live firings per client, once each', () => {
+    const client = new QueryClient();
+    rememberLiveFiring(client, fired().firing);
+    rememberLiveFiring(client, fired().firing);
+    expect(liveFiringsFor(client, ID).map((f) => f.id)).toEqual([812]);
+    expect(liveFiringsFor(new QueryClient(), ID)).toEqual([]);
+  });
+
+  it('takes webhooksAvailable from GET /triggers over anything learned or inferred', () => {
+    expect(webhooksAvailability(toTriggerList({ items: [], webhooksAvailable: true }), true)).toBe(true);
+    expect(webhooksAvailability(toTriggerList({ items: [], webhooksAvailable: false }), false)).toBe(false);
+  });
+
+  it('keeps __proto__ and constructor as plain mapping names through an edit round trip', () => {
+    const raw = JSON.parse(
+      `{"id":"h","name":"on-push","kind":"WEBHOOK","workflow":{"name":"build"},"webhook":{"path":"/hooks/h","mappings":{"__proto__":"/a","constructor":"/b","ref":"/ref"}}}`,
+    ) as unknown;
+    const t = toTrigger(raw);
+    expect(Object.keys(t.webhook?.mappings ?? {}).sort()).toEqual(['__proto__', 'constructor', 'ref']);
+    const form = { ...formFromTrigger(t, 'UTC'), description: 'renamed' };
+    const { errors, input } = checkForm(form);
+    expect(errors).toEqual({});
+    const sent = JSON.parse(JSON.stringify(input)) as { webhook: { mappings: Record<string, string> } };
+    expect(Object.entries(sent.webhook.mappings).sort()).toEqual([
+      ['__proto__', '/a'],
+      ['constructor', '/b'],
+      ['ref', '/ref'],
+    ]);
+    expect(checkForm({ ...form, mappings: [{ param: 'constructor', pointer: '/x' }, { param: 'constructor', pointer: '/y' }] }).errors.mappings).toContain('mapped twice');
+  });
+
+  it('shows the local date when a slot falls on another day there, and seconds when slots need them', () => {
+    const at = '2026-12-09T23:00:00.000Z';
+    expect(localNote(at, 'Europe/Istanbul', 'Europe/Berlin')).toBe('00:00 your time');
+    expect(localNote(at, 'Europe/Istanbul', 'America/New_York')).toBe('Wed 9 Dec, 18:00 your time');
+    expect(localNote(at, 'UTC', 'UTC')).toBe('your zone too');
+    expect(needsSeconds(['2026-12-09T23:00:00.000Z'], '0 0 2 * * *')).toBe(false);
+    expect(needsSeconds(['2026-12-09T23:00:00.000Z', '2026-12-09T23:00:10.000Z'], '*/10 * * * * *')).toBe(true);
+    expect(needsSeconds(['2026-12-09T23:00:30.000Z'])).toBe(true);
+    expect(zoneTime('2026-12-09T23:00:10.000Z', 'UTC', true)).toBe('23:00:10');
   });
 });
