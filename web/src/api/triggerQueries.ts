@@ -1,10 +1,11 @@
-import { keepPreviousData, useInfiniteQuery, useMutation, useQuery, useQueryClient, type QueryClient } from '@tanstack/react-query';
+import { keepPreviousData, useInfiniteQuery, useMutation, useQueries, useQuery, useQueryClient, type QueryClient } from '@tanstack/react-query';
+import { liveFiringsFor, mergeLive, rememberLiveFiring } from '../features/triggers/liveFirings';
 import { prependFiring, removeFromList, replaceInList, type FiringPages } from '../features/triggers/triggerView';
 import { apiGet } from './client';
 import { arr, obj, toRunSummary } from './normalize';
-import { RUNS_PAGE_SIZE } from './queries';
+import { fetchRun, keys } from './queries';
 import type { Page, RunSummary } from './types';
-import { triggersApi, type Trigger, type TriggerInput, type TriggerList } from './triggers';
+import { triggersApi, type SecretResult, type Trigger, type TriggerInput, type TriggerList } from './triggers';
 
 export const FIRINGS_PAGE_SIZE = 50;
 
@@ -15,8 +16,9 @@ export const triggerKeys = {
   firingsAll: ['trigger-firings'] as const,
   firings: (id: string) => ['trigger-firings', id] as const,
   deleted: (id: string) => ['trigger-deleted', id] as const,
-  /** Under the runs key on purpose: the live run updates of every runs list reach it too. */
-  runs: (id: string) => ['runs', `trigger:${id}`, 0] as const,
+  /** Under the runs key on purpose: the live run updates of every runs list reach these too. */
+  runs: (id: string, page = 0) => ['runs', `trigger:${id}`, page] as const,
+  runsAll: (id: string) => ['runs', `trigger:${id}`] as const,
   preview: (expression: string, timezone: string) => ['trigger-preview', expression, timezone] as const,
   webhooksOff: ['trigger-webhooks-off'] as const,
 };
@@ -30,27 +32,61 @@ export function useTrigger(id: string) {
 }
 
 export function useTriggerFirings(id: string) {
+  const client = useQueryClient();
   return useInfiniteQuery({
     queryKey: triggerKeys.firings(id),
     enabled: !!id,
     initialPageParam: null as number | null,
-    queryFn: ({ pageParam, signal }) => triggersApi.firings(id, pageParam, FIRINGS_PAGE_SIZE, signal),
+    queryFn: async ({ pageParam, signal }) => {
+      const page = await triggersApi.firings(id, pageParam, FIRINGS_PAGE_SIZE, signal);
+      // Rows that reached the stream while this read was in flight are newer than its answer.
+      return pageParam === null ? mergeLive(page, liveFiringsFor(client, id)) : page;
+    },
     getNextPageParam: (last) => last.nextBeforeId,
   });
 }
 
-/** The latest runs this trigger started, so the history can show each run's live state. */
-export function useTriggerRuns(id: string) {
-  return useQuery({
-    queryKey: triggerKeys.runs(id),
-    enabled: !!id,
-    queryFn: async ({ signal }): Promise<Page<RunSummary>> => {
-      const q = new URLSearchParams({ trigger: id, page: '0', size: String(RUNS_PAGE_SIZE) });
-      const o = obj(await apiGet(`/runs?${q.toString()}`, signal));
-      const items = arr(o.items).map(toRunSummary);
-      return { items, page: 0, size: items.length, total: typeof o.total === 'number' ? o.total : items.length };
-    },
+export const TRIGGER_RUNS_PAGE_SIZE = 100;
+/** Runs read one by one when the trigger's run pages do not hold them (pruned or reordered). */
+const MAX_SINGLE_RUN_READS = 20;
+
+async function triggerRunsPage(id: string, page: number, signal?: AbortSignal): Promise<Page<RunSummary>> {
+  const q = new URLSearchParams({ trigger: id, page: String(page), size: String(TRIGGER_RUNS_PAGE_SIZE) });
+  const o = obj(await apiGet(`/runs?${q.toString()}`, signal));
+  const items = arr(o.items).map(toRunSummary);
+  return { items, page, size: items.length, total: typeof o.total === 'number' ? o.total : items.length };
+}
+
+/**
+ * The live state of every run in the loaded history: as many pages of `GET /runs?trigger=` as
+ * the loaded firings need, then single reads for any run those pages miss. All of them sit in
+ * caches the stream already updates (runs lists and run details).
+ */
+export function useFiringRunStates(id: string, runIds: readonly string[]): Map<string, string> {
+  const client = useQueryClient();
+  const pages = Math.max(1, Math.ceil(runIds.length / TRIGGER_RUNS_PAGE_SIZE));
+  const listed = useQueries({
+    queries: Array.from({ length: pages }, (_, page) => ({
+      queryKey: triggerKeys.runs(id, page),
+      enabled: !!id && runIds.length > 0,
+      queryFn: ({ signal }: { signal: AbortSignal }) => triggerRunsPage(id, page, signal),
+    })),
   });
+  const states = new Map<string, string>();
+  for (const q of listed) for (const r of q.data?.items ?? []) states.set(r.id, r.state);
+  const settled = listed.every((q) => !q.isPending);
+  const missing = settled ? runIds.filter((r) => !states.has(r)).slice(0, MAX_SINGLE_RUN_READS) : [];
+  const single = useQueries({
+    queries: missing.map((runId) => ({
+      queryKey: keys.run(runId),
+      queryFn: ({ signal }: { signal: AbortSignal }) => fetchRun(client, runId, signal),
+    })),
+  });
+  single.forEach((q, i) => {
+    const runId = missing[i];
+    if (runId && q.data) states.set(runId, q.data.state);
+  });
+  return states;
 }
 
 /** POST /triggers/preview: normalized form, minimum interval and next times, or the API's refusal. */
@@ -99,12 +135,21 @@ export function useSetTriggerEnabled() {
   });
 }
 
+/**
+ * Creates a trigger. A new webhook's secret goes straight to `onSecret` and is never the
+ * mutation's result: TanStack Query keeps results (and variables) in its cache for minutes.
+ */
 export function useCreateTrigger() {
   const client = useQueryClient();
   return useMutation({
-    mutationFn: (input: TriggerInput) => triggersApi.create(input),
-    onSuccess: ({ trigger }) => {
-      client.setQueryData(triggerKeys.detail(trigger.id), trigger);
+    mutationFn: async ({ input, onSecret }: { input: TriggerInput; onSecret: (secret: string) => void }): Promise<Trigger> => {
+      const { trigger, secret } = await triggersApi.create(input);
+      if (secret) onSecret(secret);
+      return trigger;
+    },
+    onSuccess: (trigger) => {
+      // The POST answer has no `upcoming`: let the detail page read the trigger itself.
+      void client.invalidateQueries({ queryKey: triggerKeys.detail(trigger.id) });
       void client.invalidateQueries({ queryKey: triggerKeys.list });
     },
   });
@@ -140,17 +185,23 @@ export function useFireTrigger(id: string) {
   return useMutation({
     mutationFn: (params: Record<string, unknown> | null) => triggersApi.fire(id, params),
     onSuccess: (result) => {
+      rememberLiveFiring(client, result.firing);
       // The stream normally delivers the same row first; prepending is idempotent either way.
       client.setQueryData<FiringPages>(triggerKeys.firings(id), (data) => data && prependFiring(data, result.firing));
-      void client.invalidateQueries({ queryKey: triggerKeys.runs(id) });
+      void client.invalidateQueries({ queryKey: triggerKeys.runsAll(id) });
     },
   });
 }
 
+/** Rotates a webhook secret; the new secret goes to `onSecret` only, never into the cache. */
 export function useRotateSecret(id: string) {
   const client = useQueryClient();
   return useMutation({
-    mutationFn: () => triggersApi.rotateSecret(id),
+    mutationFn: async (onSecret: (result: SecretResult) => void): Promise<Omit<SecretResult, 'secret'>> => {
+      const result = await triggersApi.rotateSecret(id);
+      onSecret(result);
+      return { secretHint: result.secretHint, secretRevision: result.secretRevision, previousSecretValidUntil: result.previousSecretValidUntil };
+    },
     onSuccess: () => {
       void client.invalidateQueries({ queryKey: triggerKeys.detail(id) });
     },

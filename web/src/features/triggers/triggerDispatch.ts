@@ -3,6 +3,7 @@ import { triggerKeys } from '../../api/triggerQueries';
 import type { Trigger, TriggerList } from '../../api/triggers';
 import type { TriggerChanged, TriggerFired } from '../../events/eventTypes';
 import { noteArrival } from './arrivals';
+import { rememberLiveFiring } from './liveFirings';
 import { applyFired, applyFiredToList, prependFiring, removeFromList, type FiringPages } from './triggerView';
 
 /** Slots the detail shows; when a firing uses some up, the detail is read again to refill them. */
@@ -12,6 +13,7 @@ const UPCOMING = 5;
 export function dispatchTriggerEvent(client: QueryClient, event: TriggerFired | TriggerChanged) {
   if (event.type === 'trigger.fired') {
     noteArrival(event.firing.id);
+    rememberLiveFiring(client, event.firing);
     const seen = { unknown: false };
     client.setQueryData<TriggerList>(triggerKeys.list, (list) => {
       if (!list) return list;
@@ -31,8 +33,8 @@ export function dispatchTriggerEvent(client: QueryClient, event: TriggerFired | 
     }
     // The history row is built from the event alone: no refetch.
     client.setQueryData<FiringPages>(triggerKeys.firings(event.triggerId), (data) => data && prependFiring(data, event.firing));
-    if (event.firing.runId && client.getQueryData(triggerKeys.runs(event.triggerId))) {
-      void client.invalidateQueries({ queryKey: triggerKeys.runs(event.triggerId) });
+    if (event.firing.runId && client.getQueriesData({ queryKey: triggerKeys.runsAll(event.triggerId) }).length > 0) {
+      void client.invalidateQueries({ queryKey: triggerKeys.runsAll(event.triggerId) });
     }
     return;
   }

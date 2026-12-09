@@ -2,7 +2,7 @@ import { useMemo, useState } from 'react';
 import { Link, useParams } from 'react-router';
 import { ApiError } from '../api/client';
 import { describeError } from '../api/errors';
-import { useCronPreview, useSetTriggerEnabled, useTrigger, useTriggerDeleted, useTriggerFirings, useTriggerRuns } from '../api/triggerQueries';
+import { useCronPreview, useSetTriggerEnabled, useTrigger, useTriggerDeleted, useTriggerFirings, useFiringRunStates } from '../api/triggerQueries';
 import type { Trigger } from '../api/triggers';
 import { ErrorCard } from '../components/ErrorCard';
 import { compactJson } from '../components/json';
@@ -15,7 +15,7 @@ import { arrivedRecently } from '../features/triggers/arrivals';
 import { cronInWords } from '../features/triggers/cronWords';
 import { POLICY_TEXT } from '../features/triggers/form';
 import { SigningExample } from '../features/triggers/SigningExample';
-import { browserZone, intervalWords, relative, sameWallTime, zoneCity, zoneDay, zoneDayTime, zoneHasClockChanges, zoneTime } from '../features/triggers/time';
+import { browserZone, intervalWords, localNote, needsSeconds, relative, zoneCity, zoneDay, zoneDayTime, zoneHasClockChanges, zoneTime } from '../features/triggers/time';
 import { DeleteTriggerButton, FireNowPanel, RotateSecretButton } from '../features/triggers/TriggerActions';
 import { SOURCE_LABEL, missedText, workflowTarget } from '../features/triggers/labels';
 import { KindTag, OutcomeChip } from '../features/triggers/TriggerBits';
@@ -43,6 +43,7 @@ function ScheduleCard({ trigger, now, zone }: { trigger: Trigger; now: number; z
   if (!cron) return null;
   const words = cronInWords(cron.normalized) ?? cronInWords(cron.expression);
   const tz = cron.timezone;
+  const seconds = needsSeconds(trigger.upcoming, cron.normalized);
   return (
     <section className="card tg-panel" aria-label="Schedule">
       <div className="tg-panel__title">
@@ -67,14 +68,20 @@ function ScheduleCard({ trigger, now, zone }: { trigger: Trigger; now: number; z
               <li key={t}>
                 <span className="tg-rail__stop" aria-hidden="true" />
                 <span className="tg-rail__day">{zoneDay(t, tz)}</span>
-                <span className="tg-rail__t">{zoneTime(t, tz)}</span>
-                <span className="tg-rail__here">{sameWallTime(t, tz, zone) ? 'your zone too' : `${zoneTime(t, zone)} your time`}</span>
+                <span className="tg-rail__t">{zoneTime(t, tz, seconds)}</span>
+                <span className="tg-rail__here">{localNote(t, tz, zone, seconds)}</span>
                 <span className="tg-rail__in">{relative(t, now)}</span>
               </li>
             ))}
           </ol>
         ) : (
-          <p className="faint">{trigger.enabled ? 'This expression never fires again.' : 'Paused: nothing is scheduled until it is resumed.'}</p>
+          <p className="faint">
+            {!trigger.enabled
+              ? 'Paused: nothing is scheduled until it is resumed.'
+              : cron.nextFireAt === null
+                ? 'This expression never fires again.'
+                : 'Reading the next fire times…'}
+          </p>
         )}
       </div>
       <div className="tg-figs">
@@ -225,9 +232,9 @@ function SettingsCard({ trigger, zone }: { trigger: Trigger; zone: string }) {
 
 function HistoryCard({ trigger, zone, now }: { trigger: Trigger; zone: string; now: number }) {
   const history = useTriggerFirings(trigger.id);
-  const runs = useTriggerRuns(trigger.id);
   const firings = useMemo(() => flattenFirings(history.data), [history.data]);
-  const states = useMemo(() => new Map((runs.data?.items ?? []).map((r) => [r.id, r.state])), [runs.data]);
+  const runIds = useMemo(() => firings.flatMap((f) => (f.runId ? [f.runId] : [])), [firings]);
+  const states = useFiringRunStates(trigger.id, runIds);
   const tz = trigger.cron?.timezone ?? zone;
 
   return (
@@ -242,7 +249,7 @@ function HistoryCard({ trigger, zone, now }: { trigger: Trigger; zone: string; n
           History is kept 30 days, at most 1,000 rows
         </span>
       </div>
-      {history.isError ? (
+      {history.isError && firings.length === 0 ? (
         <div className="banner banner--error" role="alert" style={{ margin: 16 }}>
           The history didn't load: {describeError(history.error)}
         </div>
