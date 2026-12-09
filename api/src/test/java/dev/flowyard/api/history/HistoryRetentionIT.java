@@ -245,6 +245,25 @@ class HistoryRetentionIT {
         assertThat(meta(run).get("first_seq")).isEqualTo(3002L);
     }
 
+    @Test
+    void retentionZeroKeepsHistoryButStillRemovesOrphans() {
+        UUID kept = db.bareRun(1_000_000);
+        UUID orphan = db.bareRun(1_000_000);
+        write(kept, 5, 5);
+        write(orphan, 5, 5);
+        db.settle();
+        restAndAge(kept);
+        admin.update("DELETE FROM run WHERE id = ?", orphan);
+        HistoryProperties d = HistoryProperties.defaults();
+        new HistoryPruner(db.client, db.tx, new HistoryProperties(d.sequencerInterval(), d.sequencerBatchRuns(),
+                d.sequencerBatchRows(), d.sequencerMaxUnits(), d.maxEntriesPerRun(), Duration.ZERO,
+                d.pruneInterval(), d.pruneBatch(), d.pageMax()), new HistoryMetrics(new SimpleMeterRegistry()))
+                .pass(() -> true);
+        assertThat(meta(kept).get("first_seq")).isEqualTo(1L);
+        assertThat(db.jdbc.queryForObject("SELECT count(*) FROM run_history WHERE run_id = ?", Long.class, orphan))
+                .isZero();
+    }
+
     /** Locks, both orders: the pruner waits for no lock and blocks no worker of another run. */
     @Test
     void aPrunerBatchWaitsForNoLockAndBlocksOnlyARequeueOfItsRun() throws Exception {

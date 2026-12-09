@@ -33,6 +33,18 @@ public class HistoryPruner implements LeaderTask {
                               WHERE t.run_id = r.id AND t.state IN ('PENDING', 'READY', 'RUNNING'))
             ORDER BY m.last_entry_at LIMIT :limit""";
 
+    static final int PAGE = 500;
+
+    /** One keyset page of the preselection, ordered by (last_entry_at, run_id). */
+    static final String CANDIDATES_PAGE = """
+            SELECT m.run_id, m.last_entry_at FROM run_history_meta m JOIN run r ON r.id = m.run_id
+            WHERE m.first_seq < m.next_seq AND m.last_entry_at < now() - :retentionMillis * interval '1 millisecond'
+              AND (CAST(:afterAt AS timestamptz) IS NULL OR (m.last_entry_at, m.run_id) > (:afterAt, :afterId))
+              AND r.state IN ('SUCCEEDED', 'FAILED', 'CANCELLED')
+              AND NOT EXISTS (SELECT 1 FROM task_instance t
+                              WHERE t.run_id = r.id AND t.state IN ('PENDING', 'READY', 'RUNNING'))
+            ORDER BY m.last_entry_at, m.run_id LIMIT :limit""";
+
     static final String LOCK_RUN = "SELECT id FROM run WHERE id = :runId FOR SHARE SKIP LOCKED";
 
     /** Step 3: the decision, in a statement whose snapshot follows both locks. */
@@ -115,20 +127,34 @@ public class HistoryPruner implements LeaderTask {
 
     @Override
     public void pass(BooleanSupplier proceed) {
-        if (properties.retention().isZero()) {
-            return;
-        }
         long deleted = 0;
-        for (UUID run : candidates(500)) {
-            Batch batch;
+        if (!properties.retention().isZero()) {
+            // Keyset pages over (last_entry_at, run_id) until a short page, the end of the term or the time budget:
+            // every eligible run is looked at once per pass, a busy one does not hide the ones behind it.
+            long budget = System.nanoTime() + Math.min(Duration.ofMinutes(5).toNanos(),
+                    properties.pruneInterval().toNanos() / 2);
+            java.time.OffsetDateTime afterAt = null;
+            UUID afterId = new UUID(0, 0);
+            List<Map<String, Object>> page;
             do {
-                if (!proceed.getAsBoolean()) {
-                    return;
+                page = jdbc.sql(CANDIDATES_PAGE).param("retentionMillis", properties.retention().toMillis())
+                        .param("afterAt", afterAt).param("afterId", afterId).param("limit", PAGE)
+                        .query().listOfRows();
+                for (Map<String, Object> row : page) {
+                    UUID run = (UUID) row.get("run_id");
+                    afterAt = (java.time.OffsetDateTime) row.get("last_entry_at");
+                    afterId = run;
+                    Batch batch;
+                    do {
+                        if (!proceed.getAsBoolean() || System.nanoTime() - budget > 0) {
+                            return;
+                        }
+                        long[] count = {0};
+                        batch = batch(run, count);
+                        deleted += count[0];
+                    } while (batch == Batch.MORE);
                 }
-                long[] count = {0};
-                batch = batch(run, count);
-                deleted += count[0];
-            } while (batch == Batch.MORE);
+            } while (page.size() == PAGE);
         }
         if (proceed.getAsBoolean()) {
             deleted += orphans(proceed);
