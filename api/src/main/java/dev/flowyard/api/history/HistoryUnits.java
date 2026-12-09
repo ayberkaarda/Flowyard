@@ -90,7 +90,8 @@ final class HistoryUnits {
             gone AS (DELETE FROM run_history_pending d USING picked p
                      WHERE d.run_id = :runId AND d.last_id = p.last_id),
             moved AS (DELETE FROM run_history_inbox i USING picked p WHERE i.run_id = :runId AND i.xid = p.xid
-                      RETURNING i.xid, i.id, i.kind, i.task_id, i.task_key, i.cause, i.ts, i.data),
+                      RETURNING i.xid, i.id, i.kind, i.task_id, i.task_key, i.cause, i.ts,
+                                flowyard_history_entry_data(i) AS data),
             ins AS (INSERT INTO run_history (run_id, seq, tx, tx_end, inbox_id, kind, task_id, task_key, cause, ts, data)
                     SELECT :runId, :nextSeq + p.before + row_number() OVER (PARTITION BY m.xid ORDER BY m.id) - 1,
                            :nextTx + p.g - 1, m.id = p.last_id, m.id, m.kind, m.task_id, m.task_key, m.cause, m.ts,

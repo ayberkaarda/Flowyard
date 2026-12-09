@@ -20,9 +20,23 @@ CREATE TABLE run_history_inbox (
     task_key text,
     cause    text,
     ts       timestamptz NOT NULL,
-    data     jsonb       NOT NULL,
+    data     jsonb,                      -- the entry's data; null for TASK_STATE, stored in the columns below
+    -- TASK_STATE as typed columns (cheaper to write than a jsonb object; the sequencer builds the same object)
+    t_state           text,
+    t_previous_state  text,
+    t_attempt         int,
+    t_worker_id       text,
+    t_error           text,              -- cut to 4,000 characters
+    t_error_truncated boolean,
+    t_lease_until     timestamptz,
+    t_available_at    timestamptz,
+    t_ended_attempt   int,               -- attemptEnded, when the previous state was RUNNING
+    t_ended_worker_id text,
+    t_ended_outcome   text,
+    t_ended_failure   text,
     CONSTRAINT pk_run_history_inbox PRIMARY KEY (run_id, xid, id),
-    CONSTRAINT ck_run_history_inbox_kind CHECK (kind IN ('RUN_CREATED', 'RUN_STATE', 'TASK_STATE', 'FAN_OUT_EXPANDED'))
+    CONSTRAINT ck_run_history_inbox_kind CHECK (kind IN ('RUN_CREATED', 'RUN_STATE', 'TASK_STATE', 'FAN_OUT_EXPANDED')),
+    CONSTRAINT ck_run_history_inbox_data CHECK (data IS NOT NULL OR (kind = 'TASK_STATE' AND t_state IS NOT NULL))
 );
 
 -- Rows are moved out within a second or two; vacuum after every 5,000 deleted rows, without throttling.
@@ -147,29 +161,24 @@ BEGIN
     IF OLD.state = 'RUNNING' THEN
         failure := nullif(current_setting('flowyard.history_failure', true), '');
     END IF;
-    INSERT INTO run_history_inbox (run_id, xid, id, kind, task_id, task_key, cause, ts, data)
+    INSERT INTO run_history_inbox (run_id, xid, id, kind, task_id, task_key, cause, ts, t_state, t_previous_state,
+                                   t_attempt, t_worker_id, t_error, t_error_truncated, t_lease_until, t_available_at,
+                                   t_ended_attempt, t_ended_worker_id, t_ended_outcome, t_ended_failure)
     VALUES (NEW.run_id, tx, nextval('run_history_inbox_id_seq'), 'TASK_STATE', NEW.id, NEW.task_key,
-            nullif(current_setting('flowyard.history_cause', true), ''), NEW.updated_at, jsonb_build_object(
-                'state', NEW.state,
-                'previousState', OLD.state,
-                'attempt', NEW.attempt,
-                'workerId', NEW.worker_id,
-                'error', left(NEW.error, 4000),
-                'errorTruncated', coalesce(char_length(NEW.error) > 4000, false),
-                'leaseUntil', flowyard_iso(NEW.lease_until),
-                'availableAt', flowyard_iso(NEW.available_at),
-                'attemptEnded', CASE WHEN OLD.state = 'RUNNING' THEN jsonb_build_object(
-                    'attempt', OLD.attempt,
-                    'workerId', OLD.worker_id,
-                    'outcome', CASE
-                        WHEN NEW.state = 'SUCCEEDED' THEN 'SUCCEEDED'
-                        WHEN NEW.state = 'READY' AND NEW.attempt < OLD.attempt THEN 'RELEASED'
-                        WHEN NEW.state = 'READY' AND failure IS NOT NULL THEN 'RETRY'
-                        WHEN NEW.state = 'READY' THEN 'ENDED_UNRECORDED'
-                        ELSE NEW.state END,
-                    'failure', CASE
-                        WHEN NEW.state = 'DEAD' THEN failure
-                        WHEN NEW.state = 'READY' AND NEW.attempt >= OLD.attempt THEN failure END) END));
+            nullif(current_setting('flowyard.history_cause', true), ''), NEW.updated_at, NEW.state, OLD.state,
+            NEW.attempt, NEW.worker_id, left(NEW.error, 4000), char_length(NEW.error) > 4000, NEW.lease_until,
+            NEW.available_at,
+            CASE WHEN OLD.state = 'RUNNING' THEN OLD.attempt END,
+            CASE WHEN OLD.state = 'RUNNING' THEN OLD.worker_id END,
+            CASE WHEN OLD.state <> 'RUNNING' THEN NULL
+                 WHEN NEW.state = 'SUCCEEDED' THEN 'SUCCEEDED'
+                 WHEN NEW.state = 'READY' AND NEW.attempt < OLD.attempt THEN 'RELEASED'
+                 WHEN NEW.state = 'READY' AND failure IS NOT NULL THEN 'RETRY'
+                 WHEN NEW.state = 'READY' THEN 'ENDED_UNRECORDED'
+                 ELSE NEW.state END,
+            CASE WHEN OLD.state <> 'RUNNING' THEN NULL
+                 WHEN NEW.state = 'DEAD' THEN failure
+                 WHEN NEW.state = 'READY' AND NEW.attempt >= OLD.attempt THEN failure END);
     RETURN NULL;
 END $$;
 
@@ -202,30 +211,25 @@ BEGIN
     failure := nullif(current_setting('flowyard.history_failure', true), '');
     nestloop := current_setting('enable_nestloop');
     PERFORM set_config('enable_nestloop', 'off', true);
-    INSERT INTO run_history_inbox (run_id, xid, id, kind, task_id, task_key, cause, ts, data)
+    INSERT INTO run_history_inbox (run_id, xid, id, kind, task_id, task_key, cause, ts, t_state, t_previous_state,
+                                   t_attempt, t_worker_id, t_error, t_error_truncated, t_lease_until, t_available_at,
+                                   t_ended_attempt, t_ended_worker_id, t_ended_outcome, t_ended_failure)
     SELECT c.run_id, tx, nextval('run_history_inbox_id_seq'), 'TASK_STATE', c.id, c.task_key, cause, c.updated_at,
-           c.data
-    FROM (SELECT n.run_id, n.id, n.task_key, n.updated_at, jsonb_build_object(
-                     'state', n.state,
-                     'previousState', o.state,
-                     'attempt', n.attempt,
-                     'workerId', n.worker_id,
-                     'error', left(n.error, 4000),
-                     'errorTruncated', coalesce(char_length(n.error) > 4000, false),
-                     'leaseUntil', flowyard_iso(n.lease_until),
-                     'availableAt', flowyard_iso(n.available_at),
-                     'attemptEnded', CASE WHEN o.state = 'RUNNING' THEN jsonb_build_object(
-                         'attempt', o.attempt,
-                         'workerId', o.worker_id,
-                         'outcome', CASE
-                             WHEN n.state = 'SUCCEEDED' THEN 'SUCCEEDED'
-                             WHEN n.state = 'READY' AND n.attempt < o.attempt THEN 'RELEASED'
-                             WHEN n.state = 'READY' AND failure IS NOT NULL THEN 'RETRY'
-                             WHEN n.state = 'READY' THEN 'ENDED_UNRECORDED'
-                             ELSE n.state END,
-                         'failure', CASE
-                             WHEN n.state = 'DEAD' THEN failure
-                             WHEN n.state = 'READY' AND n.attempt >= o.attempt THEN failure END) END) AS data
+           c.state, c.previous_state, c.attempt, c.worker_id, left(c.error, 4000), char_length(c.error) > 4000,
+           c.lease_until, c.available_at, c.ended_attempt, c.ended_worker_id, c.ended_outcome, c.ended_failure
+    FROM (SELECT n.run_id, n.id, n.task_key, n.updated_at, n.state, o.state AS previous_state, n.attempt,
+                 n.worker_id, n.error, n.lease_until, n.available_at,
+                 CASE WHEN o.state = 'RUNNING' THEN o.attempt END AS ended_attempt,
+                 CASE WHEN o.state = 'RUNNING' THEN o.worker_id END AS ended_worker_id,
+                 CASE WHEN o.state <> 'RUNNING' THEN NULL
+                      WHEN n.state = 'SUCCEEDED' THEN 'SUCCEEDED'
+                      WHEN n.state = 'READY' AND n.attempt < o.attempt THEN 'RELEASED'
+                      WHEN n.state = 'READY' AND failure IS NOT NULL THEN 'RETRY'
+                      WHEN n.state = 'READY' THEN 'ENDED_UNRECORDED'
+                      ELSE n.state END AS ended_outcome,
+                 CASE WHEN o.state <> 'RUNNING' THEN NULL
+                      WHEN n.state = 'DEAD' THEN failure
+                      WHEN n.state = 'READY' AND n.attempt >= o.attempt THEN failure END AS ended_failure
           FROM changed_new n JOIN changed_old o ON o.id = n.id
           WHERE o.state IS DISTINCT FROM n.state
             AND (n.state IN ('PENDING', 'UPSTREAM_FAILED', 'CANCELLED') OR o.state IN ('PENDING', 'UPSTREAM_FAILED'))
@@ -294,3 +298,24 @@ CREATE TRIGGER task_instance_history_children
     REFERENCING NEW TABLE AS born
     FOR EACH STATEMENT
 EXECUTE FUNCTION flowyard_history_children();
+
+-- The data object of an inbox entry: its stored jsonb, or for TASK_STATE the object built from the typed columns
+-- (ADR 0009, "Entries"). Used by the sequencer when it moves entries into run_history.
+CREATE FUNCTION flowyard_history_entry_data(i run_history_inbox) RETURNS jsonb
+    LANGUAGE sql STABLE PARALLEL SAFE
+AS $$
+SELECT coalesce(i.data, jsonb_build_object(
+    'state', i.t_state,
+    'previousState', i.t_previous_state,
+    'attempt', i.t_attempt,
+    'workerId', i.t_worker_id,
+    'error', i.t_error,
+    'errorTruncated', coalesce(i.t_error_truncated, false),
+    'leaseUntil', flowyard_iso(i.t_lease_until),
+    'availableAt', flowyard_iso(i.t_available_at),
+    'attemptEnded', CASE WHEN i.t_ended_outcome IS NOT NULL THEN jsonb_build_object(
+        'attempt', i.t_ended_attempt,
+        'workerId', i.t_ended_worker_id,
+        'outcome', i.t_ended_outcome,
+        'failure', i.t_ended_failure) END))
+$$;
