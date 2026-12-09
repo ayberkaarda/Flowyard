@@ -77,7 +77,25 @@ export interface ChaosInjected {
   ts: string;
 }
 
-export type FlowEvent = TaskStateChanged | TaskLeaseRenewed | TaskLog | RunStateChanged | RunGraphExtended | ChaosInjected;
+/** A replica started a new term as control-plane leader. No run: every stream receives it. */
+export interface LeaderChanged {
+  type: 'leader.changed';
+  /** Terms started so far; strictly increasing, so a lower or equal epoch is old news. */
+  epoch: number;
+  /** The new leader. */
+  instanceId: string;
+  /** When the term began, by the database clock. */
+  ts: string;
+}
+
+export type FlowEvent =
+  | TaskStateChanged
+  | TaskLeaseRenewed
+  | TaskLog
+  | RunStateChanged
+  | RunGraphExtended
+  | ChaosInjected
+  | LeaderChanged;
 
 export const EVENT_NAMES = [
   'task.state_changed',
@@ -87,6 +105,7 @@ export const EVENT_NAMES = [
   'run.finished',
   'run.graph_extended',
   'chaos.injected',
+  'leader.changed',
 ] as const;
 
 export function isChaosKind(value: unknown): value is ChaosKind {
@@ -111,6 +130,11 @@ export function parseEvent(name: string, data: string): FlowEvent | null {
     const seconds = typeof o.seconds === 'number' && Number.isFinite(o.seconds) ? o.seconds : null;
     const id = typeof o.id === 'number' || typeof o.id === 'string' ? String(o.id) : null;
     return { type: name, id, kind: o.kind, target: sn(o.target), seconds, ts: s(o.ts) };
+  }
+  if (name === 'leader.changed') {
+    const epoch = o.epoch;
+    if (typeof epoch !== 'number' || !Number.isInteger(epoch) || epoch < 1 || !s(o.instanceId)) return null;
+    return { type: name, epoch, instanceId: s(o.instanceId), ts: s(o.ts) };
   }
   const runId = s(o.runId);
   if (!runId) return null;

@@ -146,6 +146,46 @@ describe('openEventStream', () => {
     vi.unstubAllGlobals();
   });
 
+  it('keeps no replica affinity: a ticket from any replica opens the stream, and a 503 for a ticket is retried', async () => {
+    storeToken('operator-token-0123456789abcdef');
+    // Behind the proxy every request may land on another replica. The first one cannot reach the
+    // database (503 with a problem body); the next answer comes from the other replica.
+    const answers = [
+      new Response(JSON.stringify({ title: 'Service Unavailable', status: 503, detail: 'The database cannot be reached.' }), {
+        status: 503,
+        headers: { 'Content-Type': 'application/problem+json', 'X-Flowyard-Instance': 'replica-a' },
+      }),
+      new Response(JSON.stringify({ ticket: 'from-b', expiresAt: '2026-12-08T14:00:30Z' }), { status: 201, headers: { 'Content-Type': 'application/json', 'X-Flowyard-Instance': 'replica-b' } }),
+      new Response(JSON.stringify({ ticket: 'from-a', expiresAt: '2026-12-08T14:00:31Z' }), { status: 201, headers: { 'Content-Type': 'application/json', 'X-Flowyard-Instance': 'replica-a' } }),
+    ];
+    vi.stubGlobal('fetch', vi.fn(() => Promise.resolve(answers.shift() ?? new Response(null, { status: 500 }))));
+    const onEvent = vi.fn();
+    const stop = openEventStream({
+      resolveUrl: async () => eventsUrl((await fetchEventTicket()).ticket, null),
+      onEvent,
+      onOpen: vi.fn(),
+      onStatus: vi.fn(),
+      createSource: create,
+      backoffMs: [1000],
+      quickRetryMs: 250,
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(FakeSource.all).toHaveLength(0);
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(FakeSource.all.map((s) => s.url)).toEqual(['/api/events?ticket=from-b']);
+    FakeSource.all[0]?.open();
+    // The replica holding the stream dies; the reconnect takes a ticket from the survivor.
+    FakeSource.all[0]?.fail(true);
+    await vi.advanceTimersByTimeAsync(250);
+    expect(FakeSource.all.map((s) => s.url)).toEqual(['/api/events?ticket=from-b', '/api/events?ticket=from-a']);
+    FakeSource.all[1]?.open();
+    FakeSource.all[1]?.emit('leader.changed', { epoch: 8, instanceId: 'replica-a', ts: '2026-12-08T14:00:02.000Z' });
+    expect(onEvent).toHaveBeenCalledWith({ type: 'leader.changed', epoch: 8, instanceId: 'replica-a', ts: '2026-12-08T14:00:02.000Z' });
+    stop();
+    clearToken();
+    vi.unstubAllGlobals();
+  });
+
   it('parses named events and drops malformed ones', async () => {
     const onEvent = vi.fn();
     openEventStream({ resolveUrl: () => Promise.resolve('/api/events?ticket=t'), onEvent, onOpen: vi.fn(), onStatus: vi.fn(), createSource: create });

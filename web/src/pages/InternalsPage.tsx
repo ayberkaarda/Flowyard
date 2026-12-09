@@ -3,6 +3,7 @@ import { useClaimPlan } from '../api/internals';
 import { ErrorCard } from '../components/ErrorCard';
 import { Icon } from '../components/icons';
 import { Skeleton, Stat } from '../components/ui';
+import { ControlPlaneCard } from '../features/cluster/ControlPlaneCard';
 import { ClaimPlanView } from '../features/internals/ClaimPlanView';
 
 function Millis({ value }: { value: number | null }) {
@@ -88,6 +89,8 @@ export function InternalsPage() {
           }
         />
       )}
+
+      <ControlPlaneCard />
     </>
   );
 }

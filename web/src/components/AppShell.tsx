@@ -5,6 +5,8 @@ import { useDeadLetters } from '../api/queries';
 import { clearToken } from '../auth/token';
 import { EventStream } from '../events/EventStream';
 import { useStreamStatus } from '../events/streamContext';
+import { ClusterSync } from '../features/cluster/ClusterSync';
+import { ControlPlaneIndicator } from '../features/cluster/ControlPlaneIndicator';
 import { ThemeToggle } from './ThemeToggle';
 import { useToast } from './toastContext';
 import { LiveDot } from './ui';
@@ -64,6 +66,7 @@ export function AppShell() {
 
   return (
     <EventStream runId={runId}>
+      <ClusterSync />
       <div className="app">
         <a className="skip-link" href="#main">Skip to content</a>
         <header className="topbar">
@@ -81,6 +84,7 @@ export function AppShell() {
             </nav>
             <span className="grow" />
             <ThemeToggle />
+            <ControlPlaneIndicator />
             <LiveStatus />
             <SignOut />
           </div>
