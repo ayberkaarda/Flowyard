@@ -105,6 +105,26 @@ public class TriggerRepository {
         jdbc.sql("SELECT pg_advisory_xact_lock(1179408708, 8)").query().listOfRows();
     }
 
+    /** A due trigger and its cursor, the position of the scan. */
+    public record Due(UUID id, OffsetDateTime nextFireAt) {
+    }
+
+    /**
+     * Enabled cron triggers whose cursor is due at {@code now}, by {@code (next_fire_at, id)} after the given position
+     * (null: from the start), so a pass pages through the whole due set instead of re-reading its oldest rows.
+     */
+    public List<Due> dueAfter(Instant now, OffsetDateTime afterNext, UUID afterId, int limit) {
+        return jdbc.sql("""
+                        SELECT id, next_fire_at FROM trigger_def
+                        WHERE kind = 'CRON' AND enabled AND next_fire_at <= :now
+                          AND (CAST(:afterNext AS timestamptz) IS NULL
+                               OR (next_fire_at, id) > (CAST(:afterNext AS timestamptz), CAST(:afterId AS uuid)))
+                        ORDER BY next_fire_at, id LIMIT :limit""")
+                .param("now", OffsetDateTime.ofInstant(now, ZoneOffset.UTC))
+                .param("afterNext", afterNext).param("afterId", afterId).param("limit", limit)
+                .query(Due.class).list();
+    }
+
     /** Enabled cron triggers whose cursor is due, oldest first. */
     public List<UUID> dueIds(Instant now, int limit) {
         return jdbc.sql("""

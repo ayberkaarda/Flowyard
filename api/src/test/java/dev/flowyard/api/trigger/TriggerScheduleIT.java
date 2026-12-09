@@ -363,6 +363,126 @@ class TriggerScheduleIT {
         assertThat(a.runs()).isEqualTo(1L);
     }
 
+    // ---- Review findings ----
+
+    /** A loop with a sustained backlog yields after its budget, so another leader loop on one thread still runs. */
+    @Test
+    void aPassYieldsAfterItsBudgetAndOtherLeaderLoopsKeepRunning() throws Exception {
+        String wf = a.workflow("wf");
+        Instant slot = a.dbNow().minusSeconds(5);
+        for (int i = 0; i < 400; i++) {
+            a.cursor(a.cron("busy" + i, wf, YEARLY, null, null), slot);
+        }
+        a.firing.setHooks(new Hooks() {
+            @Override
+            public void afterLock(UUID triggerId, String source) {
+                sleep(15);
+            }
+        });
+        TriggerLoop budgeted = new TriggerLoop(a.triggers, a.firing, a.metrics, Duration.ofSeconds(1),
+                Duration.ofMillis(800));
+        long start = System.nanoTime();
+        int written = budgeted.runPass(() -> true, 1);
+        Duration took = Duration.ofNanos(System.nanoTime() - start);
+        assertThat(took).isLessThan(Duration.ofMillis(2_000));
+        assertThat(written).isPositive().isLessThan(400);
+
+        // One scheduler thread for both loops, as a busy leader: the other loop gets passes while triggers stay due.
+        AtomicInteger otherPasses = new AtomicInteger();
+        dev.flowyard.api.leader.LeaderTask reaper = new dev.flowyard.api.leader.LeaderTask() {
+            @Override
+            public String loopName() {
+                return "reaper";
+            }
+
+            @Override
+            public Duration interval() {
+                return Duration.ofMillis(100);
+            }
+
+            @Override
+            public void pass(java.util.function.BooleanSupplier proceed) {
+                otherPasses.incrementAndGet();
+            }
+        };
+        ThreadPoolTaskScheduler scheduler = new ThreadPoolTaskScheduler();
+        scheduler.setPoolSize(1);
+        scheduler.initialize();
+        Term term = Fixtures.term(9);
+        try {
+            new LeaderJobs(scheduler, List.of(budgeted, reaper), new LoopPasses(new SimpleMeterRegistry()))
+                    .onAcquired(term);
+            TestDatabases.await("the other loop to pass twice", Duration.ofSeconds(4), () -> otherPasses.get() >= 2);
+            assertThat(db.jdbc().queryForObject("SELECT count(*) FROM trigger_def WHERE next_fire_at <= now()",
+                    Long.class)).as("triggers still due").isPositive();
+        } finally {
+            Fixtures.end(term);
+            scheduler.shutdown();
+        }
+    }
+
+    /** 100 triggers whose units keep failing do not starve a healthy one behind them. */
+    @Test
+    void aHealthyTriggerFiresBehindAHundredFailingOnes() {
+        String wf = a.workflow("wf");
+        Instant old = a.dbNow().minusSeconds(30);
+        java.util.Set<UUID> failing = new java.util.HashSet<>();
+        for (int i = 0; i < 100; i++) {
+            UUID id = a.cron("failing" + i, wf, YEARLY, null, null);
+            a.cursor(id, old);
+            failing.add(id);
+        }
+        UUID healthy = a.cron("healthy", wf, YEARLY, null, null);
+        a.cursor(healthy, old.plusSeconds(10));
+        a.firing.setHooks(new Hooks() {
+            @Override
+            public void afterLock(UUID triggerId, String source) {
+                if (failing.contains(triggerId)) {
+                    throw new IllegalStateException("unit fails");
+                }
+            }
+        });
+        a.loop.runPass(() -> true, 1);
+        assertThat(a.firings(healthy)).singleElement().satisfies(row -> assertThat(row)
+                .containsEntry("outcome", "STARTED"));
+        assertThat(db.jdbc().queryForObject("SELECT count(*) FROM trigger_firing", Long.class)).isEqualTo(1L);
+    }
+
+    /** Without the row lock, the delivery's unique receipt still leaves one run for two concurrent copies. */
+    @Test
+    void withoutTheRowLockTheUniqueDeliveryStillLeavesOneRun() {
+        Map.Entry<UUID, String> hook = a.webhook("race", a.workflow("wf"), null, null);
+        UUID id = hook.getKey();
+        CyclicBarrier bothChecked = new CyclicBarrier(2);
+        Hooks bypass = new Hooks() {
+            @Override
+            public boolean lockRows() {
+                return false;
+            }
+
+            @Override
+            public void afterDuplicateCheck(UUID triggerId) {
+                try {
+                    bothChecked.await(3, TimeUnit.SECONDS);
+                } catch (InterruptedException | BrokenBarrierException | TimeoutException e) {
+                    // The retry after the loser's rollback passes alone.
+                }
+            }
+        };
+        a.firing.setHooks(bypass);
+        b.firing.setHooks(bypass);
+        long ts = a.epochNow();
+        List<org.springframework.http.ResponseEntity<Object>> answers = together(
+                () -> a.deliver(id, ts, "{\"same\": 1}", hook.getValue()),
+                () -> b.deliver(id, ts, "{\"same\": 1}", hook.getValue()));
+        assertThat(answers).extracting(r -> r.getStatusCode().value()).containsExactlyInAnyOrder(202, 200);
+        assertThat(answers).extracting(r -> Replica.body(r).get("firingId")).doesNotContainNull().hasSize(2)
+                .containsOnly(Replica.body(answers.get(0)).get("firingId"));
+        assertThat(a.firings(id)).hasSize(1);
+        assertThat(a.runs()).isEqualTo(1L);
+        assertThat(a.tasks()).isEqualTo(1L);
+    }
+
     // ---- Helpers ----
 
     static <T> List<T> together(java.util.function.Supplier<T> first, java.util.function.Supplier<T> second) {
