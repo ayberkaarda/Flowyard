@@ -26,7 +26,8 @@ single token and no user accounts; whoever holds it can do everything the API of
   `WWW-Authenticate: Bearer` and no detail about what was wrong. The scheme name is case-insensitive, the token is
   compared in constant time.
 - Open without the token: only `GET` and `HEAD` of `/actuator/health`, `/actuator/health/liveness` and
-  `/actuator/health/readiness` (exact paths). Every other path, verb or spelling (trailing slash, other case,
+  `/actuator/health/readiness` (exact paths), and `POST /hooks/<lower-case canonical UUID>` (a webhook, signed per
+  trigger, see [Webhooks](#webhooks)). Every other path, verb or spelling (trailing slash, other case,
   percent-encoding, `;` parameters, dot segments, other actuator endpoints) needs the token; the check runs before
   any other filter, so an unauthenticated request body is never read.
 - The browser's `EventSource` cannot send headers, so `GET /events` also accepts a ticket, see
@@ -65,8 +66,8 @@ unexpired tickets exist (`429` beyond); when the database cannot be reached, iss
 | `GET /workflows/{name}` | `{name, latest, versions: [{id, version, createdAt}]}` |
 | `GET /workflows/{name}/versions/{v}` | One stored version |
 | `POST /workflows/{name}/runs` | Optional body `{"params": {...}, "version": 2}`; `201` with the run (as `GET /runs/{id}`) |
-| `GET /runs?page=0&size=20&workflow=` | `{items: [{id, workflowName, workflowVersion, state, createdAt, finishedAt, taskCounts}], page, size, total}`, newest first, `size` at most 100 |
-| `GET /runs/{id}` | `{id, workflow: {id, name, version}, state, params, createdAt, finishedAt, taskCounts, tasks, edges, fanOuts}` |
+| `GET /runs?page=0&size=20&workflow=&trigger=` | `{items: [{id, workflowName, workflowVersion, state, createdAt, finishedAt, taskCounts}], page, size, total}`, newest first, `size` at most 100; `trigger={id}` only runs that trigger started |
+| `GET /runs/{id}` | `{id, workflow: {id, name, version}, state, params, createdAt, finishedAt, taskCounts, tasks, edges, fanOuts, trigger}`; `trigger` is `{id, name, kind, firingId, source, scheduledFor}` for a run a trigger started, else `null` |
 | `POST /runs/{id}/cancel` | `200` with the cancelled run (as `GET /runs/{id}`); `409` when the run already finished, `404` when unknown |
 | `GET /tasks/{id}` | Task detail with `attempts` |
 | `GET /tasks/{id}/logs?afterId=&limit=` | `{items: [{id, attempt, ts, level, message}], nextAfterId}` |
@@ -79,6 +80,7 @@ unexpired tickets exist (`429` beyond); when the database cannot be reached, iss
 | `POST /chaos/database/stall?seconds=5` | `202` `{id, kind, target, seconds, ts}`; `404` when chaos is off |
 | `GET /internals/claim-plan` | Plan of the claim query, see [Internals](#internals-get-internalsclaim-plan) |
 | `GET /cluster` | Control-plane replicas, leader and term, see [Cluster](#cluster) |
+| `/triggers...`, `POST /hooks/{triggerId}` | Cron and webhook triggers, see [Triggers](#triggers) |
 
 ### Tasks in `GET /runs/{id}`
 
@@ -278,6 +280,123 @@ stays claimed or locked afterwards. The statement is a constant: the endpoint ta
 input reaches SQL. One capture runs at a time (`429` while one is running); `503` `unavailable` when it cannot finish
 within its timeouts (for example during a chaos stall).
 
+### Triggers
+
+Cron schedules and webhooks that start runs (ADR 0008). All `/triggers` routes need the operator token;
+`POST /hooks/{id}` does not and exists only when webhooks are available. Timestamps are ISO-8601 UTC with
+milliseconds. With `FLOWYARD_TRIGGERS_ENABLED=false` every route below answers `404` (rows are kept).
+
+| Endpoint | Request | Response |
+|---|---|---|
+| `GET /triggers?kind=&workflow=` | - | `200` `{"items": [Trigger...], "webhooksAvailable": true}` sorted by name; `webhooksAvailable` is true only with enforced authentication and `FLOWYARD_TRIGGERS_SECRET_KEY` |
+| `POST /triggers` | Trigger input | `201` Trigger, `Location: /triggers/{id}`; a `WEBHOOK` adds `"secret": "fys_..."` (only here) |
+| `GET /triggers/{id}` | - | `200` Trigger with `"upcoming"` (next 5 slots; empty for webhooks and paused triggers) |
+| `PUT /triggers/{id}` | Trigger input; `kind` must equal the stored kind | `200` Trigger |
+| `DELETE /triggers/{id}` | - | `204`; its history is deleted, runs stay |
+| `POST /triggers/{id}/pause`, `/resume` | - | `200` Trigger; idempotent (no event when nothing changes) |
+| `POST /triggers/{id}/fire` | optional `{"params": {...}}` merged over the static params | `201` `{"firing": Firing, "run": {"id", "state": "RUNNING"}}`, `run` `null` when run creation failed; works while paused; `409` for a webhook trigger when webhooks are unavailable; `503` (`Retry-After: 1`) when the trigger is busy |
+| `POST /triggers/{id}/secret` | - | `200` `{"secret", "secretHint", "secretRevision", "previousSecretValidUntil"}`; `409` for a cron trigger or when webhooks are unavailable |
+| `GET /triggers/{id}/firings?beforeId=&limit=50` | - | `200` `{"items": [Firing...], "nextBeforeId"}` newest first, `limit` at most 200 |
+| `POST /triggers/preview` | `{"expression", "timezone", "count": 5}` | `200` `{"normalized", "minIntervalSeconds", "nextFireTimes"}`; `400` with the parse or interval error |
+| `POST /hooks/{triggerId}` | signed body, see [Webhooks](#webhooks) | `202`/`200` WebhookResult; `400 401 404 409 413 415 429 503` |
+
+Trigger input (unknown fields are refused, `400` names the field, e.g. `cron.expression: ...`; a taken name or more
+than `max-triggers` triggers is `409`):
+
+```json
+{"name": "nightly-etl", "kind": "CRON", "enabled": true, "description": null,
+ "workflow": {"name": "etl", "version": null}, "params": {"region": "eu"},
+ "cron": {"expression": "0 2 * * *", "timezone": "Europe/Istanbul", "missedRunPolicy": "RUN_ONCE",
+          "catchUpLimit": 10}}
+{"name": "on-push", "kind": "WEBHOOK", "workflow": {"name": "build"}, "params": {},
+ "webhook": {"bodyParam": "payload", "mappings": {"ref": "/ref"}, "rateLimitPerMinute": 60}}
+```
+
+- `name`: `^[a-z0-9][a-z0-9._-]{0,62}$`, unique. `workflow.version` `null`: the latest version at fire time; the
+  workflow (and a pinned version) must exist when the trigger is saved.
+- `cron.expression`: 5 fields (seconds `0` prepended), 6 fields with seconds, or `@yearly @annually @monthly @weekly
+  @daily @midnight @hourly`; it must fire at least once and never more often than `min-cron-interval` (10 s), checked
+  exactly from the time-of-day fields, across midnight and across the zone's DST gaps. `timezone`: a region-based IANA
+  id (`UTC` is the only fixed offset). `missedRunPolicy` `SKIP | RUN_ONCE | RUN_ALL` (default `RUN_ONCE`),
+  `catchUpLimit` 1 to 100 (default 10).
+- `webhook.bodyParam` (default `payload`, `null` for none) receives the whole body; `mappings` (at most 50) set params
+  from RFC 6901 JSON Pointers (`null` when the pointer does not resolve). Run params: static `params` < `bodyParam` <
+  `mappings`. `rateLimitPerMinute` 1 to 600 (default 60).
+- Creating a `WEBHOOK` trigger needs operator authentication and `FLOWYARD_TRIGGERS_SECRET_KEY`; otherwise `400`
+  ("webhook triggers need operator authentication and FLOWYARD_TRIGGERS_SECRET_KEY").
+
+Trigger object:
+
+```json
+{"id": "3b9e2f4a-...", "name": "nightly-etl", "kind": "CRON", "enabled": true, "description": "...",
+ "workflow": {"name": "etl", "version": null}, "params": {"region": "eu"},
+ "cron": {"expression": "0 2 * * *", "normalized": "0 0 2 * * *", "timezone": "Europe/Istanbul",
+          "missedRunPolicy": "RUN_ONCE", "catchUpLimit": 10, "nextFireAt": "2026-12-10T23:00:00.000Z"},
+ "webhook": null, "lastFiring": Firing or null, "createdAt": "...", "updatedAt": "..."}
+```
+
+A webhook trigger has `"cron": null` and `"webhook": {"path": "/hooks/<id>", "available", "secretReadable",
+"bodyParam", "mappings", "rateLimitPerMinute", "secretHint", "secretRevision", "secretRotatedAt",
+"previousSecretValidUntil"}`. `nextFireAt` `null`: the expression never fires again. Firing object:
+
+```json
+{"id": 813, "triggerId": "3b9e...", "source": "CATCH_UP", "scheduledFor": "2026-12-08T23:00:00.000Z",
+ "firedAt": "2026-12-09T00:12:07.031Z", "outcome": "STARTED", "reason": null, "runId": "a7d1...",
+ "missedCount": 3, "missedCountCapped": false, "leaderEpoch": 7}
+```
+
+`source` `SCHEDULE | CATCH_UP | MANUAL | WEBHOOK`, `outcome` `STARTED | SKIPPED | FAILED`; `reason` `missed`,
+`catch-up limit` or `backlog too large` for skipped slots (source `CATCH_UP`), the run creation error for `FAILED`.
+`missedCount`: slots the row stands for (missed rows only; 1 for each `RUN_ALL` catch-up run); `missedCountCapped`
+when it stopped at 10,000. `leaderEpoch` only for rows the schedule loop wrote.
+
+**Schedules.** The control-plane leader fires due slots every second; a slot is fired once, by the database (row
+lock and unique key), even when two replicas lead for a moment. A slot older than `misfire-threshold` (60 s) when the
+leader gets to it is *missed* and handled by the policy: `SKIP` records one `SKIPPED` row, `RUN_ONCE` runs the latest
+missed slot once, `RUN_ALL` runs each (the oldest beyond `catchUpLimit` are recorded as one `SKIPPED` row). Paused time
+is never caught up. Wall times follow the zone: a wall time that occurs twice fires once (the first), one that does not
+exist (spring forward) is shifted by the gap; use `UTC` for strict spacing. `next_fire_at` changes only on creation,
+an expression or zone change, and a resume.
+
+### Webhooks
+
+```
+POST /hooks/{triggerId}                      (through the dashboard: /api/hooks/{triggerId})
+Content-Type: application/json
+X-Flowyard-Timestamp: 1765275330             (unix seconds, at most 12 digits)
+X-Flowyard-Signature: v1=<64 lowercase hex>  (HMAC-SHA256 with the secret, over timestamp + "." + raw body)
+```
+
+```sh
+ts=$(date +%s); body='{"ref":"refs/heads/main"}'
+sig=$(printf '%s.%s' "$ts" "$body" | openssl dgst -sha256 -hmac "$SECRET" -hex | sed 's/^.* //')
+curl -X POST http://127.0.0.1:3000/api/hooks/$TRIGGER_ID -H 'Content-Type: application/json' \
+  -H "X-Flowyard-Timestamp: $ts" -H "X-Flowyard-Signature: v1=$sig" -d "$body"
+```
+
+- Up to 4 comma-separated `v1=` values are accepted (sign with the old and new secret during a rotation). The secret
+  (`fys_` + 43 characters) is shown once, at creation or rotation; a rotated secret stays valid for 24 h.
+- The timestamp must be within 5 minutes of the database clock. A delivery is identified by the hash of the signed
+  bytes: the same timestamp and body again (a retry, or a copy signed with the other secret) answer `200` with the
+  first result and `"duplicate": true`; a sender that wants two runs of the same body uses a new timestamp.
+- Result: `202` `{"triggerId", "firingId", "outcome": "STARTED" | "FAILED", "runId", "reason", "duplicate": false}`.
+  Errors (problem+json, nothing recorded): `401` for any authentication failure (unknown id, cron trigger, wrong or
+  malformed signature, stale timestamp, unreadable secret; one identical body), `413` above 64 KiB, `415` when the
+  body is not `application/json` or `*/*+json`, `400` for invalid JSON or U+0000, `409` when paused, `429` with
+  `Retry-After` when `rateLimitPerMinute` is reached (counted cluster-wide; manual firings do not count) or when one
+  replica receives more than 20 requests per second for a trigger, `503` with `Retry-After: 1` when the trigger is
+  busy. An empty body is JSON `null`.
+- Only the exact spelling `POST /hooks/<lower-case UUID>` is open (through the proxy: `/api/hooks/<id>` without a
+  query string); any other verb or spelling needs the operator token and gets `404` or `405` (`403`/`404` from the
+  proxy).
+- Webhooks exist only when operator authentication is enforced and `FLOWYARD_TRIGGERS_SECRET_KEY` is set (base64 of
+  32 random bytes, `openssl rand -base64 32`; the example values of the documentation are refused). Otherwise
+  `/hooks/*` is `404`, existing webhook triggers are listed with `webhook.available: false` and their `secret` and
+  `fire` routes answer `409`. For a key rotation set the new key and `FLOWYARD_TRIGGERS_SECRET_KEY_PREVIOUS` to the
+  old one on every replica; the leader re-wraps every secret (`flowyard_trigger_secrets_stale` reaches 0), then the
+  previous key can go. A secret under a key in neither setting answers `401` and shows `secretReadable: false` until
+  it is rotated (the rotation then keeps no previous secret: `previousSecretValidUntil: null`).
+
 ## Event stream: `GET /events`
 
 `GET /events?ticket=` streams changes of all runs; `GET /events?ticket=&runId={uuid}` only those of one run (see
@@ -309,6 +428,12 @@ connection open and a dead client is noticed.
 | `stream.resync` | `{ts}`: the server's event reader reconnected or fell behind and events may have been lost; reload |
 | `chaos.injected` | `{id, kind, target, seconds, ts}`: a chaos action was accepted ([chaos.md](chaos.md)); no `runId`, so every stream receives it |
 | `leader.changed` | `{epoch, instanceId, ts}`: a control-plane term began on replica `instanceId` ([Cluster](#cluster)); no `runId`, so every stream receives it |
+| `trigger.fired` | `{triggerId, triggerName, kind, firingId, source, scheduledFor, outcome, reason, runId, missedCount, missedCountCapped, leaderEpoch, nextFireAt, ts}`: a firing row was written (every field of the Firing object, `ts` = `firedAt`); sent after its run's `run.state_changed` |
+| `trigger.changed` | `{triggerId, name, kind, change, enabled, nextFireAt, ts}`: `change` is `created`, `updated`, `paused`, `resumed`, `deleted` or `secret_rotated`; only user changes, never firings |
+
+A stream filtered with `runId` receives that run's events (including `trigger.fired` for that run) and the broadcast
+events `stream.resync`, `chaos.injected` and `leader.changed`; `trigger.changed` and `trigger.fired` of other runs (or
+without a run) go to unfiltered streams only. No event carries secret material.
 
 `ts` is ISO-8601 in UTC with milliseconds and comes from the same clock as the rows: the timestamp the change
 wrote, taken with `clock_timestamp()` (the moment of the change, not the start of its transaction). It equals the
