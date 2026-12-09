@@ -13,6 +13,7 @@ import java.util.Map;
 import java.util.Random;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.Executor;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -26,6 +27,12 @@ import org.junit.jupiter.api.Timeout;
 /** ADR 0009 tests 1, 2, 3 and 5: the stored order is the order of each transaction's last id, whatever the schedule. */
 @Timeout(300)
 class HistoryOrderIT {
+
+    /**
+     * One thread per task for loops that run until told to stop: the common pool has only {@code cores - 1} threads,
+     * so on a four-core runner four endless writers left none for the sequencer's passes.
+     */
+    private static final Executor THREADS = task -> Thread.ofPlatform().daemon().start(task);
 
     private HistoryDb db;
 
@@ -407,7 +414,7 @@ class HistoryOrderIT {
                 } catch (SQLException e) {
                     throw new IllegalStateException(e);
                 }
-            }));
+            }, THREADS));
         }
         HistoryProperties small = db.properties(20, 10_000_000, 1);
         List<Integer> advancesPerSequencer = new ArrayList<>();
@@ -418,7 +425,7 @@ class HistoryOrderIT {
                 while (phase.get()) {
                     sequencer.pass(phase::get);
                 }
-            });
+            }, THREADS);
             int advances = 0;
             long last = db.jdbc.queryForObject("SELECT next_seq - 1 FROM run_history_meta WHERE run_id = ?",
                     Long.class, run);
