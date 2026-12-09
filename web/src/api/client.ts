@@ -110,6 +110,14 @@ export function apiPost(path: string, body?: unknown): Promise<unknown> {
   });
 }
 
+export function apiPut(path: string, body: unknown): Promise<unknown> {
+  return request(path, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+}
+
+export function apiDelete(path: string): Promise<unknown> {
+  return request(path, { method: 'DELETE' });
+}
+
 /** Sends text that is already JSON (the register form posts what the user typed). */
 export function apiPostRaw(path: string, json: string): Promise<unknown> {
   return request(path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: json });
