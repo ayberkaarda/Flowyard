@@ -1,7 +1,9 @@
 package dev.flowyard.api.run;
 
 import com.fasterxml.jackson.databind.JsonNode;
+import dev.flowyard.api.history.HistoryService;
 import dev.flowyard.api.observability.Tracing;
+import dev.flowyard.api.rerun.RerunService;
 import dev.flowyard.api.run.RunRepository.RunRow;
 import dev.flowyard.api.run.RunRepository.RunSummaryRow;
 import dev.flowyard.api.run.RunRepository.TaskRow;
@@ -46,7 +48,20 @@ class RunController {
     record TaskResponse(UUID id, String key, String taskKey, String handler, String state, int attempt,
             int maxAttempts, OffsetDateTime availableAt, OffsetDateTime leaseUntil, String workerId,
             String idempotencyKey, boolean hasOutput, String error, OffsetDateTime createdAt,
-            OffsetDateTime updatedAt, OffsetDateTime startedAt, OffsetDateTime finishedAt, FanOutRef fanOut) {
+            OffsetDateTime updatedAt, OffsetDateTime startedAt, OffsetDateTime finishedAt, FanOutRef fanOut,
+            CopiedFrom copiedFrom) {
+    }
+
+    /** The row a re-run copied (ADR 0009), with the run it belonged to. */
+    record CopiedFrom(UUID runId, UUID taskId) {
+    }
+
+    /** The re-run origin of a run (ADR 0009). */
+    record RerunResponse(UUID sourceRunId, String fromTaskKey, UUID fromTaskId, int copied, int rerun, int run,
+            int dropped, OffsetDateTime createdAt) {
+    }
+
+    record RerunRefResponse(UUID runId, String fromTaskKey, String state, OffsetDateTime createdAt) {
     }
 
     /** {@code fanOut}: the fan-out key on a structural edge ({@code from -> join}), otherwise null. */
@@ -64,7 +79,8 @@ class RunController {
 
     record RunResponse(UUID id, WorkflowRef workflow, String state, JsonNode params, OffsetDateTime createdAt,
             OffsetDateTime finishedAt, Map<String, Integer> taskCounts, List<TaskResponse> tasks,
-            List<EdgeResponse> edges, List<FanOutResponse> fanOuts, TriggerRef trigger) {
+            List<EdgeResponse> edges, List<FanOutResponse> fanOuts, TriggerRef trigger, RerunResponse rerun,
+            List<RerunRefResponse> reruns, HistoryService.Summary history) {
     }
 
     private static final java.time.format.DateTimeFormatter ISO = java.time.format.DateTimeFormatter
@@ -80,11 +96,16 @@ class RunController {
     private final RunService service;
     private final JsonSupport json;
     private final Tracing tracing;
+    private final HistoryService history;
+    private final RerunService reruns;
 
-    RunController(RunService service, JsonSupport json, Tracing tracing) {
+    RunController(RunService service, JsonSupport json, Tracing tracing, HistoryService history,
+            RerunService reruns) {
         this.service = service;
         this.json = json;
         this.tracing = tracing;
+        this.history = history;
+        this.reruns = reruns;
     }
 
     @PostMapping("/workflows/{name}/runs")
@@ -104,6 +125,79 @@ class RunController {
         return toResponse(service.cancel(id));
     }
 
+    /** Response of {@code POST /runs/{id}/rerun} (ADR 0009). */
+    record RerunCreatedResponse(RunResponse run, RerunResponse rerun, boolean duplicate) {
+    }
+
+    private static final com.fasterxml.jackson.databind.ObjectMapper EXACT = new com.fasterxml.jackson.databind
+            .ObjectMapper().enable(com.fasterxml.jackson.databind.DeserializationFeature.USE_BIG_DECIMAL_FOR_FLOATS)
+            .enable(com.fasterxml.jackson.core.StreamReadFeature.STRICT_DUPLICATE_DETECTION.mappedFeature())
+            .setNodeFactory(com.fasterxml.jackson.databind.node.JsonNodeFactory.withExactBigDecimals(true));
+
+    @GetMapping("/runs/{id}/rerun-preview")
+    RerunService.Preview rerunPreview(@PathVariable UUID id, @RequestParam(required = false) String fromTask) {
+        return reruns.preview(id, fromTask);
+    }
+
+    /**
+     * Re-run from a node (ADR 0009). The body is read with exact numbers (no binary floating point), so the stored
+     * params and the idempotency hash are the values that were sent.
+     */
+    @PostMapping("/runs/{id}/rerun")
+    ResponseEntity<RerunCreatedResponse> rerun(@PathVariable UUID id,
+            @org.springframework.web.bind.annotation.RequestHeader(value = "Idempotency-Key", required = false)
+            String key, @RequestBody(required = false) String body) {
+        if (key != null && !key.matches("[\\x21-\\x7E]{1,200}")) {
+            throw new BadRequestException("Idempotency-Key must be 1 to 200 visible ASCII characters");
+        }
+        JsonNode tree;
+        try {
+            tree = body == null || body.isBlank() ? EXACT.createObjectNode() : EXACT.readTree(body);
+        } catch (com.fasterxml.jackson.core.JsonProcessingException e) {
+            throw new BadRequestException("the request body is not valid JSON");
+        }
+        if (!tree.isObject()) {
+            throw new BadRequestException("the request body must be a JSON object");
+        }
+        for (java.util.Iterator<String> names = tree.fieldNames(); names.hasNext(); ) {
+            String name = names.next();
+            if (!name.equals("fromTask") && !name.equals("params")) {
+                throw new BadRequestException("unknown field '" + name + "'");
+            }
+        }
+        JsonNode params = tree.get("params");
+        String paramsJson = null;
+        if (params != null && !params.isNull()) {
+            if (!params.isObject()) {
+                throw new BadRequestException("params must be a JSON object");
+            }
+            List<String> nul = dev.flowyard.api.web.NulCharacters.find(params, "params");
+            if (!nul.isEmpty()) {
+                throw new BadRequestException(String.join(", ", nul)
+                        + ": contains the character U+0000, which cannot be stored");
+            }
+            if (!params.isEmpty()) {
+                try {
+                    paramsJson = EXACT.writeValueAsString(params);
+                } catch (com.fasterxml.jackson.core.JsonProcessingException e) {
+                    throw new BadRequestException("params cannot be written");
+                }
+            }
+        }
+        JsonNode from = tree.get("fromTask");
+        if (from != null && !from.isNull() && !from.isTextual()) {
+            throw new BadRequestException("fromTask must be a string");
+        }
+        String fromTask = from == null || from.isNull() ? "" : from.asText();
+        RerunService.Created created = reruns.create(id, fromTask, paramsJson, key);
+        RunService.RunGraph graph = service.get(created.runId());
+        RunResponse run = toResponse(graph);
+        URI location = UriComponentsBuilder.fromPath("/runs/{id}").buildAndExpand(created.runId()).toUri();
+        RerunCreatedResponse response = new RerunCreatedResponse(run, run.rerun(), created.duplicate());
+        return created.duplicate() ? ResponseEntity.ok().location(location).body(response)
+                : ResponseEntity.created(location).body(response);
+    }
+
     @GetMapping("/runs/{id}")
     RunResponse get(@PathVariable UUID id) {
         return toResponse(service.get(id));
@@ -111,11 +205,12 @@ class RunController {
 
     @GetMapping("/runs")
     RunListResponse list(@RequestParam(defaultValue = "0") int page, @RequestParam(defaultValue = "20") int size,
-            @RequestParam(required = false) String workflow, @RequestParam(required = false) UUID trigger) {
+            @RequestParam(required = false) String workflow, @RequestParam(required = false) UUID trigger,
+            @RequestParam(required = false) UUID rerunOf) {
         if (page < 0 || size < 1 || size > MAX_PAGE_SIZE) {
             throw new BadRequestException("page must be >= 0 and size between 1 and " + MAX_PAGE_SIZE);
         }
-        RunService.RunPage result = service.list(workflow, trigger, page, size);
+        RunService.RunPage result = service.list(workflow, trigger, rerunOf, page, size);
         return new RunListResponse(result.items().stream().map(this::toSummary).toList(),
                 result.page(), result.size(), result.total());
     }
@@ -126,7 +221,7 @@ class RunController {
                 row.finishedAt(), counts);
     }
 
-    private RunResponse toResponse(RunService.RunGraph graph) {
+    RunResponse toResponse(RunService.RunGraph graph) {
         RunRow run = graph.run();
         Map<String, Integer> counts = new LinkedHashMap<>();
         List<TaskResponse> tasks = graph.tasks().stream().map(this::toTask).toList();
@@ -141,15 +236,22 @@ class RunController {
         RunRepository.RunTriggerRow t = service.trigger(run.id());
         TriggerRef trigger = t == null ? null : new TriggerRef(t.id(), t.name(), t.kind(), t.firingId(), t.source(),
                 t.scheduledFor() == null ? null : ISO.format(t.scheduledFor().toInstant()));
+        RunRepository.RerunRow x = service.rerun(run.id());
+        RerunResponse rerun = x == null ? null : new RerunResponse(x.sourceRunId(), x.fromTaskKey(), x.fromTaskId(),
+                x.copied(), x.rerun(), x.run(), x.dropped(), x.createdAt());
+        List<RerunRefResponse> reruns = service.reruns(run.id()).stream()
+                .map(ref -> new RerunRefResponse(ref.runId(), ref.fromTaskKey(), ref.state(), ref.createdAt()))
+                .toList();
         return new RunResponse(run.id(), new WorkflowRef(run.workflowDefId(), run.workflowName(),
                 run.workflowVersion()), run.state(), json.tree(run.params()), run.createdAt(), run.finishedAt(),
-                counts, tasks, edges, fanOuts, trigger);
+                counts, tasks, edges, fanOuts, trigger, rerun, reruns, history.summary(run.id()));
     }
 
     private TaskResponse toTask(TaskRow t) {
         return new TaskResponse(t.id(), t.taskKey(), t.taskKey(), t.handler(), t.state(), t.attempt(),
                 t.maxAttempts(), t.availableAt(), t.leaseUntil(), t.workerId(), t.idempotencyKey(),
                 t.hasOutput(), t.error(), t.createdAt(), t.updatedAt(), t.startedAt(), t.finishedAt(),
-                t.fanOutKey() == null ? null : new FanOutRef(t.fanOutKey(), t.fanOutIndex()));
+                t.fanOutKey() == null ? null : new FanOutRef(t.fanOutKey(), t.fanOutIndex()),
+                t.copiedFromTaskId() == null ? null : new CopiedFrom(t.copiedFromRunId(), t.copiedFromTaskId()));
     }
 }

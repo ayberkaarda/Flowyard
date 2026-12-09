@@ -68,14 +68,14 @@ public class RunService {
     }
 
     /** Fan-out entries by key, in definition order. */
-    static Map<String, TaskDefinition> fanOuts(WorkflowDefinition definition) {
+    public static Map<String, TaskDefinition> fanOuts(WorkflowDefinition definition) {
         Map<String, TaskDefinition> fanOuts = new LinkedHashMap<>();
         definition.tasks().stream().filter(TaskDefinition::hasFanOut).forEach(t -> fanOuts.put(t.key(), t));
         return fanOuts;
     }
 
     /** Per fan-out key, the keys of the tasks that depend on it, in definition order. */
-    static Map<String, List<String>> joins(WorkflowDefinition definition,
+    public static Map<String, List<String>> joins(WorkflowDefinition definition,
             Map<String, TaskDefinition> fanOuts) {
         Map<String, List<String>> joins = new HashMap<>();
         for (TaskDefinition task : definition.tasks()) {
@@ -202,8 +202,25 @@ public class RunService {
 
     @Transactional(readOnly = true)
     public RunPage list(String workflowName, UUID triggerId, int page, int size) {
-        return new RunPage(runs.listRuns(workflowName, triggerId, size, (long) page * size), page, size,
-                runs.countRuns(workflowName, triggerId));
+        return list(workflowName, triggerId, null, page, size);
+    }
+
+    @Transactional(readOnly = true)
+    public RunPage list(String workflowName, UUID triggerId, UUID rerunOf, int page, int size) {
+        return new RunPage(runs.listRuns(workflowName, triggerId, rerunOf, size, (long) page * size), page, size,
+                runs.countRuns(workflowName, triggerId, rerunOf));
+    }
+
+    /** The re-run origin of the run (ADR 0009), or null. */
+    @Transactional(readOnly = true)
+    public RunRepository.RerunRow rerun(UUID runId) {
+        return runs.findRerun(runId).orElse(null);
+    }
+
+    /** The newest 20 re-runs of the run. */
+    @Transactional(readOnly = true)
+    public List<RunRepository.RerunRef> reruns(UUID runId) {
+        return runs.findReruns(runId, 20);
     }
 
     /** The trigger that started the run, if any (null once its firing row is pruned). */

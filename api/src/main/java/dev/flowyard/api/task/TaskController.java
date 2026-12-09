@@ -43,7 +43,11 @@ class TaskController {
             int maxAttempts, OffsetDateTime availableAt, OffsetDateTime leaseUntil, String workerId,
             String idempotencyKey, JsonNode input, JsonNode output, String error, OffsetDateTime createdAt,
             OffsetDateTime updatedAt, OffsetDateTime startedAt, OffsetDateTime finishedAt,
-            List<AttemptSummary> attempts, FanOutRef fanOut) {
+            List<AttemptSummary> attempts, FanOutRef fanOut, CopiedFrom copiedFrom) {
+    }
+
+    /** The row a re-run copied (ADR 0009), with the run it belonged to. */
+    record CopiedFrom(UUID runId, UUID taskId) {
     }
 
     record LogLine(long id, int attempt, OffsetDateTime ts, String level, String message) {
@@ -68,7 +72,8 @@ class TaskController {
                 t.maxAttempts(), t.availableAt(), t.leaseUntil(), t.workerId(), t.idempotencyKey(),
                 json.tree(t.input()), json.tree(t.output()), t.error(), t.createdAt(), t.updatedAt(), t.startedAt(),
                 t.finishedAt(), attempts, t.fanOutKey() == null ? null : new FanOutRef(t.fanOutKey(),
-                        t.fanOutIndex()));
+                        t.fanOutIndex()), t.copiedFromTaskId() == null ? null
+                        : new CopiedFrom(t.copiedFromRunId(), t.copiedFromTaskId()));
     }
 
     /**
