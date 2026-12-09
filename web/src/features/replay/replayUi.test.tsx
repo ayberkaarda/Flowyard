@@ -1,6 +1,6 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
-import { MemoryRouter, useLocation } from 'react-router';
+import { MemoryRouter, RouterProvider, createMemoryRouter, useLocation } from 'react-router';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { App } from '../../App';
 import { clearToken, storeToken } from '../../auth/token';
@@ -78,6 +78,31 @@ function renderAt(path: string) {
 }
 
 const location = () => screen.getByTestId('location').textContent;
+
+/** The app as main.tsx mounts it: on a data router. */
+function renderOnDataRouter(path: string) {
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  const router = createMemoryRouter(
+    [
+      {
+        path: '*',
+        element: (
+          <Toaster>
+            <App />
+            <LocationProbe />
+          </Toaster>
+        ),
+      },
+    ],
+    { initialEntries: [path] },
+  );
+  render(
+    <QueryClientProvider client={client}>
+      <RouterProvider router={router} />
+    </QueryClientProvider>,
+  );
+  return router;
+}
 
 const failedRun = () =>
   runBody({
@@ -162,6 +187,25 @@ describe('replay', () => {
     fireEvent.keyDown(slider, { key: 'End' });
     expect(slider).toHaveAttribute('aria-valuenow', '15');
     expect(screen.getByTestId('replay-run-state')).toHaveAttribute('data-state', 'SUCCEEDED');
+  });
+
+  it('keeps a task picked on the graph selected (the address is written only when the position moves)', async () => {
+    const router = renderOnDataRouter(`/runs/${RUN}?replay=8`);
+    await screen.findByRole('slider', { name: 'Change' });
+    let navigations = 0;
+    router.subscribe(() => {
+      navigations += 1;
+    });
+    const before = fetchMock.mock.calls.length;
+    fireEvent.click(within(screen.getByLabelText('Graph stub')).getByText('collect:PENDING'));
+    expect(await screen.findByTestId('replay-task')).toHaveTextContent('collect');
+    await new Promise((r) => setTimeout(r, 300));
+    expect(screen.getByTestId('replay-task')).toHaveTextContent('collect');
+    expect(location()).toContain('task=collect');
+    expect(location()).toContain('replay=8');
+    expect(screen.getByRole('button', { name: 'Re-run from here' })).toBeEnabled();
+    expect(fetchMock.mock.calls.length - before).toBeLessThan(10);
+    expect(navigations).toBeLessThan(5);
   });
 
   it('[ and ] move between the changes of the selected task', async () => {
