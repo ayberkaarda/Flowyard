@@ -96,6 +96,14 @@ public class ProblemHandler extends ResponseEntityExceptionHandler {
         return problem(HttpStatus.SERVICE_UNAVAILABLE, UNAVAILABLE, "Service unavailable", ex.getMessage());
     }
 
+    @ExceptionHandler(HttpProblemException.class)
+    ResponseEntity<ProblemDetail> httpProblem(HttpProblemException ex) {
+        ProblemDetail problem = problem(ex.status(), typeFor(ex.status()), ex.title(), ex.getMessage());
+        ResponseEntity.BodyBuilder response = ResponseEntity.status(ex.status());
+        ex.headers().forEach(response::header);
+        return response.body(problem);
+    }
+
     /** Anything unexpected: logged in full, answered without internals. */
     @ExceptionHandler(Exception.class)
     ProblemDetail unexpected(Exception ex) {
@@ -126,7 +134,7 @@ public class ProblemHandler extends ResponseEntityExceptionHandler {
         return response;
     }
 
-    static URI typeFor(HttpStatusCode status) {
+    public static URI typeFor(HttpStatusCode status) {
         return switch (status.value()) {
             case 400 -> BAD_REQUEST;
             case 401 -> UNAUTHORIZED;
