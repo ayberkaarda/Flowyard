@@ -10,6 +10,10 @@ the same types; a conversion error names the parameter (`parameter 'id' has an i
 value or Java types. A query parameter containing U+0000 (`%00`) is a `400` bad request (PostgreSQL text cannot
 hold it); in the path Tomcat refuses it with its own `400` page. Timestamps are ISO-8601 strings.
 
+The API may run as several replicas behind one proxy ([deployment.md](deployment.md#several-api-replicas)); every
+route works on every replica. Every response to a request that passed authentication carries
+`X-Flowyard-Instance: <instanceId>`, the replica that answered (rejected requests do not carry it).
+
 ## Authentication
 
 Every route requires the operator token: `Authorization: Bearer <token>`. The token is set with
@@ -44,9 +48,13 @@ request.
 `POST /events/tickets` (with the token) returns `201` and `{"ticket": "<43 url-safe characters>", "expiresAt":
 "..."}`. `GET /events?ticket=<ticket>&runId=` then opens the stream without a header. A ticket opens one stream,
 once, within 30 s (`FLOWYARD_EVENTS_TICKET_TTL`); an unknown, used or expired ticket is `401` problem+json before
-the stream starts. Tickets are random (256 bits), bound to nothing else, kept in the memory of the API instance that
-issued them (a restart invalidates them) and limited to 10,000 outstanding (`429` beyond). Fetch a new ticket before
-every (re)connect. A client that can send headers may also call `GET /events` with the token instead.
+the stream starts. A ticket is valid on every API replica and single use across them: it is a 128-bit random nonce
+with a 128-bit MAC (keyed from the operator token, so a forged or malformed ticket is refused without touching the
+database), stored in the database (its SHA-256 digest only) and deleted by the one stream it opens, on whichever
+replica. Expiry follows the database clock; a database crash invalidates outstanding tickets. At most 10,000
+unexpired tickets exist (`429` beyond); when the database cannot be reached, issuing or redeeming a ticket is `503`
+`unavailable`, not `401`. Fetch a new ticket before every (re)connect. A client that can send headers may also call
+`GET /events` with the token instead.
 
 ## REST
 
@@ -70,6 +78,7 @@ every (re)connect. A client that can send headers may also call `GET /events` wi
 | `POST /chaos/workers/{workerId}/kill?incarnation=` | `202` `{id, kind, target, seconds, ts}`; `404` when chaos is off or the worker (incarnation) is not live |
 | `POST /chaos/database/stall?seconds=5` | `202` `{id, kind, target, seconds, ts}`; `404` when chaos is off |
 | `GET /internals/claim-plan` | Plan of the claim query, see [Internals](#internals-get-internalsclaim-plan) |
+| `GET /cluster` | Control-plane replicas, leader and term, see [Cluster](#cluster) |
 
 ### Tasks in `GET /runs/{id}`
 
@@ -197,11 +206,38 @@ task table; `stallInProgress` is `true` from an accepted stall until its lock is
 | `POST /chaos/workers/{workerId}/kill?incarnation=` | `202`; that incarnation halts within about 500 ms (exit status 137, leases left to expire); without `incarnation`, the current live one | `404` chaos off, no live worker with this id, or `incarnation` is not the live one (for example already killed); `400` id longer than 200 characters or with control characters, `incarnation` not a UUID |
 | `POST /chaos/database/stall?seconds=N` | `202`; worker connections are terminated and `task_instance` is locked for `N` s | `404` chaos off; `400` `N` outside 1 to 15; `409` a stall is still running |
 
-Both are limited to one accepted action per 2 s per API instance (`FLOWYARD_CHAOS_MIN_INTERVAL`); a request
-within that window is `429` `too-many-requests` with `Retry-After` in seconds, and refused requests of any kind do
-not count. The `202` body is the recorded event: `{id, kind, target, seconds, ts}` with `kind` `worker.kill`
+Both are limited to one accepted action per 2 s per deployment, across every API replica
+(`FLOWYARD_CHAOS_MIN_INTERVAL`); a request within that window is `429` `too-many-requests` with `Retry-After` in
+seconds, and refused requests of any kind do not count. `409` and `stallInProgress` refer to a stall started by any
+replica. The `202` body is the recorded event: `{id, kind, target, seconds, ts}` with `kind` `worker.kill`
 (`target` the worker id, `seconds` `null`) or `database.stall` (`target` `task_instance`). The same event is
 streamed as `chaos.injected`.
+
+### Cluster
+
+`GET /cluster` (operator token) shows the control-plane replicas ([execution-model.md](execution-model.md#control-plane),
+[ADR 0007](adr/0007-highly-available-control-plane.md)):
+
+```json
+{"servedBy": "a1b2c3d4e5f6",
+ "leaderInstanceId": "0f9e8d7c6b5a",
+ "term": {"epoch": 7, "instanceId": "0f9e8d7c6b5a", "since": "2026-12-09T10:15:30.123Z"},
+ "instances": [{"instanceId": "0f9e8d7c6b5a", "role": "leader", "connectedAt": "..."},
+               {"instanceId": "a1b2c3d4e5f6", "role": "standby", "connectedAt": "..."}],
+ "timing": {"acquireIntervalMillis": 1000, "demoteAfterMillis": 4000, "sessionTimeoutMillis": 6000}}
+```
+
+- `servedBy`: the replica that answered.
+- `instances`: the replicas whose election connection is open, leader first, at most 50; `connectedAt` is when that
+  connection was opened. A replica that is gone disappears when its database session ends.
+- `leaderInstanceId`: the replica holding the leader lock now; `null` while nobody does (an election is under way).
+- `term`: the last term that began (`null` before the first). Right after a takeover it can still name the previous
+  leader for a moment, so show `leaderInstanceId` for "who" and `term` for the epoch and the time.
+- One read with a 1 s statement timeout; `503` `unavailable` when the database cannot answer. With
+  `flowyard.leader.enabled=false`, `instances` holds only this replica as `leader` and `term` is `null`.
+
+A dashboard reads `/cluster` when a stream opens, on `leader.changed` and every 5 s. An API without the endpoint
+answers `404`.
 
 ### Internals: `GET /internals/claim-plan`
 
@@ -255,7 +291,8 @@ data: {"runId":"...","taskId":"...","taskKey":"b","state":"RUNNING","previousSta
 
 ```
 
-`id` is a sequence number of the API instance (monotonic, restarts at 1 with the instance). Changes that depend on
+`id` is a sequence number of the API replica that serves the stream (monotonic, restarts at 1 with the replica; a
+reconnect may land on another replica, so clients reload instead of resuming by id). Changes that depend on
 each other arrive in the order they were committed: a change to a row after an earlier change to it, or a change
 made after another one was visible to it (the run finishing after its last task), is always sent later. Two
 concurrent changes that did not see each other may arrive in either order. A `: keepalive` comment is sent every 15 s (`FLOWYARD_EVENTS_KEEPALIVE`) so proxies keep the
@@ -271,6 +308,7 @@ connection open and a dead client is noticed.
 | `run.graph_extended` | `{runId, fanOut, source, joins, count, handler, maxAttempts, tasks: [{id, key, index, idempotencyKey}], ts}`: a fan-out was materialised, see below |
 | `stream.resync` | `{ts}`: the server's event reader reconnected or fell behind and events may have been lost; reload |
 | `chaos.injected` | `{id, kind, target, seconds, ts}`: a chaos action was accepted ([chaos.md](chaos.md)); no `runId`, so every stream receives it |
+| `leader.changed` | `{epoch, instanceId, ts}`: a control-plane term began on replica `instanceId` ([Cluster](#cluster)); no `runId`, so every stream receives it |
 
 `ts` is ISO-8601 in UTC with milliseconds and comes from the same clock as the rows: the timestamp the change
 wrote, taken with `clock_timestamp()` (the moment of the change, not the start of its transaction). It equals the
@@ -318,7 +356,9 @@ event as a row of the `event_outbox` table ([ADR 0005](adr/0005-event-delivery-w
   (lease event);
 - `run`, after insert and after a change of `state`;
 - `task_log`, after insert;
-- `chaos_event`, after insert (`V10__chaos.sql`).
+- `chaos_event`, after insert (`V10__chaos.sql`);
+- `control_plane_leader`, after an update of the epoch (`V12__control_plane.sql`): `leader.changed`, written in the
+  transaction that starts the term.
 
 The row is part of the transaction that made the change, so it becomes visible when that transaction commits and
 never for a rollback: the stream never shows a change that did not happen. The triggers used to call `pg_notify`;
@@ -332,10 +372,12 @@ since then, in id order, so a transaction that wrote early and committed late is
 of being skipped, and each event is delivered exactly once. When the connection breaks it is re-opened with a
 doubling backoff (200 ms up to 5 s), and every stream gets `stream.resync`; the same happens when two polls were
 more than half the cleanup interval apart, or after a database restart (the outbox is `UNLOGGED`, events are not
-kept across a crash). Several API instances each read every event and number them on their own.
+kept across a crash). Several API replicas each read every event and number them on their own. A stream that was
+connected to a replica that died receives `leader.changed` only if it reconnected before the new term's event was
+read, so clients also read `GET /cluster` whenever a stream opens.
 
-A cleaner in every API instance deletes outbox rows older than 30 s, every 10 s, and only rows whose transaction
-had already completed at its previous pass, so it never deletes a row a healthy reader has not read yet. If no API
+The control-plane leader's cleaner deletes outbox rows older than 30 s, every 10 s, and only rows whose transaction
+had already completed at its previous pass (a new leader's first pass deletes nothing), so it never deletes a row a healthy reader has not read yet. If no API
 runs, workers keep writing rows; the first pass after the API starts removes them in batches, and
 `flowyard_events_outbox_oldest_seconds` shows the backlog. The cleaner runs on its own thread and deletes at most
 100,000 rows per pass (`outbox-cleanup-batch` x `outbox-cleanup-max-batches`), so a backlog never delays the

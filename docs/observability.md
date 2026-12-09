@@ -40,8 +40,11 @@ server:
 
 ## Metrics
 
-Names as Prometheus shows them. API meters describe the whole system (one API instance); worker meters carry a
-`worker_id` label. Every service also has the standard JVM, process, HikariCP and `http_server_requests_seconds`
+Names as Prometheus shows them. Worker meters carry a `worker_id` label. The API may run as several replicas
+([deployment.md](deployment.md#several-api-replicas)), each scraped on its own: per-replica counters (reaper,
+retries, events) are summed as before, the database gauges are exported by the control-plane leader only and are
+aggregated with `max by (state)`, so the seconds in which two replicas overlap during a failover cannot double a
+value. Every service also has the standard JVM, process, HikariCP and `http_server_requests_seconds`
 meters. All histograms publish buckets (`_bucket`, `_count`, `_sum`), so quantiles are computed in Prometheus with
 `histogram_quantile` and aggregate correctly over workers.
 
@@ -49,20 +52,29 @@ meters. All histograms publish buckets (`_bucket`, `_count`, `_sum`), so quantil
 
 | Metric | Type | Meaning |
 |---|---|---|
-| `flowyard_tasks{state}` | gauge | Task instances per state (`PENDING`, `READY`, `RUNNING`, `SUCCEEDED`, `DEAD`, `CANCELLED`, `UPSTREAM_FAILED`, `FAILED_RETRYABLE`). Every state has a series. |
-| `flowyard_runs{state}` | gauge | Runs per state. |
-| `flowyard_dead_letters` | gauge | Rows in the dead-letter queue. |
+| `flowyard_tasks{state}` | gauge | Task instances per state (`PENDING`, `READY`, `RUNNING`, `SUCCEEDED`, `DEAD`, `CANCELLED`, `UPSTREAM_FAILED`, `FAILED_RETRYABLE`). Every state has a series. Leader only. |
+| `flowyard_runs{state}` | gauge | Runs per state. Leader only. |
+| `flowyard_dead_letters` | gauge | Rows in the dead-letter queue. Leader only. |
 | `flowyard_reaper_reclaimed_total` | counter | Expired leases the lease reaper reclaimed (retried or dead-lettered). |
+| `flowyard_sweep_repairs_total` | counter | Repairs made by this replica's safety sweep (promotions, upstream failures, finished runs); grows on the leader only. |
 | `flowyard_retries_scheduled_total{kind}` | counter | Retries scheduled by the shared retry policy, by failure kind. The API counts `LEASE_EXPIRED` (reaper); workers count `HANDLER_ERROR` and `ATTEMPT_TIMEOUT`. Sum over jobs for the total. |
 | `flowyard_sse_subscribers` | gauge | Open event streams (`GET /events`). |
 | `flowyard_events_published_total` | counter | Events handed to the event stream fan-out. |
 | `flowyard_events_poll_seconds` | histogram | Duration of one event outbox poll; recorded only while streams are open (every 20 ms then). |
 | `flowyard_events_batch_size` | histogram | Outbox rows delivered by one poll. |
 | `flowyard_events_resync_total` | counter | `stream.resync` events sent: the event reader reconnected (connection lost, database restarted) or did not poll for half the cleanup interval. |
-| `flowyard_events_outbox_oldest_seconds` | gauge | Age of the oldest `event_outbox` row, refreshed by every cleaner pass (10 s). Stays near the 30 s retention; growth means the cleaner is not keeping up or did not run. |
+| `flowyard_events_outbox_oldest_seconds` | gauge | Age of the oldest `event_outbox` row, refreshed by every cleaner pass (10 s) on every replica. Stays near the 30 s retention; growth means the leader's cleaner is not keeping up or did not run. |
+| `flowyard_leader{instance_id}` | gauge | 1 while this replica's leadership term is current, else 0. `sum(flowyard_leader)` is 1 in a healthy cluster. |
+| `flowyard_leader_epoch` | gauge | Epoch of the current term, 0 on a standby; `max` is the cluster's epoch. |
+| `flowyard_leader_acquisitions_total` | counter | Terms this replica started. |
+| `flowyard_leader_losses_total{reason}` | counter | Terms it lost: `connection`, `deposed`, `shutdown`. |
+| `flowyard_leader_loop_last_pass_timestamp_seconds{loop}` | gauge | Unix time of the last finished pass of `reaper`, `sweep`, `outbox-cleaner`, `gauges` on this replica (a series appears with the loop's first pass). |
 
-The three database gauges are refreshed in the background, never on a scrape (a scrape only reads memory), on two
-schedules so the frequent refresh stays cheap however long the history grows:
+The control-plane labels are `instance_id` and `loop` because Prometheus owns `instance` and `job`.
+
+The three database gauges are refreshed in the background by the control-plane leader, never on a scrape (a scrape
+only reads memory), on two schedules so the frequent refresh stays cheap however long the history grows. They are
+registered when a term begins and removed when it ends, so a standby exports no such series:
 
 | Series | Refreshed every | Query cost |
 |---|---|---|
@@ -71,7 +83,7 @@ schedules so the frequent refresh stays cheap however long the history grows:
 
 The active series are what queue-depth alerts and dashboards use and are at most one short interval old. For
 throughput, prefer `rate(flowyard_claimed_tasks_total[...])` over differences of the terminal gauges, which move in
-steps of the slower interval. Both schedules run once at startup. A failed refresh keeps the last values.
+steps of the slower interval. Both schedules run once when a term begins. A failed refresh keeps the last values.
 
 ### Worker
 
@@ -87,9 +99,9 @@ steps of the slower interval. Both schedules run once at startup. A failed refre
 ### Example queries
 
 ```promql
-# Queue depth: claimable tasks, and work not yet finished
-sum(flowyard_tasks{state="READY"})
-sum(flowyard_tasks{state=~"READY|RUNNING|PENDING"})
+# Queue depth: claimable tasks, and work not yet finished (leader-only gauges: max by state, then sum)
+max by (state) (flowyard_tasks{state="READY"})
+sum(max by (state) (flowyard_tasks{state=~"READY|RUNNING|PENDING"}))
 
 # Claim latency p50 / p99 over all workers
 histogram_quantile(0.50, sum by (le) (rate(flowyard_claim_duration_seconds_bucket[1m])))
@@ -111,7 +123,17 @@ sum by (worker_id) (rate(flowyard_claimed_tasks_total[1m]))
 # Queue wait p99 and busy slots
 histogram_quantile(0.99, sum by (le) (rate(flowyard_task_queue_wait_seconds_bucket[1m])))
 sum by (worker_id) (flowyard_worker_slots_busy)
+
+# Control plane: leaders (1 when healthy; alert when != 1 for 30 s), handovers in the last hour, and the time since
+# each leader-only loop last finished a pass (its peak during a failover is the time nobody did the work)
+sum(flowyard_leader)
+sum(increase(flowyard_leader_acquisitions_total[1h]))
+time() - max by (loop) (flowyard_leader_loop_last_pass_timestamp_seconds)
 ```
+
+Grafana's dashboard has a "Control plane" row with these: a state timeline of `flowyard_leader` by `instance_id`,
+the leader count (green at 1), the handovers and the seconds since the last pass per loop. The log lines
+`Leadership acquired: epoch N` and `Leadership lost (reason)` mark every handover.
 
 ## Tracing
 
@@ -179,3 +201,6 @@ table, not a request.
   children (in-memory span exporter).
 - `StopWorkerContainerIT` (container test): a real worker process scraped on its management port, then stopped with
   SIGTERM ([deployment.md](deployment.md#graceful-shutdown)).
+- `StandbyIT` (API): a leader and a standby as two application contexts on one database; only the leader exports the
+  database gauges, the standby still exports the outbox age and `flowyard_leader{instance_id="..."} 0.0`; after the
+  takeover the roles are swapped.
