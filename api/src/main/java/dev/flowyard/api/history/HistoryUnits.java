@@ -12,7 +12,9 @@ import org.springframework.jdbc.core.simple.JdbcClient;
  * The statements of one sequencer unit (ADR 0009, "Sequencer"), run inside the caller's transaction on the caller's
  * connection: the history lock, the meta row, discard, stage and move. Shared by {@link HistorySequencer} (one unit
  * per transaction, under a ripe mark) and {@link HistoryLineage} (the rebase after a logical restore, which admits
- * everything under an exclusive inbox lock). Every statement reads or writes at most {@code K + G} rows.
+ * everything under an exclusive inbox lock). Every statement reads or writes at most {@code K + G} rows: the deletes
+ * take their keys as arrays ({@code = ANY (ARRAY(...))}), index conditions whatever the table statistics, so the
+ * planner cannot turn them into a join over the whole inbox.
  */
 final class HistoryUnits {
 
@@ -28,15 +30,18 @@ final class HistoryUnits {
 
     static final String DISCARD_PENDING = """
             WITH d AS (DELETE FROM run_history_pending p
-                       WHERE p.run_id = :runId AND p.last_id IN (SELECT q.last_id FROM run_history_pending q
-                                                                 WHERE q.run_id = :runId ORDER BY q.last_id LIMIT :k)
+                       WHERE p.run_id = :runId
+                         AND p.last_id = ANY (ARRAY(SELECT q.last_id FROM run_history_pending q
+                                                   WHERE q.run_id = :runId ORDER BY q.last_id LIMIT :k))
                        RETURNING 1)
             SELECT count(*) FROM d""";
 
     static final String DISCARD_INBOX = """
-            WITH victims AS (SELECT xid, id FROM run_history_inbox WHERE run_id = :runId ORDER BY xid, id LIMIT :k),
-                 d AS (DELETE FROM run_history_inbox i USING victims v
-                       WHERE i.run_id = :runId AND i.xid = v.xid AND i.id = v.id RETURNING 1)
+            WITH d AS (DELETE FROM run_history_inbox i
+                       WHERE i.run_id = :runId
+                         AND i.ctid = ANY (ARRAY(SELECT v.ctid FROM run_history_inbox v WHERE v.run_id = :runId
+                                                 ORDER BY v.xid, v.id LIMIT :k))
+                       RETURNING 1)
             SELECT count(*) FROM d""";
 
     static final String DISCARDED = """
@@ -87,9 +92,10 @@ final class HistoryUnits {
             picked AS (SELECT last_id, xid, upto - entries AS before, row_number() OVER (ORDER BY last_id) AS g,
                               :nextSeq + upto - 1 <= :maxEntries AS keep
                        FROM p WHERE upto - entries < :k),
-            gone AS (DELETE FROM run_history_pending d USING picked p
-                     WHERE d.run_id = :runId AND d.last_id = p.last_id),
-            moved AS (DELETE FROM run_history_inbox i USING picked p WHERE i.run_id = :runId AND i.xid = p.xid
+            gone AS (DELETE FROM run_history_pending d
+                     WHERE d.run_id = :runId AND d.last_id = ANY (ARRAY(SELECT last_id FROM picked))),
+            moved AS (DELETE FROM run_history_inbox i
+                      WHERE i.run_id = :runId AND i.xid = ANY (ARRAY(SELECT xid FROM picked))
                       RETURNING i.xid, i.id, i.kind, i.task_id, i.task_key, i.cause, i.ts,
                                 flowyard_history_entry_data(i) AS data),
             ins AS (INSERT INTO run_history (run_id, seq, tx, tx_end, inbox_id, kind, task_id, task_key, cause, ts, data)
