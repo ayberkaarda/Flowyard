@@ -34,6 +34,8 @@ public class ApiTokenFilter extends OncePerRequestFilter {
     static final Set<String> OPEN_PROBES = Set.of("/actuator/health", "/actuator/health/liveness",
             "/actuator/health/readiness");
     static final String EVENTS = "/events";
+    /** Request attribute set to {@code TRUE} when the request presented a valid token or ticket. */
+    public static final String AUTHENTICATED = ApiTokenFilter.class.getName() + ".authenticated";
     private static final String BEARER = "Bearer ";
 
     static final Duration LOG_WINDOW = Duration.ofMinutes(1);
@@ -57,10 +59,30 @@ public class ApiTokenFilter extends OncePerRequestFilter {
         String path = request.getRequestURI().substring(request.getContextPath().length());
         boolean get = "GET".equals(request.getMethod());
         boolean read = get || "HEAD".equals(request.getMethod());
-        if ((read && OPEN_PROBES.contains(path)) || hasValidToken(request)
-                || (get && EVENTS.equals(path) && tickets.redeem(request.getParameter("ticket")))) {
+        if (read && OPEN_PROBES.contains(path)) {
             chain.doFilter(request, response);
             return;
+        }
+        if (hasValidToken(request)) {
+            request.setAttribute(AUTHENTICATED, Boolean.TRUE);
+            chain.doFilter(request, response);
+            return;
+        }
+        if (get && EVENTS.equals(path)) {
+            boolean redeemed;
+            try {
+                redeemed = tickets.redeem(request.getParameter("ticket"));
+            } catch (EventTickets.StoreUnavailableException e) {
+                log.warn("Event stream ticket could not be checked: {}", e.getCause().getMessage());
+                problem(response, HttpStatus.SERVICE_UNAVAILABLE, ProblemHandler.UNAVAILABLE, "Service unavailable",
+                        e.getMessage());
+                return;
+            }
+            if (redeemed) {
+                request.setAttribute(AUTHENTICATED, Boolean.TRUE);
+                chain.doFilter(request, response);
+                return;
+            }
         }
         logRejection(request, path);
         unauthorized(response);
@@ -97,11 +119,19 @@ public class ApiTokenFilter extends OncePerRequestFilter {
     }
 
     private void unauthorized(HttpServletResponse response) throws IOException {
-        ProblemDetail problem = ProblemDetail.forStatus(HttpStatus.UNAUTHORIZED);
-        problem.setType(ProblemHandler.UNAUTHORIZED);
-        problem.setTitle("Unauthorized");
-        response.setStatus(HttpStatus.UNAUTHORIZED.value());
         response.setHeader(HttpHeaders.WWW_AUTHENTICATE, "Bearer");
+        problem(response, HttpStatus.UNAUTHORIZED, ProblemHandler.UNAUTHORIZED, "Unauthorized", null);
+    }
+
+    private void problem(HttpServletResponse response, HttpStatus status, java.net.URI type, String title,
+            String detail) throws IOException {
+        ProblemDetail problem = ProblemDetail.forStatus(status);
+        problem.setType(type);
+        problem.setTitle(title);
+        if (detail != null) {
+            problem.setDetail(detail);
+        }
+        response.setStatus(status.value());
         response.setContentType(MediaType.APPLICATION_PROBLEM_JSON_VALUE);
         mapper.writeValue(response.getOutputStream(), problem);
     }

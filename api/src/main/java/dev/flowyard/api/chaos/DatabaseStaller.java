@@ -1,5 +1,6 @@
 package dev.flowyard.api.chaos;
 
+import dev.flowyard.api.leader.AdvisoryLocks;
 import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.PreparedStatement;
@@ -7,18 +8,24 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.Properties;
-import java.util.concurrent.atomic.AtomicBoolean;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.boot.autoconfigure.jdbc.JdbcConnectionDetails;
+import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.stereotype.Component;
 
 /**
  * The database stall: on its own connection outside the pool, terminates the workers' backends, then holds an
  * {@code ACCESS EXCLUSIVE} lock on {@code task_instance} for N seconds inside a transaction that is rolled back.
  * Every bound is enforced by the database as well: {@code pg_sleep} ends the hold, {@code statement_timeout} caps
- * each statement, and an API that dies mid-stall closes the connection, which releases the lock. At most one stall
- * runs at a time.
+ * each statement, and an API that dies mid-stall closes the connection, which releases the lock.
+ *
+ * <p>At most one stall runs at a time across every API replica (ADR 0007): the stall's connection holds the session
+ * advisory lock {@code (CLASS, CHAOS_STALL)} from before the action is accepted until the stall ends, and
+ * {@link #inProgress()} asks {@code pg_locks} whether any session holds it, so every replica reports the same and the
+ * database clears it when the stalling replica dies. The stall never touches the election connections (it terminates
+ * {@code flowyard-worker*} backends only) and the leader's probe does not read {@code task_instance}, so a stall does
+ * not cost the leadership.
  */
 @Component
 class DatabaseStaller {
@@ -30,41 +37,80 @@ class DatabaseStaller {
     private static final Logger log = LoggerFactory.getLogger(DatabaseStaller.class);
     private static final String LOCK_TIMEOUT = "5s";
 
-    private final JdbcConnectionDetails database;
-    private final AtomicBoolean busy = new AtomicBoolean();
+    static final String TRY_SLOT = "SELECT pg_try_advisory_lock(" + AdvisoryLocks.CLASS + ", "
+            + AdvisoryLocks.CHAOS_STALL + ")";
+    static final String SLOT_HELD = "SELECT EXISTS (SELECT 1 FROM pg_locks l WHERE "
+            + AdvisoryLocks.heldInThisDatabase(AdvisoryLocks.CHAOS_STALL) + ")";
 
-    DatabaseStaller(JdbcConnectionDetails database) {
-        this.database = database;
-    }
+    /** The stall slot: the open stall connection that holds the slot lock. Closing it frees the slot. */
+    static final class Slot implements AutoCloseable {
+        private final Connection connection;
 
-    /** Claims the single stall slot; false while another stall has not finished. */
-    boolean tryBegin() {
-        return busy.compareAndSet(false, true);
-    }
+        private Slot(Connection connection) {
+            this.connection = connection;
+        }
 
-    /** Gives the slot back without stalling (the action was refused after {@link #tryBegin()}). */
-    void abandon() {
-        busy.set(false);
-    }
-
-    boolean inProgress() {
-        return busy.get();
-    }
-
-    /** Runs the stall on a background thread and frees the slot when it ends. Call after {@link #tryBegin()}. */
-    void start(int seconds) {
-        Thread.ofVirtual().name("chaos-database-stall").start(() -> {
+        @Override
+        public void close() {
             try {
-                stall(seconds);
+                connection.close();
+            } catch (SQLException e) {
+                // the session ends anyway
+            }
+        }
+    }
+
+    private final JdbcConnectionDetails database;
+    private final JdbcClient jdbc;
+
+    DatabaseStaller(JdbcConnectionDetails database, JdbcClient jdbc) {
+        this.database = database;
+        this.jdbc = jdbc;
+    }
+
+    /**
+     * Opens the stall connection and takes the cluster-wide stall slot on it; {@code null} while another stall (of
+     * any replica) has not finished.
+     */
+    Slot tryBegin() {
+        Connection c = null;
+        try {
+            c = connect();
+            boolean granted;
+            try (Statement s = c.createStatement(); ResultSet rs = s.executeQuery(TRY_SLOT)) {
+                rs.next();
+                granted = rs.getBoolean(1);
+            }
+            if (!granted) {
+                c.close();
+                return null;
+            }
+            return new Slot(c);
+        } catch (SQLException e) {
+            if (c != null) {
+                new Slot(c).close();
+            }
+            throw new IllegalStateException("could not open the stall connection: " + e.getMessage(), e);
+        }
+    }
+
+    /** Whether any session holds the stall slot. */
+    boolean inProgress() {
+        return Boolean.TRUE.equals(jdbc.sql(SLOT_HELD).query(Boolean.class).single());
+    }
+
+    /** Runs the stall on a background thread, which closes the slot's connection when it ends. */
+    void start(Slot slot, int seconds) {
+        Thread.ofVirtual().name("chaos-database-stall").start(() -> {
+            try (slot) {
+                stall(slot.connection, seconds);
             } catch (SQLException | RuntimeException e) {
                 log.warn("Chaos: database stall ended early: {}", e.getMessage());
-            } finally {
-                busy.set(false);
             }
         });
     }
 
-    private void stall(int seconds) throws SQLException {
+    private Connection connect() throws SQLException {
         Properties props = new Properties();
         if (database.getUsername() != null) {
             props.setProperty("user", database.getUsername());
@@ -74,27 +120,29 @@ class DatabaseStaller {
         }
         props.setProperty("ApplicationName", "flowyard-chaos");
         props.setProperty("connectTimeout", "5");
-        props.setProperty("socketTimeout", Integer.toString(seconds + 30));
-        try (Connection c = DriverManager.getConnection(database.getJdbcUrl(), props)) {
-            c.setAutoCommit(false);
-            try {
-                setLocal(c, "lock_timeout", LOCK_TIMEOUT);
-                setLocal(c, "statement_timeout", (seconds + 10) + "s");
-                int terminated = terminateWorkerBackends(c);
-                long start = System.nanoTime();
-                try (Statement s = c.createStatement()) {
-                    s.execute("LOCK TABLE task_instance IN ACCESS EXCLUSIVE MODE");
-                }
-                log.warn("Chaos: terminated {} worker connection(s); task_instance locked for {} s", terminated,
-                        seconds);
-                try (PreparedStatement sleep = c.prepareStatement("SELECT pg_sleep(?)")) {
-                    sleep.setInt(1, seconds);
-                    sleep.execute();
-                }
-                log.warn("Chaos: database stall over after {} ms", (System.nanoTime() - start) / 1_000_000);
-            } finally {
-                c.rollback();
+        props.setProperty("socketTimeout", Integer.toString(ChaosProperties.MAX_STALL_SECONDS + 30));
+        return DriverManager.getConnection(database.getJdbcUrl(), props);
+    }
+
+    private static void stall(Connection c, int seconds) throws SQLException {
+        c.setAutoCommit(false);
+        try {
+            setLocal(c, "lock_timeout", LOCK_TIMEOUT);
+            setLocal(c, "statement_timeout", (seconds + 10) + "s");
+            int terminated = terminateWorkerBackends(c);
+            long start = System.nanoTime();
+            try (Statement s = c.createStatement()) {
+                s.execute("LOCK TABLE task_instance IN ACCESS EXCLUSIVE MODE");
             }
+            log.warn("Chaos: terminated {} worker connection(s); task_instance locked for {} s", terminated,
+                    seconds);
+            try (PreparedStatement sleep = c.prepareStatement("SELECT pg_sleep(?)")) {
+                sleep.setInt(1, seconds);
+                sleep.execute();
+            }
+            log.warn("Chaos: database stall over after {} ms", (System.nanoTime() - start) / 1_000_000);
+        } finally {
+            c.rollback();
         }
     }
 

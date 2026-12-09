@@ -4,6 +4,7 @@ import dev.flowyard.common.execution.AttemptFailures.FailedAttempt;
 import dev.flowyard.common.execution.AttemptFailures.Outcome;
 import java.util.List;
 import java.util.UUID;
+import java.util.function.BooleanSupplier;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.transaction.support.TransactionTemplate;
 
@@ -59,16 +60,28 @@ public final class LeaseReaper {
      * is handled in its own transaction; a task that cannot be reaped is counted in {@code failed} and skipped.
      */
     public Reaped reap() {
+        return reap(() -> true);
+    }
+
+    /**
+     * Like {@link #reap()}, but asks {@code proceed} before every batch and before every task: once it answers
+     * false the pass ends, so a caller that stops being entitled to the work (a control-plane leader whose term
+     * ended) does at most the unit already in flight.
+     */
+    public Reaped reap(BooleanSupplier proceed) {
         int retried = 0;
         int dead = 0;
         int skipped = 0;
         int failed = 0;
-        for (int batch = 0; batch < maxBatches; batch++) {
+        for (int batch = 0; batch < maxBatches && proceed.getAsBoolean(); batch++) {
             List<Expired> expired = jdbc.sql(ExecutionSql.EXPIRED_LEASES)
                     .param("limit", batchSize)
                     .query(Expired.class)
                     .list();
             for (Expired task : expired) {
+                if (!proceed.getAsBoolean()) {
+                    return new Reaped(retried, dead, skipped, failed);
+                }
                 Outcome outcome;
                 try {
                     outcome = tx.execute(status -> failures.record(

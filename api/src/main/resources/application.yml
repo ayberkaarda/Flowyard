@@ -43,8 +43,20 @@ management:
 # FLOWYARD_HANDLERS_KNOWN / FLOWYARD_HANDLERS_ADDITIONAL (comma-separated).
 
 # Safety sweep re-applying child promotion and run completion, and the lease reaper that reclaims tasks of
-# workers that stopped heartbeating. Both run in this (single) API instance.
+# workers that stopped heartbeating. Both run on the control-plane leader only (ADR 0007), like the outbox cleaner's
+# deletes and the database gauges.
 flowyard:
+  # Id of this API replica (1 to 40 of [A-Za-z0-9._-]); default the host name (the container id in docker compose).
+  instance-id: ${FLOWYARD_INSTANCE_ID:}
+  # Leader election among API replicas (docs/deployment.md#several-api-replicas). Startup refuses
+  # probe-interval < 200ms, demote-after < 2 x probe-interval + 1s, session-timeout < demote-after + 1s and
+  # acquire-interval >= session-timeout. enabled=false: no election, this replica always leads (one replica only).
+  leader:
+    enabled: true
+    acquire-interval: ${FLOWYARD_LEADER_ACQUIRE_INTERVAL:1s}
+    probe-interval: ${FLOWYARD_LEADER_PROBE_INTERVAL:1s}
+    demote-after: ${FLOWYARD_LEADER_DEMOTE_AFTER:4s}
+    session-timeout: ${FLOWYARD_LEADER_SESSION_TIMEOUT:6s}
   management:
     port: ${FLOWYARD_MANAGEMENT_PORT:9464}
   # Gauges read from the database (tasks and runs by state, dead letters) are refreshed on these intervals, not on

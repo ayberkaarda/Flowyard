@@ -84,6 +84,18 @@ public class ProblemHandler extends ResponseEntityExceptionHandler {
         return problem(HttpStatus.TOO_MANY_REQUESTS, TOO_MANY_REQUESTS, "Too many requests", ex.getMessage());
     }
 
+    @ExceptionHandler(EventTickets.StoreUnavailableException.class)
+    ProblemDetail ticketStoreUnavailable(EventTickets.StoreUnavailableException ex) {
+        log.warn("Event ticket store unavailable: {}", ex.getCause() == null ? "" : ex.getCause().getMessage());
+        return problem(HttpStatus.SERVICE_UNAVAILABLE, UNAVAILABLE, "Service unavailable", ex.getMessage());
+    }
+
+    @ExceptionHandler(ServiceUnavailableException.class)
+    ProblemDetail unavailable(ServiceUnavailableException ex) {
+        log.warn("{}: {}", ex.getMessage(), ex.getCause() == null ? "" : ex.getCause().getMessage());
+        return problem(HttpStatus.SERVICE_UNAVAILABLE, UNAVAILABLE, "Service unavailable", ex.getMessage());
+    }
+
     /** Anything unexpected: logged in full, answered without internals. */
     @ExceptionHandler(Exception.class)
     ProblemDetail unexpected(Exception ex) {

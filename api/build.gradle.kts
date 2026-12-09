@@ -47,9 +47,11 @@ tasks.named<Test>("test") {
 }
 
 val workerJar = project(":worker").tasks.named<Jar>("bootJar").flatMap { it.archiveFile }
+// The failover test runs the API itself in containers (several replicas).
+val apiJar = tasks.named<Jar>("bootJar").flatMap { it.archiveFile }
 
 val containerTest by tasks.registering(Test::class) {
-    description = "Runs the integration tests that start worker containers (needs Docker)."
+    description = "Runs the integration tests that start worker and API containers (needs Docker)."
     group = LifecycleBasePlugin.VERIFICATION_GROUP
     testClassesDirs = sourceSets.test.get().output.classesDirs
     classpath = sourceSets.test.get().runtimeClasspath
@@ -58,8 +60,10 @@ val containerTest by tasks.registering(Test::class) {
     }
     shouldRunAfter(tasks.named("test"))
     inputs.file(workerJar).withPropertyName("workerJar").withPathSensitivity(PathSensitivity.NONE)
+    inputs.file(apiJar).withPropertyName("apiJar").withPathSensitivity(PathSensitivity.NONE)
     jvmArgumentProviders.add(CommandLineArgumentProvider {
-        listOf("-Dflowyard.worker-jar=" + workerJar.get().asFile.absolutePath)
+        listOf("-Dflowyard.worker-jar=" + workerJar.get().asFile.absolutePath,
+            "-Dflowyard.api-jar=" + apiJar.get().asFile.absolutePath)
     })
 }
 
