@@ -509,3 +509,11 @@ Gradle task, which `check` and `build` include (CI runs it); skip it locally wit
 `./gradlew build -x containerTest`. `LeaderFailoverContainerIT` runs the API boot jar itself in containers (two and
 then three replicas): SIGKILL of the leader and of the worker holding a task, `docker pause` of the leader and a
 PostgreSQL restart; the handover times it measures are logged.
+
+## Trigger firings
+
+The API creates a run when a cron slot, manual trigger action or authenticated webhook delivery fires. Cron slots are checked by the control-plane leader. For a cron slot or webhook delivery, the API locks the trigger row and makes its final decision using the database clock. Run creation and the firing-history row are written in the same transaction. A unique key on `(trigger_id, scheduled_for)` protects each cron slot; a unique key on `(trigger_id, dedupe_key)` protects each webhook delivery. These database constraints keep two leaders, retries and failover from committing two runs for the same slot or delivery.
+
+Run creation is enclosed in a savepoint. If workflow validation or run creation fails, the savepoint is rolled back and the outer transaction records a `FAILED` firing without a run. A missed slot handled by `SKIP` records a `SKIPPED` firing. If the transaction itself fails, its run and firing row both roll back, so the scheduler or sender can retry the same slot or delivery safely. The webhook deduplication key uses the timestamp and raw body, so a retry with those same signed bytes returns the original firing result.
+
+A successful run and its `STARTED` firing commit together. The run's state event is published before its `trigger.fired` event, which includes the run id. Run and task execution after creation follow the same worker claim, lease, retry and completion rules described above; trigger-level exactly-once creation does not make task handler side effects exactly once.
