@@ -38,23 +38,24 @@ vi.mock('../dag/DagView', () => ({
   ),
 }));
 
-type Answer = { status?: number; body: unknown };
+type Answer = { status?: number; body: unknown; raw?: string; headers?: Record<string, string> };
 type Route = (url: URL, init?: RequestInit) => Answer;
 
 const NEW_RUN = '9d2e4100-0000-4000-8000-000000000002';
 let routes: Record<string, Route>;
-const posts: { url: string; key: string | null; body: unknown }[] = [];
+const posts: { url: string; key: string | null; body: unknown; raw: string }[] = [];
 
 const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
   const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.href : input.url, 'http://localhost');
   const route = routes[`${init?.method ?? 'GET'} ${url.pathname}`];
   if (init?.method === 'POST') {
-    posts.push({ url: url.pathname, key: new Headers(init.headers).get('Idempotency-Key'), body: JSON.parse(typeof init.body === 'string' ? init.body : 'null') as unknown });
+    const raw = typeof init.body === 'string' ? init.body : 'null';
+    posts.push({ url: url.pathname, key: new Headers(init.headers).get('Idempotency-Key'), body: JSON.parse(raw) as unknown, raw });
   }
   if (!route) return new Response(JSON.stringify({ title: 'Not found', status: 404 }), { status: 404, headers: { 'Content-Type': 'application/problem+json' } });
   await Promise.resolve();
-  const { status = 200, body } = route(url, init);
-  return new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } });
+  const { status = 200, body, raw, headers = {} } = route(url, init);
+  return new Response(raw ?? JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json', ...headers } });
 });
 
 function LocationProbe() {
@@ -234,6 +235,17 @@ describe('replay', () => {
     });
   });
 
+  it('shows a failed page of the first load instead of the loading screen', async () => {
+    routes[`GET /api/runs/${RUN}/history`] = (url) => {
+      const afterSeq = Number(url.searchParams.get('afterSeq') ?? 0);
+      if (afterSeq > 0) return { status: 400, body: { title: 'Bad request', status: 400, detail: 'limit out of range' } };
+      return { body: page({ afterSeq, limit: 5 }) };
+    };
+    renderAt(`/runs/${RUN}?replay=3`);
+    expect(await screen.findByText("The run's history didn't load.")).toBeInTheDocument();
+    expect(screen.queryByTestId('replay-loading')).toBeNull();
+  });
+
   it('switches from the live view to Replay', async () => {
     renderAt(`/runs/${RUN}`);
     fireEvent.click(await screen.findByRole('button', { name: 'Replay' }));
@@ -306,6 +318,24 @@ describe('re-run from here', () => {
     fireEvent.click(within(dialog).getByTestId('rerun-submit'));
     await waitFor(() => {
       expect(posts[0]?.body).toEqual({ fromTask: 'collect', params: { bucket: 'retry' } });
+    });
+  });
+
+  it('keeps exact numbers of the source params when another field is edited', async () => {
+    const raw = JSON.stringify(failedRun()).replace('"params":{"bucket":"in"}', '"params":{"bucket":"in","seed":9007199254740993,"ratio":1.10}');
+    routes[`GET /api/runs/${RUN}`] = () => ({ body: null, raw });
+    renderAt(`/runs/${RUN}?task=collect`);
+    fireEvent.click(await screen.findByRole('button', { name: 'Re-run from here' }));
+    const dialog = await screen.findByTestId('rerun-dialog');
+    await within(dialog).findByTestId('rerun-counts');
+    const editor = within(dialog).getByLabelText('Params');
+    await waitFor(() => {
+      expect(editor).toHaveValue('{\n  "bucket": "in",\n  "seed": 9007199254740993,\n  "ratio": 1.10\n}');
+    });
+    fireEvent.change(editor, { target: { value: (editor as HTMLTextAreaElement).value.replace('"in"', '"retry"') } });
+    fireEvent.click(within(dialog).getByTestId('rerun-submit'));
+    await waitFor(() => {
+      expect(posts[0]?.raw).toBe('{"fromTask":"collect","params":{\n  "bucket": "retry",\n  "seed": 9007199254740993,\n  "ratio": 1.10\n}}');
     });
   });
 

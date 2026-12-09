@@ -11,7 +11,7 @@ import type { LoaderState, ReplayLoader } from './loader';
 import { Readout } from './Readout';
 import { ReplayTaskPanel, type TaskChange } from './ReplayTaskPanel';
 import { Scrubber } from './Scrubber';
-import { isLocal, txAt, type Timeline } from './timeline';
+import { isLocal, lastTx, nextChangeIn, prevChangeOf, txAt, type Timeline } from './timeline';
 import { useReplayLoader } from './useReplay';
 import './replay.css';
 
@@ -35,6 +35,10 @@ export function ReplayView(props: ReplayViewProps) {
   const ctx = useMemo(() => foldContextOf((JSON.parse(signature) as [string, string][]).map(([key, from]) => ({ key, from }))), [signature]);
   const { loader, state } = useReplayLoader(run.id, ctx, requested);
 
+  // An error comes before the loading screen: a failed page of the first load must not hide it.
+  if (loader && state?.error && state.view !== 'replay') {
+    return <ErrorCard title="The run's history didn't load." error={state.error} onRetry={() => { loader.retry(); }} />;
+  }
   if (!loader || !state || state.view === 'loading') {
     return (
       <section className="stage" aria-busy="true" data-testid="replay-loading">
@@ -43,9 +47,6 @@ export function ReplayView(props: ReplayViewProps) {
         </p>
       </section>
     );
-  }
-  if (state.view === 'error' || (state.error && state.view !== 'replay')) {
-    return <ErrorCard title="The run's history didn't load." error={state.error} onRetry={() => { loader.retry(); }} />;
   }
   if (state.view === 'unrecorded') return <NoHistory />;
   if (state.view === 'list') return <HistoryList meta={state.meta} entries={state.list} gap={state.gap} />;
@@ -131,6 +132,12 @@ function ReplayPlayer({
   const story = tx ? describeTx(tx) : null;
   const selectedTask = selectedKey && foldShown ? foldShown.tasks.get(selectedKey) : undefined;
   const changes = useMemo(() => (selectedKey && foldShown ? taskChanges(timeline, foldShown, selectedKey) : []), [timeline, foldShown, selectedKey]);
+  // The previous change of the selected task is its last change as of the position before:
+  // exact even when that change lies before the window (the base fold carries it).
+  const prevTx = useMemo(() => (selectedKey && local ? prevChangeOf(folder, timeline, selectedKey, position) : null), [selectedKey, local, position, folder, timeline]);
+  const selectedId = selectedTask?.taskId ?? null;
+  const nextLocal = useMemo(() => (selectedKey ? nextChangeIn(timeline, selectedKey, selectedId, position) : null), [timeline, selectedKey, selectedId, position]);
+  const nextBeyond = nextLocal === null && !!selectedKey && lastTx(timeline) < last;
 
   const seek = useCallback(
     (p: number) => {
@@ -156,8 +163,20 @@ function ReplayPlayer({
     setPlaying(true);
   };
   const stepTask = (dir: -1 | 1) => {
-    const target = dir < 0 ? [...changes].reverse().find((c) => c.tx < position) : changes.find((c) => c.tx > position);
-    if (target) seek(target.tx);
+    if (dir < 0) {
+      if (prevTx !== null) seek(prevTx);
+      return;
+    }
+    if (nextLocal !== null) {
+      seek(nextLocal);
+      return;
+    }
+    if (!nextBeyond || !selectedKey) return;
+    // The next change lies beyond the window: read on until it shows up.
+    const from = position;
+    void loader.findForward((t) => nextChangeIn(t, selectedKey, selectedId, from)).then((tx) => {
+      if (tx !== null) seek(tx);
+    });
   };
 
   const onKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
@@ -265,6 +284,9 @@ function ReplayPlayer({
             position={position}
             ts={tx?.ts ?? foldShown?.ts ?? null}
             changes={changes}
+            prevTx={prevTx}
+            hasNext={nextLocal !== null || nextBeyond}
+            onStep={stepTask}
             onJump={seek}
             onClose={() => { onSelect(null); }}
           />

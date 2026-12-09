@@ -189,3 +189,13 @@ export function runBody(overrides: Raw = {}): Raw {
     ...overrides,
   };
 }
+
+/** A long history: run created, then `n - 1` one-entry transactions flipping `list` between READY and RUNNING. */
+export function longTxs(n: number): Raw[][] {
+  const out: Raw[][] = [TXS[0] ?? []];
+  for (let i = 1; i < n; i++) {
+    const running = i % 2 === 1;
+    out.push([task('list', running ? 'RUNNING' : 'READY', running ? 'READY' : 'RUNNING', Math.ceil(i / 2), { workerId: running ? 'worker-1' : null })]);
+  }
+  return out;
+}

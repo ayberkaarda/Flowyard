@@ -17,7 +17,7 @@ export function useReplayLoader(runId: string, ctx: FoldContext, initial: number
 
   useEffect(() => {
     const created = new ReplayLoader({
-      fetchPage: (afterSeq, signal) => fetchHistoryPage(runId, afterSeq, signal),
+      fetchPage: (afterSeq, signal, limit) => fetchHistoryPage(runId, afterSeq, signal, limit),
       fetchSnapshot: (tx, signal) => fetchHistorySnapshot(runId, tx, signal),
       ctx,
       initial: initialRef.current,
