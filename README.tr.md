@@ -13,7 +13,7 @@
 
 </div>
 
-> **Yayın öncesi.** Faz 0-5 tamamlandı: döngü tespitli, sürümlenen iş akışı tanımları, çalıştırmalar, SKIP LOCKED ile görev alma döngüsü, fencing'li tamamlama ve alt görevlerin terfisi, heartbeat ile yenilenen lease'ler, lease reaper, full-jitter backoff ile yeniden denemeler, yeniden kuyruğa alınabilen dead-letter kuyruğu, canlı olay akışı ve React dashboard; operatör token'ı ile kimlik doğrulama ve çalıştırma iptali; Faz 5'te de Prometheus metrikleri, OpenTelemetry trace'leri, bir Grafana dashboard'u, bir benchmark ve run kilidi olmadan görev tamamlama. Hepsi entegrasyon, container ve tarayıcı üzerinden uçtan uca testlerle kapsanıyor. Sırada `NOTIFY` kaynaklı iş hacmi tavanını kaldıracak bir olay outbox'ı (ADR-0005, tasarım aşamasında), ardından isteğe bağlı modüller var. Ayrıntılar için [Proje durumu](#proje-durumu).
+> **Yayın öncesi.** Faz 0-5 tamamlandı: döngü tespitli, sürümlenen iş akışı tanımları, çalıştırmalar, SKIP LOCKED ile görev alma döngüsü, fencing'li tamamlama ve alt görevlerin terfisi, heartbeat ile yenilenen lease'ler, lease reaper, full-jitter backoff ile yeniden denemeler, yeniden kuyruğa alınabilen dead-letter kuyruğu, canlı olay akışı ve React dashboard; operatör token'ı ile kimlik doğrulama ve çalıştırma iptali; Faz 5'te de Prometheus metrikleri, OpenTelemetry trace'leri, bir Grafana dashboard'u, bir benchmark ve run kilidi olmadan görev tamamlama. Hepsi entegrasyon, container ve tarayıcı üzerinden uçtan uca testlerle kapsanıyor. Ardından ADR-0005'teki olay outbox'ı satır başına `NOTIFY`'ın yerini aldı. Dört isteğe bağlı modül de tamamlandı: dinamik fan-out/fan-in (M3), yüksek erişilebilir kontrol düzlemi (M6), kaos eylemleri (M7) ve claim planı görünümü (M9); bkz. [Modüller](#modüller). M1, M2, M4, M5 ve M8 planlanıyor. Ayrıntılar için [Proje durumu](#proje-durumu).
 
 **Göz atmaya değer:**
 
@@ -26,6 +26,8 @@
 - **Döngüyü adıyla söyleyen hatalar.** Tanımlar Kahn algoritmasıyla doğrulanır; sıralanamayan görevler içinde gerçek döngüler aranır. Böylece `400` yanıtı yalnızca "geçersiz" demek yerine `dependency cycle: a -> b -> c -> a` der ([Validation](docs/workflow-definition.md#validation)).
 - **Canlı güncellemeler doğrudan veritabanından.** Trigger'lar her durum değişikliğini, lease yenilemesini ve log satırını aynı transaction içinde bir olay outbox tablosuna yazar; API commit edilmiş satırları 20 ms'de bir okur, böylece akış geri alınmış (rollback) bir değişikliği asla göstermez ve birbirine bağlı değişiklikler commit sırasıyla gelir. API bunları Server-Sent Events ile dağıtır; tarayıcı akışı 30 sn içinde geçerliliğini yitiren tek kullanımlık bir bilet (ticket) ile açar, böylece operatör token'ı hiçbir URL'de görünmez. Tarayıcı üzerinden çalışan uçtan uca test, veritabanı zaman damgasından sayfaya varışa kadar geçen teslim süresini ölçer ve 95. yüzdeliğin 300 ms'nin altında olduğunu doğrular; son CI çalıştırmalarında medyan 4-6 ms, 95. yüzdelik 13-35 ms ölçüldü ([Event stream](docs/api.md#event-stream-get-events), [ADR-0003](docs/adr/0003-sse-over-websockets.md)).
 - **Varsayılan olarak kilitli.** Her route operatör token'ı ister ve API token olmadan başlamayı reddeder. `http.call` loopback, özel ağ, link-local ve diğer iç hedefleri izin verilmedikçe reddeder ve kontrolü host adının gerçekten çözümlendiği, bağlantının açıldığı adres üzerinde yapar; böylece DNS rebinding ile atlatılamaz. Her yönlendirme (redirect) adımı yeniden kontrol edilir. API ve worker PostgreSQL'e yalnızca satır okuyup yazabilen, superuser olmayan bir rolle bağlanır ([Authentication](docs/api.md#authentication), [http.call destinations](docs/workflow-definition.md#httpcall-destinations-and-redirects), [Database roles](docs/deployment.md#database-roles)).
+- **Fan-out tek seferde, atomik olarak oluşur.** Bir görev bir liste döndürebilir; motor her öğe için bir alt görev ve hepsini bekleyen join görevlerini oluşturur. Alt görevler, kenarları ve `run.graph_extended` olayı, kaynak görevin fencing'li başarısıyla aynı transaction içinde yazılır; yarım genişlemiş bir ara durum yoktur. Kaybedilen bir lease, bir çökme ya da rollback geride alt görev bırakmaz; eski ve güncel lease sahibinin tamamlamaları yarışsa bile alt görevler yalnızca bir kez oluşur. Bu tamamlama önce run kilidini alır, böylece bir iptalle deadlock'a giremez; diğer bütün tamamlamalar kilitsiz kalır ([ADR-0006](docs/adr/0006-dynamic-fan-out.md), [Fan-out](#dinamik-fan-out-ve-fan-in-m3)).
+- **Liderini kaybetse de ayakta kalan bir kontrol düzlemi.** İstenen sayıda API kopyası çalışabilir; PostgreSQL'de oturum düzeyinde bir advisory lock'u tutan kopya reaper'ı, güvenlik taramasını ve outbox temizliğini yürütür. Lider `SIGKILL` ile öldürüldüğünde kilit oturumuyla birlikte serbest kalır; container testinde diğer kopya 1.053 ms ve 798 ms sonra devraldı (demoda proxy üzerinden 199 ms görüldü). Donan bir lider, veritabanı oturumunu kapatmadan önce kendi saatine bakarak görevi bırakır; devir en fazla 7 sn sürer. Akış biletleri veritabanında özet (digest) olarak saklanır; bu yüzden bir bilet her kopyada geçerlidir ve yalnızca tek bir akış açar ([ADR-0007](docs/adr/0007-highly-available-control-plane.md), [Yüksek erişilebilir kontrol düzlemi](#yüksek-erişilebilir-kontrol-düzlemi-m6)).
 
 ## Demo
 
@@ -180,6 +182,61 @@ Tasarım aşamasından: her görev durumu için renk token'ları, tipografi (IBM
 
 ![Tasarım sistemi](docs/images/design/10-design-system.png)
 
+## Modüller
+
+Çekirdek motorun üzerine kurulan isteğe bağlı modüller. Her birinin kendi karar kaydı ya da belgesi var ve hiçbiri çekirdeğin garantilerini değiştirmiyor.
+
+### Dinamik fan-out ve fan-in (M3)
+
+`fanOut` bloğu olan bir görev girdisi bir şablondur: kaynak görev başarılı olduğunda motor, kaynağın çıktısında `fanOut.path` konumundaki listenin her öğesi için `resize[0]`, `resize[1]`, ... anahtarlı bir alt görev oluşturur. Fan-out anahtarını `dependsOn` içinde listeleyen her görev, hepsini bekleyen ve çıktılarını sıra numarasına göre alan bir join olur. Alt görevler kaynağın başarı transaction'ı içinde oluşturulduğu için grafik tam olarak bir kez ve hiçbir zaman yarım büyümez; dashboard onları canlı ekler: 8 alt göreve kadar tek tek, daha fazlası için sayaçlı ve açılınca nokta matrisine dönüşen bir grup olarak. Limitler kayıt sırasında statik olarak kontrol edilir (`maxItems`, varsayılan olarak en fazla 1.000), böylece bir tanım bir çalıştırmayı satır ve kenar sınırlarının ötesine asla büyütemez.
+
+Denemek için: [`examples/fanout-thumbnails.json`](examples/fanout-thumbnails.json) dosyasını (altı öğe) kaydedin ve [Hızlı başlangıç](#hızlı-başlangıç)'taki gibi bir `fanout-thumbnails` çalıştırması başlatın. [`fanout-wide-200.json`](examples/fanout-wide-200.json) grup düğümünü, [`fanout-flaky.json`](examples/fanout-flaky.json) ise ölen bir alt görevi, bloke olan join'i ve yeniden kuyruğa alma yolunu gösterir.
+
+![Süren 200 alt görevli bir fan-out: kaynak başarılı olmuş, grup düğümü alt görevleri duruma göre renklenen bir nokta matrisiyle gösteriyor, join 200'den 36'sı gelmiş halde bekliyor, inceleyici de bir alt görevi sıra numarası, şablonu ve işlenmiş girdisiyle gösteriyor](docs/images/app/12-fan-out.png)
+
+Sözdizimi: [Fan-out and fan-in](docs/workflow-definition.md#fan-out-and-fan-in). Tasarım, kilitleme ve denetlenen yarış senaryoları: [ADR-0006](docs/adr/0006-dynamic-fan-out.md).
+
+### Yüksek erişilebilir kontrol düzlemi (M6)
+
+API birden çok kopya olarak çalışabilir. Lease reaper'ı, güvenlik taramasını, outbox temizliğini ve veritabanı gauge'larını yalnızca PostgreSQL'de oturum düzeyinde bir advisory lock'u tutan kopya yürütür; REST'i ve olay akışlarını ise her kopya, dashboard'un proxy'sinin arkasında ve sticky session olmadan sunar. Liderlik bir güvenlik argümanı değil, bir optimizasyondur: iki kopya aynı anda lider gibi davransa da reaper ve güvenlik taraması doğru çalışır, bu yüzden lider değişimi işi yalnızca geciktirir. Dashboard lideri ve her devri gösterir.
+
+Denemek için:
+
+```sh
+docker compose -f docker-compose.yml -f compose.ha.yml up -d --build --wait
+bash scripts/failover-demo.sh
+```
+
+Demo bir çalıştırma başlatır, görev tutan bir worker'ı ve ardından lider kopyayı öldürür, diğer kopyanın devralmasının ne kadar sürdüğünü yazar ve onun reaper'ı görevi geri alıp çalıştırma başarıyla bitene kadar bekler. Override dosyasıyla API'ye proxy üzerinden, http://127.0.0.1:3000/api adresinden erişilir.
+
+![Kontrol düzlemi kartıyla Internals sayfası: epoch 7, 02:52:13'ten beri lider, rolleriyle kopya listesi ve iki kopya arasındaki son devir, dashboard'un gördüğü boşlukla birlikte](docs/images/app/13-control-plane.png)
+
+Birden çok kopya için kurulum ve kurallar: [Several API replicas](docs/deployment.md#several-api-replicas), [`GET /cluster`](docs/api.md#cluster). Seçim, zamanlamalar, split brain ve ölçülen devir süreleri: [ADR-0007](docs/adr/0007-highly-available-control-plane.md).
+
+### Kaos eylemleri (M7)
+
+Dashboard sistemi bilerek bozabilir: bir worker'ı görevin ortasında öldürün ya da veritabanını 1 ile 15 sn arası durdurun, sonra kurtarmayı ölçülen sürelerle bir zaman çizelgesinde izleyin (son heartbeat, öldürme, lease'in dolması, geri alma, yeni claim, çalıştırmanın bitişi). Öldürme, worker'ın yokladığı tek kullanımlık bir komuttur; worker bunu kendini `kill -9` gibi durdurarak uygular. Hiçbir yerde Docker soketi kullanılmaz.
+
+Kaos **varsayılan olarak kapalıdır**, çünkü bu eylemler tasarım gereği yıkıcıdır: kapalıyken her `/chaos/` route'u `404` döner ve kontroller gizlenir. Bir demo ve test özelliğidir, üretimde asla açılmamalıdır. Açıkken de operatör token'ı ister ve bütün kopyalar genelinde 2 sn'de en fazla bir eylem kabul eder. İki worker ile deneyin:
+
+```sh
+FLOWYARD_CHAOS_ENABLED=true docker compose up -d --build --wait --scale worker=2
+```
+
+`examples/etl-15.json` için bir çalıştırma başlatın, dashboard'da açın, *Chaos* panelinde meşgul worker'ı seçin ve *Kill worker*'a basın.
+
+![Worker'ı öldürülen bir çalıştırmanın kaos zaman çizelgesi: son heartbeat, worker öldürüldü, lease doldu, reaper görevi geri aldı, yeniden başlayan worker görevi aldı, çalıştırma başarılı; ölü worker'ı fark etme, yeni claim ve çalıştırmanın bitişine kadar geçen sürelerle](docs/images/app/10-chaos-timeline.png)
+
+Eylemler, ayarlar ve kötüye kullanıma karşı önlemler: [docs/chaos.md](docs/chaos.md).
+
+### Claim planı görünümü (M9)
+
+*Internals* sayfası, worker'ın claim sorgusunu `EXPLAIN (ANALYZE, BUFFERS)` ile çalıştırır ve planı, sürelerini ve buffer sayılarını gösterir; claim'in `READY` görevler üzerindeki kısmi (partial) indeksi kullanıp kullanmadığını da söyler. Kullanıyorsa sorgu, tablo ne kadar geçmiş tutarsa tutsun yalnızca alınabilir satırlara dokunur. Ölçüm her zaman geri alınan bir transaction içinde yapılır: hiçbir şey alınmış ya da kilitli kalmaz. Aynı veri `GET /internals/claim-plan` ile de sunulur.
+
+![Internals sayfası: claim, 1.000 hazır görevle ix_task_instance_ready kısmi indeksini kullanıyor, sıradaki görevi bulmak 0,04 ms sürüyor; claim sorgusunun yanında satır, süre ve buffer bilgileriyle plan ağacı](docs/images/app/11-claim-plan.png)
+
+Yanıt ve güvenlik önlemleri: [Internals](docs/api.md#internals-get-internalsclaim-plan).
+
 ## Teknoloji yığını
 
 | Bileşen | Yol | Yığın |
@@ -245,7 +302,7 @@ TICKET=$(curl -s -X POST -H "$AUTH" http://localhost:8080/events/tickets | sed '
 curl -N "http://localhost:8080/events?ticket=$TICKET&runId=<run-id>"
 ```
 
-Örnek `fail.randomly` kullandığı için bazı çalıştırmalar yeniden dener, birkaçı da bir görevi dead-letter kuyruğuna düşürebilir. Çökmeden kurtulmayı görmek için daha fazla worker çalıştırın (`docker compose up --scale worker=3`) ve bir çalıştırma sürerken bunlardan birini `docker kill` ile durdurun. Bütün endpoint'ler ve olaylar [docs/api.md](docs/api.md) dosyasında listelenir.
+Örnek `fail.randomly` kullandığı için bazı çalıştırmalar yeniden dener, birkaçı da bir görevi dead-letter kuyruğuna düşürebilir. Çökmeden kurtulmayı görmek için daha fazla worker çalıştırın (`docker compose up --scale worker=3`) ve bir çalıştırma sürerken bunlardan birini `docker kill` ile durdurun. Bütün endpoint'ler ve olaylar [docs/api.md](docs/api.md) dosyasında listelenir. Fan-out örnekleri, kaos eylemleri, claim planı görünümü ve iki kopyalı kurulum [Modüller](#modüller) bölümünde anlatılıyor.
 
 ## Gözlemlenebilirlik
 
@@ -267,19 +324,21 @@ Bütün metrikler, örnek PromQL sorguları, trace yapısı ve tracing ayarları
 
 ## Benchmark'lar
 
-`scripts/bench.sh` PostgreSQL'i, API'yi ve worker'ları ayrı bir compose projesi olarak başlatır ve veritabanı zaman damgalarından ölçer: tek bir çalıştırmada ve 16 eşzamanlı çalıştırmaya bölünmüş 2.000 bağımsız `echo` görevi, claim gecikmesi için 30 görevlik bir zincir ve öldürülen bir worker'dan sonra kurtarma. Tek bir masaüstü makinede (Windows üzerinde Docker Desktop, worker başına 8 slot, tek bir PostgreSQL 16 container'ı), [ADR-0004](docs/adr/0004-completion-without-run-lock.md) sonrasında:
+`scripts/bench.sh` PostgreSQL'i, API'yi ve worker'ları ayrı bir compose projesi olarak başlatır ve veritabanı zaman damgalarından ölçer: tek bir çalıştırmada ve 16 eşzamanlı çalıştırmaya bölünmüş 2.000 bağımsız `echo` görevi, claim gecikmesi için 30 görevlik bir zincir ve öldürülen bir worker'dan sonra kurtarma. Tek bir masaüstü makinede (Windows üzerinde Docker Desktop, worker başına 8 slot, tek bir PostgreSQL 16 container'ı), [ADR-0005](docs/adr/0005-event-delivery-without-per-row-notify.md) sonrasında:
 
 | Worker | Slot | Görev/sn | Görev/sn, 16 çalıştırma | Claim gecikmesi p50 / p99 (ms) |
 |---:|---:|---:|---:|---:|
-| 1 | 8 | 290 | 284 | 199 / 199 |
-| 2 | 16 | 294 | 280 | 189 / 199 |
-| 4 | 32 | 291 | 280 | 10 / 187 |
-| 8 | 64 | 297 | 290 | 6 / 162 |
-| 16 | 128 | 294 | 296 | 7 / 124 |
+| 1 | 8 | 436 | 624 | 199 / 199 |
+| 2 | 16 | 757 | 636 | 176 / 199 |
+| 4 | 32 | 1065 | 600 | 13 / 193 |
+| 8 | 64 | 731 | 619 | 6 / 188 |
+| 16 | 128 | 973 | 557 | 6 / 131 |
 
-30 sn lease, 10 sn heartbeat ve 5 sn reaper aralığıyla, 15 sn'lik bir `sleep` görevi sırasında bir worker öldürüldüğünde: lease öldürmeden 26,6 sn sonra doluyor, görevi diğer worker 29,0 sn sonra geri alıyor, çalıştırma 44,0 sn sonra 2 denemede `SUCCEEDED` oluyor.
+30 sn lease, 10 sn heartbeat ve 5 sn reaper aralığıyla, 15 sn'lik bir `sleep` görevi sırasında bir worker öldürüldüğünde: lease öldürmeden 26,5 sn sonra doluyor, görevi diğer worker 28,7 sn sonra geri alıyor, çalıştırma 43,7 sn sonra 2 denemede `SUCCEEDED` oluyor.
 
-İş hacmi worker sayısıyla artmıyor; bu worker'ların değil veritabanının bir özelliği. `echo` hiçbir iş yapmadığı için ölçülen şey görev başına koordinasyon maliyeti. Her claim, tamamlama ve log satırı olay trigger'ları üzerinden `NOTIFY` gönderir; PostgreSQL ise bildirim kuyruğu kilidini commit'in hemen öncesinden WAL flush'ı bitene kadar aynı anda yalnızca tek bir transaction'a verir ve meşgul bağlantıların %96'sı bu kilidi bekler. ADR-0004 önceki run satırı darboğazını kaldırdı (16 eşzamanlı çalıştırma artık tek çalıştırma kadar hızlı), ama tavan bildirim gönderen commit'lere kaydı. Sıradaki adım, worker transaction'ları içindeki `pg_notify` yerine API'nin izlediği bir olay outbox'ı (ADR-0005, tasarım aşamasında). Gerçek iş yapan görevler slot başına saniyede daha az tamamlanır ve bu tavanın altında kalır.
+Önceki ölçümler, [ADR-0004](docs/adr/0004-completion-without-run-lock.md) sonrasında ve ADR-0005 öncesinde, worker sayısı ne olursa olsun 290-297 görev/sn civarında kalıyordu; iki karşılaştırma da [docs/benchmarks.md](docs/benchmarks.md) dosyasında.
+
+`echo` hiçbir iş yapmadığı için ölçülen şey görev başına koordinasyon maliyeti. ADR-0005 öncesinde her claim, tamamlama ve log satırı olay trigger'ları üzerinden `NOTIFY` gönderiyordu; PostgreSQL bildirim kuyruğu kilidini aynı anda yalnızca tek bir transaction'a verdiği için meşgul bağlantıların %96'sı bu kilidi bekliyordu. Trigger'lar artık API'nin yokladığı bir outbox tablosuna yazıyor, bu bekleme 0'a indi ve commit'ler yeniden WAL flush'larını paylaşıyor. 2.000 görevlik bir çalıştırma yalnızca 2-5 sn sürdüğü için bu rakamlar bir ölçümden diğerine yüzde onlarca oynuyor; daha uzun, 8.000 görevlik çalıştırmalarda 8 worker tek worker'ın 1,05-1,3 katına ulaşıyor. İş hacmi worker sayısıyla artmaya devam etmiyor: her görev dört ya da beş kez senkron commit yapıyor, bu yüzden sınırı WAL flush'ı (meşgul bağlantıların %41'i bir flush'ı bekliyor) ve CPU belirliyor; bu makinede uzun çalıştırmalar için bu sınır 600-800 görev/sn civarında. Gerçek iş yapan görevler slot başına saniyede daha az tamamlanır ve bu tavanın altında kalır.
 
 ```sh
 bash scripts/bench.sh                                   # full run: 1, 2, 4, 8 and 16 workers, plus recovery
@@ -338,16 +397,30 @@ Yığının tamamı için bir güvenlik incelemesi yapıldı ve bulguları düze
 | P3 | Lease'ler, yeniden denemeler, DLQ: heartbeat ile lease yenileme ve süreye dayalı kayıp tespiti, lease reaper, full-jitter backoff, yeniden kuyruğa alınabilen dead-letter kuyruğu, worker öldürme container testi | Tamamlandı |
 | P4 | Canlı olay akışı (biletli `LISTEN/NOTIFY` ile SSE) ve dashboard: DAG grafiği, çalıştırmalar, görev inceleyici, iş akışları, dead-letter sayfası, tarayıcı üzerinden uçtan uca testler; ayrıca operatör token'ı ile kimlik doğrulama, çalıştırma iptali, `http.call` hedef politikası ve kısıtlı veritabanı rolleri | Tamamlandı |
 | P5 | Gözlemlenebilirlik ve performans: yönetim portunda Prometheus metrikleri, istekten her göreve uzanan OpenTelemetry trace'leri, Grafana dashboard'u, iş hacmi ve kurtarma benchmark'ı, run kilidi olmadan görev tamamlama (ADR-0004) | Tamamlandı |
-| Sıradaki | `NOTIFY` kaynaklı iş hacmi tavanını kaldırmak için worker transaction'larındaki `pg_notify` yerine olay outbox'ı (ADR-0005) | Tasarım aşamasında |
+| Outbox | Worker transaction'larındaki `pg_notify` yerine olay outbox'ı; `NOTIFY` kaynaklı iş hacmi tavanını kaldırdı (ADR-0005) | Tamamlandı |
 
-İsteğe bağlı yüksek erişilebilir kontrol düzlemi tamamlandı (ADR-0007): birden çok API kopyası, PostgreSQL advisory lock ile lider seçimi ve bir failover demosu ([Dağıtım notları](docs/deployment.md#several-api-replicas), `compose.ha.yml`). Diğer isteğe bağlı modüller henüz takvime alınmadı.
+İsteğe bağlı modüller ([Modüller](#modüller)):
+
+| Modül | Kapsam | Durum |
+|---|---|---|
+| M3 | Dinamik fan-out/fan-in: bir görevin çıktısından, onun başarı transaction'ı içinde oluşturulan alt görevler, fan-in verisi alan join'ler, grafiğin canlı büyümesi (ADR-0006) | Tamamlandı |
+| M6 | Yüksek erişilebilir kontrol düzlemi: birden çok API kopyası, PostgreSQL advisory lock ile lider seçimi, kopyalar arasında paylaşılan akış biletleri, failover demosu (ADR-0007) | Tamamlandı |
+| M7 | Kaos eylemleri: dashboard'dan bir worker'ı öldürmek ya da veritabanını durdurmak, kurtarma zaman çizelgesi ([docs/chaos.md](docs/chaos.md)) | Tamamlandı |
+| M9 | Claim planı görünümü: Internals sayfasında claim sorgusunun `EXPLAIN ANALYZE` çıktısı | Tamamlandı |
+| M1 | Kod olarak iş akışı: iş akışlarını JSON yerine kodla tanımlamak için bir DSL ya da SDK | Planlandı |
+| M2 | Tetikleyiciler: çalıştırma başlatan cron zamanlamaları ve webhook'lar | Planlandı |
+| M4 | Çalıştırma tekrarı ve zamanda yolculuk: bitmiş bir çalıştırmanın geçmişinde adım adım gezinmek | Planlandı |
+| M5 | Worker havuzunu paylaşan iş akışları ya da kiracılar arasında adil zamanlama | Planlandı |
+| M8 | Çok dilli worker: Java dışındaki dillerde yazılmış görev handler'ları | Planlandı |
 
 ### Bilinen sınırlamalar
 
 - **Tek operatör token'ı.** Kullanıcı hesapları, roller veya kullanıcı bazında denetim kaydı yok; token'a sahip olan her şeyi yapabilir (bkz. [Güvenlik notları](#güvenlik-notları)).
 - **Exactly-once değil, at-least-once.** Lease'ini kaybeden ya da çalıştırması iptal edilen bir worker, bunu fark etmeden önce yan etkilere yol açmış olabilir; handler'lar idempotent olmalıdır, idempotency anahtarları da bunun için vardır.
-- **Aynı anda tek lider.** API, dashboard'un proxy'sinin arkasında birden çok kopya olarak çalışabilir (`docker compose -f docker-compose.yml -f compose.ha.yml up -d --build --wait`, bkz. [Dağıtım notları](docs/deployment.md#several-api-replicas)). Lease reaper, güvenlik taraması, outbox temizliği ve veritabanı gauge'larını yalnızca PostgreSQL advisory lock ile seçilen tek kopya çalıştırır; o kopya ölürse başka biri yaklaşık bir saniyede, donarsa en geç 7 saniyede devralır ve bu arada çöken worker'ların görevlerinin geri alınması bekler. Akış biletleri ve chaos sınırları veritabanı üzerinden paylaşılır; olay numaraları kopya başınadır, bu yüzden yeniden bağlanan istemci run'ı yeniden yükler. Seçim için doğrudan bağlantı ya da session modunda bir pooler gerekir.
-- **İş hacmi `NOTIFY` ile sınırlı.** Henüz olay outbox'ı yok: her claim, tamamlama ve log satırı kendi transaction'ı içinde bildirim gönderir ve PostgreSQL bildirim gönderen commit'leri sıraya sokar; bu yüzden benchmark makinesinde iş hacmi 1 ile 16 worker arasında 290-297 görev/sn civarında kalıyor ([Benchmark'lar](#benchmarklar)). Sıradaki adım bir outbox (ADR-0005, tasarım aşamasında).
+- **Lider değişiminde kısa bir boşluk kalır.** Birden çok API kopyasıyla, lider değişirken çöken worker'ların görevlerinin geri alınması bekler: lider ölürse yaklaşık bir saniye, donarsa en fazla 7 sn. Seçim için doğrudan bağlantı ya da session modunda bir pooler gerekir; HA override dosyası da Docker Compose 2.24 veya üstünü ister (`ports: !reset []`) ([Several API replicas](docs/deployment.md#several-api-replicas)).
+- **Fan-out'ta hata toleransı ve iç içe fan-out yok.** Bir join ancak bütün alt görevler başarılı olduğunda çalışır; tek bir ölü alt görev, yeniden kuyruğa alınana kadar çalıştırmayı başarısız kılar. Bir fan-out başka bir fan-out'tan beslenemez ve kaynağından başka ebeveyni olamaz ([ADR-0006](docs/adr/0006-dynamic-fan-out.md)).
+- **Kaos demo düzeyinde.** Yerel bir yığın için düşünüldü: API ve worker'lar aynı veritabanı rolünü paylaşır, bu yüzden uygulamanın veritabanı kimlik bilgilerine sahip biri token ve hız sınırı olmadan bir worker'ı durdurma komutu sıraya koyabilir. Demolar dışında kapalı tutun ([Abuse resistance](docs/chaos.md#abuse-resistance)).
+- **İş hacmini commit'ler sınırlar.** Her görev dört ya da beş kez senkron commit yapar; bu yüzden benchmark makinesinde uzun çalıştırmalar worker sayısından bağımsız olarak 600-800 görev/sn civarında kalır ([docs/benchmarks.md](docs/benchmarks.md)).
 - **Görev alma yoklamayla çalışır.** Worker'lar veritabanını uyarlanabilir bir aralıkla yoklar (200 ms, boştayken 2 sn'ye kadar uzar); bu yüzden boştaki worker'lar varken hazır hale gelen bir görev en fazla bir yoklama aralığı bekler.
 - **Olay tekrarı (replay) yok.** Olay akışına yeniden bağlanan bir istemci `Last-Event-ID` ile kaldığı yerden devam etmez, çalıştırmayı yeniden yükler.
 - **Handler'lar worker'a derlenir.** Tasarım gereği kod yükleme yoktur.
@@ -360,12 +433,13 @@ Flowyard/
 ├── worker/                Worker: claim döngüsü, heartbeat'ler, görev çalıştırıcı, handler kaydı, yerleşik handler'lar
 ├── common/                Ortak yürütme SQL'i, yeniden deneme politikası, backoff, lease reaper, dead letter'lar, iptal, iş akışı doğrulama
 ├── web/                   React dashboard (Vite, React Flow) ve Playwright uçtan uca testleri
-├── examples/              Örnek iş akışı tanımları (etl-15.json)
-├── scripts/               Çalışan yığın için smoke.sh, bench.sh benchmark'ı, veritabanı rollerinin kurulumu
+├── examples/              Örnek iş akışı tanımları (etl-15.json, fan-out örnekleri)
+├── scripts/               Çalışan yığın için smoke.sh, bench.sh benchmark'ı, failover-demo.sh, veritabanı rollerinin kurulumu
 ├── observability/         OTel collector, Prometheus, Tempo ve Grafana yapılandırması ve dashboard'u
-├── docs/                  API, dağıtım, yürütme modeli, tanım formatı, gözlemlenebilirlik, benchmark'lar, ADR'ler, ekran görüntüleri
+├── docs/                  API, dağıtım, yürütme modeli, tanım formatı, gözlemlenebilirlik, benchmark'lar, kaos, ADR'ler, ekran görüntüleri
 ├── .github/workflows/     CI: backend, web, compose smoke testi, uçtan uca testler, benchmark smoke çalıştırması
 ├── docker-compose.yml     PostgreSQL, api, worker ve web, ayrıca observability profili
+├── compose.ha.yml         İki API kopyası ve iki worker için override dosyası
 └── build.gradle.kts       Gradle çok modüllü derleme
 ```
 
@@ -381,7 +455,8 @@ Belgeler İngilizcedir.
 | [docs/execution-model.md](docs/execution-model.md) | Claim, heartbeat'ler, deneme zaman aşımı, fencing, tamamlama ve terfi, yeniden deneme politikası, lease reaper, dead-letter kuyruğu, iptal, güvenlik taraması, kapanış, ayarlar, testler |
 | [docs/observability.md](docs/observability.md) | `observability` profili, yönetim portları, bütün metrikler, örnek PromQL sorguları, trace yapısı, tracing'i açıp kapatma |
 | [docs/benchmarks.md](docs/benchmarks.md) | İş hacmi, claim gecikmesi ve kurtarma rakamları, ADR-0004 öncesi ve sonrası, yöntem, iş hacminin worker sayısıyla neden artmadığı, çekinceler |
-| [docs/adr/](docs/adr/) | Mimari karar kayıtları: [0001](docs/adr/0001-postgres-skip-locked-queue.md) görev kuyruğu olarak PostgreSQL SKIP LOCKED, [0002](docs/adr/0002-lease-fencing-tokens.md) lease'ler, heartbeat'ler ve fencing token'lar, [0003](docs/adr/0003-sse-over-websockets.md) canlı dashboard için Server-Sent Events, [0004](docs/adr/0004-completion-without-run-lock.md) run kilidi olmadan görev tamamlama |
+| [docs/adr/](docs/adr/) | Mimari karar kayıtları: [0001](docs/adr/0001-postgres-skip-locked-queue.md) görev kuyruğu olarak PostgreSQL SKIP LOCKED, [0002](docs/adr/0002-lease-fencing-tokens.md) lease'ler, heartbeat'ler ve fencing token'lar, [0003](docs/adr/0003-sse-over-websockets.md) canlı dashboard için Server-Sent Events, [0004](docs/adr/0004-completion-without-run-lock.md) run kilidi olmadan görev tamamlama, [0005](docs/adr/0005-event-delivery-without-per-row-notify.md) satır başına `NOTIFY` olmadan olay teslimi, [0006](docs/adr/0006-dynamic-fan-out.md) dinamik fan-out ve fan-in, [0007](docs/adr/0007-highly-available-control-plane.md) yüksek erişilebilir kontrol düzlemi |
+| [docs/chaos.md](docs/chaos.md) | Kaos eylemleri: açma, worker öldürme ve veritabanını durdurma, olaylar ve zaman çizelgesi, kötüye kullanıma karşı önlemler, ayarlar, testler |
 
 ## Katkı
 
