@@ -11,6 +11,8 @@ import { clock, elapsedClock, shortId } from '../domain/format';
 import { DISPLAY_STATES, DISPLAY_STATE_META, displayStateOf, isTerminalRunState, runStateMeta } from '../domain/taskState';
 import { ChaosPanel } from '../features/chaos/ChaosPanel';
 import { StartedBy } from '../features/triggers/StartedBy';
+import { PriorityBadge, TenantLink } from '../features/scheduling/TenantBadge';
+import { useTenantPalette } from '../features/scheduling/useTenantPalette';
 import { DagView } from '../features/dag/DagView';
 import { openedGroups, toggleGroup } from '../features/dag/expandedGroups';
 import { CancelRunButton } from '../features/run/CancelRun';
@@ -110,6 +112,7 @@ export function RunDetailPage() {
   const navigate = useNavigate();
   const startRun = useStartRun();
   const toast = useToast();
+  const palette = useTenantPalette();
   const data = run.data;
   const terminal = data ? isTerminalRunState(data.state) : false;
   const now = useNow(250, !!data && !terminal);
@@ -219,6 +222,8 @@ export function RunDetailPage() {
           </nav>
           <div className="meta-row">
             <StateChip state={meta.display} label={meta.label} />
+            {data.tenant && <TenantLink tenant={data.tenant} palette={palette} />}
+            {data.priority !== null && data.priority !== undefined && <PriorityBadge priority={data.priority} />}
             <span>Version {data.workflow.version}</span>
             <span aria-hidden="true">·</span>
             <span>Started {clock(data.createdAt)}</span>
@@ -247,7 +252,8 @@ export function RunDetailPage() {
                 disabled={startRun.isPending}
                 onClick={() => {
                   startRun.mutate(
-                    { workflow: data.workflow.name, version: data.workflow.version },
+                    // Same version, same tenant and priority as this run.
+                    { workflow: data.workflow.name, version: data.workflow.version, tenant: data.tenant ?? null, priority: data.priority ?? null },
                     {
                       onSuccess: (next) => {
                         void navigate(`/runs/${next.id}`);
