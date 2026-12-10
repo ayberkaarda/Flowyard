@@ -120,3 +120,45 @@ on an otherwise idle machine.
   change, change it there too.
 - Smaller sizes for a quick check: `--repeat 1 --gate-tasks "100 400" --parallel-runs 4 --parallel-tasks 100
   --rare-children 200 --rare-tasks 1000`.
+
+### Fair scheduling cases (ADR 0010)
+
+Added after the throughput cases, with the largest worker count; everything above is unchanged. `--no-fair` skips
+them. Every existing case runs in one workflow, so on the branch it runs in one tenant and measures the cost of the
+fair claim where it buys nothing. The new cases run on both sides; on the baseline (no `scheduling_tenant`) the
+fairness scenarios run as several workflows in one first-in, first-out order and are reported for contrast.
+
+- *Claim latency*: the worker's `flowyard_claim_duration_seconds` histogram, scraped from every worker container
+  and summed like the completion timer, snapshotted when a case starts and when its last run finishes, so the
+  percentiles cover the busy window of the case (the timer also times empty idle polls). The
+  `flowyard_claim_fallbacks_total` and `flowyard_claim_tail_rows_total` counters are scraped the same way (0 on the
+  baseline). *Lanes walked* comes from `GET /internals/claim-plan?policy=fair` (the `Recursive Union` rows of
+  `EXPLAIN ANALYZE`) taken while the case's backlog exists, since the worker cannot see it; `n/a` on the baseline.
+- **Large backlog** (`tps`, and claim p99 at most twice the baseline's, read from the two reports): one run of
+  100,000 `echo` tasks (`--backlog-tasks`) inserted directly with SQL (no API request carries 100,000 tasks); tasks/s
+  is the count over `max(finished_at) - min(available_at)`.
+- **Spread** (`tps85`, claim p99 `max:5` ms): 2,000 `echo` tasks as 64 runs of 64 workflows (`--spread-runs`).
+- **Many tenants** (`tps80`, slowest first claim `max:2` s): the same with 300 workflows (`--many-runs`).
+- **Held snapshot** (`tps80`, claim p99 `max:20` ms): the spread case while one psql session holds a
+  `REPEATABLE READ` snapshot for its whole duration (both sides); buffers of one claim reported.
+- **Fairness** (`--fair-repeat`, default 3 repetitions, medians; tasks are `sleep` of 100 ms inserted with SQL, so
+  the slots are the bottleneck; times from database timestamps):
+  - F1 (`max:0.5`, `max:2`, `max:3` s): A has 20,000 tasks; B's 200 tasks are created 5 s after A's first claim.
+    B's first claim after its creation, B's queue wait p99, B finished after its creation. A is then cancelled.
+  - F4 (`max:1.5` s): in F1, the first 100 ms tick after B's creation at which B runs at least 90 % of half the
+    slots.
+  - F2 (`band:0.70:0.80`) and F6 (`pp3`): A (weight 3) and B (weight 1), 6,000 tasks each. A's share of the
+    slot-seconds in the window from 2 s after the first claim to 1 s before the first of them stops being
+    backlogged (its last claim); utilisation is the busy slot-seconds over slots x window.
+  - F3 (`min:0.98`, `max:0.15`): weights 1, 1, 2 and 4, 4,000 tasks each; Jain's index of measured over fair share
+    and the largest relative deviation from the fair share, over the same kind of window.
+  - F5 (`max:1` s): one workflow with 5,000 priority 5 tasks; 100 priority 9 tasks of the same workflow 3 s later;
+    their queue wait p99.
+  - F7 (`pp3`, `max:0.5` s, `max:1` %): A has 20,000 tasks; 50 workflows with 3 tasks each are created one every
+    200 ms. Utilisation over the window of their creation, the slowest first claim of a small workflow, and fair
+    claims followed by the fallback as a share of all claims.
+- The absolute kinds (`max:L`, `min:L`, `band:LO:HI`) are evaluated by `gate.sh` itself in the report's "Absolute
+  gates" table. `tps85`, `tps80` and `pp3` are relative to the baseline; `compare.sh` prints them without a verdict
+  until it learns those kinds, so read their ratios from the two reports.
+- A quick smoke run of these cases: `--repeat 1 --fair-repeat 1 --fair-scale 0.05 --backlog-tasks 2000
+  --many-runs 70 --no-rare`.

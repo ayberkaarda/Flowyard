@@ -45,6 +45,13 @@ Gate mode (ADR 0009, see scripts/bench/method.md, "Gate mode"):
   --rare-no-meta          Do not give the fixture runs a run_history_meta row when that table exists
   --rare-only             Gate mode: run only the rare-path probes (throughput and probe run skipped)
   --no-rare               Skip the rare paths
+  --no-fair               Skip the fair scheduling cases (ADR 0010; they run with the largest worker count)
+  --backlog-tasks N       Tasks of the large-backlog case, inserted directly (default 100000)
+  --spread-tasks N        Tasks of the spread, many-tenants and held-snapshot cases (default 2000)
+  --spread-runs N         Workflows (tenants) of the spread and held-snapshot cases (default 64)
+  --many-runs N           Workflows (tenants) of the many-tenants case (default 300)
+  --fair-repeat N         Repetitions of the fairness scenarios F1 to F7 (default 3)
+  --fair-scale F          Scales the task counts of F1 to F7 (default 1; e.g. 0.05 for a quick smoke run)
 
 Environment: FYBENCH_API_PORT (default 18080), FLOWYARD_API_TOKEN (default: a throwaway bench token).
 EOF
@@ -73,6 +80,13 @@ RARE_CHILDREN=2000
 RARE_TASKS=10000
 RARE_META=1
 RARE=1
+FAIR=1
+BACKLOG_TASKS=100000
+SPREAD_TASKS=2000
+SPREAD_RUNS=64
+MANY_RUNS=300
+FAIR_REPEAT=3
+FAIR_SCALE=1
 WORKERS_SET=0
 OUT_SET=0
 
@@ -101,6 +115,13 @@ while [ $# -gt 0 ]; do
     --rare-no-meta) RARE_META=0; shift ;;
     --rare-only) RARE_ONLY=1; shift ;;
     --no-rare) RARE=0; shift ;;
+    --no-fair) FAIR=0; shift ;;
+    --backlog-tasks) BACKLOG_TASKS="$2"; shift 2 ;;
+    --spread-tasks) SPREAD_TASKS="$2"; shift 2 ;;
+    --spread-runs) SPREAD_RUNS="$2"; shift 2 ;;
+    --many-runs) MANY_RUNS="$2"; shift 2 ;;
+    --fair-repeat) FAIR_REPEAT="$2"; shift 2 ;;
+    --fair-scale) FAIR_SCALE="$2"; shift 2 ;;
     -h|--help) usage; exit 0 ;;
     *) echo "unknown option: $1 (see --help)" >&2; exit 2 ;;
   esac
@@ -115,6 +136,10 @@ if [ "$GATE" = 1 ]; then
   [ "$OUT_SET" = 1 ] || OUT="build/bench/gate-$LABEL.md"
   case "$LABEL" in ''|*[!A-Za-z0-9._-]*) echo "--label: letters, digits, '.', '_' and '-' only" >&2; exit 2 ;; esac
 fi
+case "$FAIR_SCALE" in ''|*[!0-9.]*) echo "--fair-scale: a positive number such as 1 or 0.05" >&2; exit 2 ;; esac
+for n in $BACKLOG_TASKS $SPREAD_TASKS $SPREAD_RUNS $MANY_RUNS $FAIR_REPEAT; do
+  case "$n" in ''|*[!0-9]*|0) echo "not a positive integer: $n" >&2; exit 2 ;; esac
+done
 for n in $REPEAT $GATE_TASKS $PARALLEL_TASKS $RARE_CHILDREN $RARE_TASKS $TASKS $WARMUP $CHAIN $PARALLEL_RUNS $CONCURRENCY $RECOVERY_SLEEP_MS $RUN_TIMEOUT $WORKERS; do
   case "$n" in ''|*[!0-9]*) echo "not a non-negative integer: $n" >&2; exit 2 ;; esac
 done
