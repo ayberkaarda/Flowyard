@@ -169,7 +169,9 @@ export function chartHeadline(row: TenantRow | undefined, change: WeightChange |
   const t = row.view;
   const prefix = change ? `${row.tenant}'s weight went from ${change.from} to ${change.to} at ${clock(change.at).slice(0, 5)}; ` : '';
   let rest: string;
-  if (t.running === 0 && t.available === 0) rest = `${row.tenant} has no work right now.`;
+  if (t.running === 0 && t.available === 0) {
+    rest = t.delayed > 0 ? `${row.tenant}'s tasks are all delayed, waiting out a retry backoff.` : `${row.tenant} has no work right now.`;
+  }
   else if (row.waiting) rest = `${row.tenant} is waiting below its fair share.`;
   else if (t.running > Math.ceil(t.fairSlots - 1e-9)) rest = `${row.tenant} holds more than its fair share and gives slots back as its tasks finish.`;
   else if (belowFairShare(t)) rest = `${row.tenant} is below its fair share and takes the next free slots.`;

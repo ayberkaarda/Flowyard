@@ -390,10 +390,10 @@ export function TenantTable({
                         style={{ background: tenantColor(palette, row.tenant) }}
                         aria-hidden="true"
                       />
-                      <div className="sc-two">
+                      <span className="sc-two">
                         <b style={row.idle ? { color: 'var(--fy-ink-2)' } : undefined}>{row.tenant}</b>
                         {row.description && <span className="sc-sub">{row.description}</span>}
-                      </div>
+                      </span>
                     </button>
                   </td>
                   <td>

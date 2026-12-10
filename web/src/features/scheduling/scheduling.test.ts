@@ -279,5 +279,7 @@ describe('chart', () => {
     const row = { tenant: 'billing', weight: 4, description: null, view: { running: 28, available: 10, fairSlots: 28.4, oldestWaitMillis: 400 } as never, waiting: false, above: false, idle: false, stored: true };
     expect(chartHeadline(row, changes.get('billing'))).toMatch(/^billing's weight went from 1 to 4 at \d\d:\d\d; billing holds its fair share\.$/);
     expect(chartHeadline(undefined, undefined)).toBe('Running tasks per tenant.');
+    const delayed = { ...row, view: { running: 0, available: 0, delayed: 4, fairSlots: 0, oldestWaitMillis: null } as never };
+    expect(chartHeadline(delayed, undefined)).toBe("billing's tasks are all delayed, waiting out a retry backoff.");
   });
 });
