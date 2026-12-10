@@ -1,5 +1,7 @@
 package dev.flowyard.worker;
 
+import dev.flowyard.worker.exec.ClaimLoop;
+import dev.flowyard.worker.exec.ClaimPolicy;
 import java.time.Duration;
 import org.springframework.boot.context.properties.ConfigurationProperties;
 import org.springframework.boot.context.properties.bind.DefaultValue;
@@ -16,6 +18,9 @@ import org.springframework.boot.context.properties.bind.DefaultValue;
  * @param heartbeatInterval how often a running task renews its lease; must be shorter than half of {@code leaseDuration}
  * @param shutdownGrace how long in-flight tasks may run after shutdown starts before their leases are released
  * @param randomSeed optional seed for the random source of {@code fail.randomly} (reproducible failures)
+ * @param claimPolicy {@code fair} (weighted fair share between tenants, ADR 0010) or {@code fifo} (oldest first)
+ * @param claimSlack rows a fair claim reads per chosen lane beyond its quota
+ * @param claimMaxTenants tenants whose lanes one fair claim walks, from a rotating start
  */
 @ConfigurationProperties(prefix = "flowyard.worker")
 public record WorkerProperties(
@@ -27,9 +32,21 @@ public record WorkerProperties(
         @DefaultValue("30s") Duration leaseDuration,
         @DefaultValue("10s") Duration heartbeatInterval,
         @DefaultValue("20s") Duration shutdownGrace,
-        Long randomSeed) {
+        Long randomSeed,
+        @DefaultValue("fair") ClaimPolicy claimPolicy,
+        @DefaultValue("16") int claimSlack,
+        @DefaultValue("64") int claimMaxTenants) {
 
     public WorkerProperties {
+        if (claimPolicy == null) {
+            claimPolicy = ClaimPolicy.FAIR;
+        }
+        if (claimSlack < 0 || claimSlack > 1000) {
+            throw new IllegalArgumentException("flowyard.worker.claim-slack must be between 0 and 1000");
+        }
+        if (claimMaxTenants < 1 || claimMaxTenants > 10_000) {
+            throw new IllegalArgumentException("flowyard.worker.claim-max-tenants must be between 1 and 10000");
+        }
         if (concurrency < 1) {
             throw new IllegalArgumentException("flowyard.worker.concurrency must be at least 1");
         }
@@ -51,6 +68,7 @@ public record WorkerProperties(
     /** Defaults with the given id; convenient for tests. */
     public static WorkerProperties withId(String id) {
         return new WorkerProperties(id, true, 8, Duration.ofMillis(200), Duration.ofSeconds(2),
-                Duration.ofSeconds(30), Duration.ofSeconds(10), Duration.ofSeconds(20), null);
+                Duration.ofSeconds(30), Duration.ofSeconds(10), Duration.ofSeconds(20), null, ClaimPolicy.FAIR,
+                ClaimLoop.DEFAULT_CLAIM_SLACK, ClaimLoop.DEFAULT_CLAIM_MAX_TENANTS);
     }
 }

@@ -5,6 +5,7 @@ import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import com.zaxxer.hikari.HikariDataSource;
+import dev.flowyard.worker.exec.ClaimPolicy;
 import java.time.Duration;
 import org.junit.jupiter.api.Test;
 
@@ -13,7 +14,7 @@ class WorkerSettingsTest {
 
     private static WorkerProperties props(int concurrency, Duration lease, Duration heartbeat) {
         return new WorkerProperties("w", true, concurrency, Duration.ofMillis(200), Duration.ofSeconds(2), lease,
-                heartbeat, Duration.ofSeconds(20), null);
+                heartbeat, Duration.ofSeconds(20), null, ClaimPolicy.FAIR, 16, 64);
     }
 
     @Test
