@@ -49,6 +49,7 @@ Kayıt, çalışan bir yığına bağlı gerçek dashboard'u gösterir: bir work
 - **Çalıştırma iptali.** `POST /runs/{id}/cancel` çalıştırmayı ve bitmemiş bütün görevlerini tek transaction içinde iptal eder; süren bir deneme fencing ile dışarıda bırakılır ve sonucu atılır ([Cancel](docs/execution-model.md#cancel)).
 - **Canlı olay akışı.** Trigger'ların aynı transaction içinde yazdığı ve API'nin snapshot imleciyle okuduğu bir olay outbox tablosu, Server-Sent Events ile dağıtılır; istemci başına sınırlı kuyruklar, keepalive'lar ve okuyucu yeniden bağlandığında bir resync sinyali ([docs/api.md](docs/api.md#event-stream-get-events)).
 - **Dashboard.** Canlı DAG grafiği, çalıştırma listesi, deneme geçmişi ve canlı log içeren görev inceleyici, iş akışı sürümleri, reddedilen döngüleri gösteren tanım editörü, dead-letter sayfası, iptal ve yeniden kuyruğa alma eylemleri ve koyu temayla React uygulaması.
+- **Adil zamanlama.** Worker slotları kiracılar (tenant) arasında ağırlıklarına göre paylaşılır, böylece büyük bir çalıştırma diğerlerini aç bırakamaz; öncelik bir kiracının kendi işini sıralar, Scheduling sayfası havuzu kimin tuttuğunu gösterir ([docs/scheduling.md](docs/scheduling.md)).
 - **Operatör token'ı.** Tek bir bearer token, API'nin bütün route'larını ve dashboard girişini korur; sağlık kontrolleri açık kalır ([Authentication](docs/api.md#authentication)).
 
 Hedef dışı olanlar: rastgele kod yükleme veya sandbox (görev handler'ları worker kodunda kayıtlıdır) ve exactly-once teslim. Flowyard, idempotency anahtarlarıyla birlikte at-least-once teslim sağlar.
@@ -221,6 +222,14 @@ Deneyin: [Hızlı başlangıç](#hızlı-başlangıç)'taki gibi [`examples/fano
 ![Başarısız bir thumbnails çalıştırmasının 10 değişiklikten 5.'sindeki tekrarı: resize[1] 1. denemesinde başarısız olmuş ve 2. deneme için hazır, kardeşleri çalışıyor; okuma paneli başarısız denemeyi hatasıyla, görev çekmecesi resize[1]'i o değişiklikteki haliyle gösteriyor, kaydırıcı da başarısız denemeleri işaretliyor](docs/images/app/15-replay.png)
 
 Kaydırıcı, tuşlar, doğrudan bağlantılar, saklama süresi, yeniden çalıştırma planı, idempotency, ayarlar, metrikler ve sorun giderme: [docs/replay.md](docs/replay.md). Kayıt, sıralamanın kanıtı, sıralayıcı ve yeniden çalıştırma sözleşmesi: [ADR-0009](docs/adr/0009-run-replay.md).
+
+### Adil zamanlama (M5)
+
+Her çalıştırmanın bir kiracısı (varsayılan olarak iş akışı adı) ve 0 ile 9 arasında bir önceliği vardır. Bir worker'ın boş slotları olduğunda, bunları bekleyen işi olan kiracılara ağırlıklarına göre, her seferinde çalışan sayısının ağırlığına bölümü en düşük olan kiracıya olmak üzere verir; böylece 20.000 görevi aynı anda hazır yapan bir çalıştırma, başka bir kiracının 50 görevlik çalıştırmasını artık kendi arkasında bekletmez. Her claim bunu yalnızca görev satırlarından, aynı tek `SKIP LOCKED` ifadesi içinde hesaplar; dağıtıcı, paylaşılan sayaç ya da lidere bağımlılık yoktur ve kilitlenmemiş görev varken boş dönmez. Öncelik yalnızca bir kiracının kendi içindeki işi sıralar, bu yüzden bütün görevleri 9 yapmak diğer kiracılara karşı bir şey kazandırmaz. Kiracı ve öncelik başlatma isteğinde, bir tetikleyicide ya da iş akışı tanımının `scheduling` bloğunda verilir; ağırlıklar kiracı başına (1 ile 100) belirlenir. Önceden durdurma (preemption) yoktur: payının üstündeki bir kiracı, görevleri bittikçe slot kaybeder. `flowyard.worker.claim-policy=fifo` önceki claim'e döner. Dashboard'daki *Scheduling* sayfası kiracı başına çalışan slotları, her kiracının adil payıyla karşılaştırarak gösterir ve ağırlıklar yerinde düzenlenir; Grafana'da bir *Tenants* satırı vardır.
+
+Deneyin: farklı adlı iki iş akışı başlatın, biri [`examples/fanout-wide-200.json`](examples/fanout-wide-200.json) gibi geniş bir fan-out, diğeri küçük olsun; sonra dashboard'da *Scheduling*'i açıp bir kiracının ağırlığını artırın.
+
+Kiracılar, öncelik, adil pay, yapılandırma, uç noktalar, metrikler, Scheduling sayfası ve sınırlar: [docs/scheduling.md](docs/scheduling.md). Claim ifadesi, sınırları ve testler: [ADR-0010](docs/adr/0010-fair-scheduling.md).
 
 ### Yüksek erişilebilir kontrol düzlemi (M6)
 
