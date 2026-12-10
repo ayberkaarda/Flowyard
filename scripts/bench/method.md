@@ -157,8 +157,11 @@ fairness scenarios run as several workflows in one first-in, first-out order and
   - F7 (`pp3`, `max:0.5` s, `max:1` %): A has 20,000 tasks; 50 workflows with 3 tasks each are created one every
     200 ms. Utilisation over the window of their creation, the slowest first claim of a small workflow, and fair
     claims followed by the fallback as a share of all claims.
-- The absolute kinds (`max:L`, `min:L`, `band:LO:HI`) are evaluated by `gate.sh` itself in the report's "Absolute
-  gates" table. `tps85`, `tps80` and `pp3` are relative to the baseline; `compare.sh` prints them without a verdict
-  until it learns those kinds, so read their ratios from the two reports.
+- `compare.sh` gives a verdict for every new kind: `tps85` / `tps80` (branch median at least 85 % / 80 % of the
+  baseline), `pp3` (at most 3 percentage points below the baseline) and the absolute kinds (`max:L`, `min:L`,
+  `band:LO:HI`, on the branch value alone; a baseline report has them as "n/a"). `gate.sh` also lists the absolute
+  ones in the report's "Absolute gates" table. The large-backlog claim p99 ("at most twice the baseline's") is
+  reported as `info` and read from the two reports.
+- F7's fallback share counts only fallback claims that returned tasks (an idle poll is not a fallback).
 - A quick smoke run of these cases: `--repeat 1 --fair-repeat 1 --fair-scale 0.05 --backlog-tasks 2000
   --many-runs 70 --no-rare`.

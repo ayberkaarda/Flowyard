@@ -4,7 +4,9 @@
 # A and B may also name the .md reports; the .tsv next to them is read. Prints one line per metric with the ratio
 # (or difference) of the medians and PASS / FAIL for the gated ones; exits 1 when any gate fails. Gates: Tasks/s
 # medians >= 90 % of the baseline, rare-path elapsed medians <= 125 %, worker Lock share <= +2 pp and LWLock share
-# <= +5 pp (8 workers, 8,000 tasks, median of the repetitions), history settle <= 3 s, lag p99 < 1 s.
+# <= +5 pp (8 workers, 8,000 tasks, median of the repetitions), history settle <= 3 s, lag p99 < 1 s. Fair
+# scheduling (ADR 0010): tps85 / tps80 (>= 85 % / 80 % of the baseline), pp3 (at most 3 points below it) and the
+# absolute kinds max:L, min:L and band:LO:HI on the branch value; a baseline without them reports n/a.
 set -euo pipefail
 
 [ $# -eq 2 ] || { echo "usage: bash scripts/bench/compare.sh BASELINE BRANCH (.tsv or .md)" >&2; exit 2; }
@@ -23,13 +25,15 @@ awk -F'\t' -v la="$(sed -n 's/^# label\t//p' "$A")" -v lb="$(sed -n 's/^# label\
     if ($1 == "history.settle_s") kind[$1] = "max3"
     if ($1 == "history.lag_p99_s") kind[$1] = "max1" }
   END {
-    printf "%-34s %-6s %12s %12s %12s  %s\n", "metric", "kind", la, lb, "B vs A", "gate"
+    printf "%-34s %-10s %12s %12s %12s  %s\n", "metric", "kind", la, lb, "B vs A", "gate"
     fails = 0
     for (i = 1; i <= n; i++) {
       m = order[i]; k = kind[m]; va = (m in a) ? a[m] : "n/a"; vb = b[m]; cmp = "-"; verdict = ""
-      if (k == "tps" || k == "rare" || k == "info") {
+      if (k == "tps" || k == "tps85" || k == "tps80" || k == "rare" || k == "info") {
         if (num(va) && num(vb) && va != 0) cmp = sprintf("%.1f %%", 100 * vb / va)
         if (k == "tps")  verdict = (cmp == "-") ? "n/a" : ((vb / va >= 0.90) ? "PASS (>= 90 %)" : "FAIL (>= 90 %)")
+        if (k == "tps85") verdict = (cmp == "-") ? "n/a" : ((vb / va >= 0.85) ? "PASS (>= 85 %)" : "FAIL (>= 85 %)")
+        if (k == "tps80") verdict = (cmp == "-") ? "n/a" : ((vb / va >= 0.80) ? "PASS (>= 80 %)" : "FAIL (>= 80 %)")
         if (k == "rare") verdict = (cmp == "-") ? "n/a" : ((vb / va <= 1.25) ? "PASS (<= 125 %)" : "FAIL (<= 125 %)")
       } else if (k == "share2" || k == "share5") {
         pp = (k == "share2") ? 2 : 5
@@ -37,6 +41,20 @@ awk -F'\t' -v la="$(sed -n 's/^# label\t//p' "$A")" -v lb="$(sed -n 's/^# label\
           cmp = sprintf("%+.2f pp", vb - va)
           verdict = ((vb - va <= pp) ? "PASS" : "FAIL") " (<= +" pp " pp)"
         } else verdict = "n/a"
+      } else if (k == "pp3") {
+        # Fair scheduling (ADR 0010): a utilisation at most 3 percentage points below the baseline.
+        if (num(va) && num(vb)) {
+          cmp = sprintf("%+.2f pp", vb - va)
+          verdict = ((va - vb <= 3) ? "PASS" : "FAIL") " (>= -3 pp)"
+        } else verdict = "n/a"
+      } else if (k ~ /^(max|min|band):/) {
+        # Absolute fair-scheduling gates, on the branch value alone (gate.sh evaluates them too).
+        split(k, g, ":")
+        if (num(vb)) {
+          ok = (g[1] == "max") ? (vb <= g[2]) : (g[1] == "min") ? (vb >= g[2]) : (vb >= g[2] && vb <= g[3])
+          verdict = (ok ? "PASS" : "FAIL") " (" k ")"
+        } else if (vb == "timeout") verdict = "FAIL (incomplete)"
+        else verdict = "n/a"
       } else if (k == "max3" || k == "max1") {
         lim = (k == "max3") ? 3 : 1
         if (num(vb)) verdict = ((k == "max3" ? vb <= lim : vb < lim) ? "PASS" : "FAIL") (k == "max3" ? " (<= 3 s)" : " (< 1 s)")
@@ -44,7 +62,7 @@ awk -F'\t' -v la="$(sed -n 's/^# label\t//p' "$A")" -v lb="$(sed -n 's/^# label\
         else verdict = "n/a"
       }
       if (verdict ~ /^FAIL/) fails++
-      printf "%-34s %-6s %12s %12s %12s  %s\n", m, k, va, vb, cmp, verdict
+      printf "%-34s %-10s %12s %12s %12s  %s\n", m, k, va, vb, cmp, verdict
     }
     printf "\n%s\n", fails ? fails " gate(s) FAILED" : "all measured gates PASS"
     exit fails ? 1 : 0
