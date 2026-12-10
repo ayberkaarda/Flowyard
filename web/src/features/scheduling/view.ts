@@ -47,8 +47,9 @@ export function aboveFairShare(t: { running: number; fairSlots: number; oldestWa
   return t.oldestWaitMillis !== null && t.oldestWaitMillis > WAITING_AFTER_MS && t.running > Math.ceil(t.fairSlots - 1e-9);
 }
 
-export function hasWork(t: { running: number; available: number }): boolean {
-  return t.running + t.available > 0;
+/** Running, ready, or waiting out a retry backoff: a tenant with only delayed tasks still has work. */
+export function hasWork(t: { running: number; available: number; delayed?: number }): boolean {
+  return t.running + t.available + (t.delayed ?? 0) > 0;
 }
 
 /** "10,000+" for a count at its cap. */

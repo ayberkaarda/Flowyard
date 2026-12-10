@@ -146,6 +146,18 @@ describe('overview and table', () => {
     expect(rows.find((r) => r.tenant === 'etl')?.stored).toBe(false);
   });
 
+  it('counts a tenant whose tasks all wait out a retry backoff as having work', () => {
+    const delayedOnly = toOverview({
+      ...overview,
+      tenants: [{ tenant: 'retrying', weight: 1, running: 0, available: 0, delayed: 4, delayedCapped: false, oldestWaitMillis: null, fairSlots: 0, fairShare: 0, actualShare: 0, lanes: [] }],
+    });
+    const rows = tenantRows(delayedOnly, [{ tenant: 'retrying', weight: 2, description: null, createdAt: null, updatedAt: null }]);
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({ tenant: 'retrying', idle: false, waiting: false });
+    // No colour: the palette goes by running and available only.
+    expect(delayedOnly.palette.retrying).toBeUndefined();
+  });
+
   it('scales the share bar to the largest share, in quarters', () => {
     expect(shareScale(overview.tenants)).toBe(0.5);
     expect(shareScale([])).toBe(0.25);

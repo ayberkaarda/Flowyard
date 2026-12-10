@@ -301,6 +301,18 @@ describe('the Scheduling page', () => {
     });
   });
 
+  it('keeps the table for a tenant whose only tasks wait out a retry backoff', async () => {
+    const retrying = tenant({ tenant: 'retrying', delayed: 4 });
+    stubApi(schedulingApi({ overview: { status: 200, body: { ...OVERVIEW, runningTotal: 0, tenants: [retrying] } } }));
+    renderAt('/scheduling', schedulingRoutes);
+    const table = await screen.findByRole('region', { name: 'Tenants' });
+    const row = table.querySelector('tr[data-tenant="retrying"]');
+    expect(row).toHaveTextContent('retries in backoff');
+    expect(row).not.toHaveTextContent('No work');
+    expect(screen.queryByRole('region', { name: 'Nothing to share' })).toBeNull();
+    expect(screen.getByTestId('stat-tenants')).toHaveTextContent('1');
+  });
+
   it('says when nothing was sampled yet', async () => {
     stubApi(schedulingApi({ overview: { status: 200, body: { ...OVERVIEW, sampledAt: null, sampleAgeMillis: null, runningTotal: 0, tenants: [] } } }));
     renderAt('/scheduling', schedulingRoutes);
