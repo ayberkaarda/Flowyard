@@ -156,6 +156,19 @@ const ICON_PATHS = {
       <path d="M5.5 7V5a2.5 2.5 0 0 1 5 0v2" />
     </>
   ),
+  pencil: <path d="M10.5 2.5l3 3L6 13H3v-3z" />,
+  info: (
+    <>
+      <circle cx="8" cy="8" r="6" />
+      <path d="M8 7.2v4M8 4.8v.1" />
+    </>
+  ),
+  waitClock: (
+    <>
+      <circle cx="8" cy="8" r="6" />
+      <path d="M8 4.8V8l2.2 1.4" />
+    </>
+  ),
 } as const;
 
 export type IconName = keyof typeof ICON_PATHS;

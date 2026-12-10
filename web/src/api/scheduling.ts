@@ -184,7 +184,8 @@ export function useSchedulingOverview(options: { poll?: boolean } = {}) {
     queryFn: async ({ signal }) => toOverview(await apiGet('/scheduling', signal), client.getQueryData<Overview>(schedulingKeys.overview)?.palette ?? null),
     refetchInterval: options.poll ? (query) => query.state.data?.sampleIntervalMillis ?? DEFAULT_INTERVAL_MS : false,
     staleTime: options.poll ? 0 : 30_000,
-    retry: options.poll ? 1 : false,
+    // Elsewhere the colours are a nicety: an API without scheduling leaves every tenant grey.
+    ...(options.poll ? {} : { retry: false }),
   });
 }
 
@@ -195,7 +196,6 @@ export function useSchedulingSamples(minutes: number) {
     queryFn: async ({ signal }) => toSeries(await apiGet(`/scheduling/samples?minutes=${String(minutes)}`, signal)),
     placeholderData: keepPreviousData,
     refetchInterval: (query) => 2 * (query.state.data?.sampleIntervalMillis ?? DEFAULT_INTERVAL_MS),
-    retry: 1,
   });
 }
 

@@ -7,6 +7,9 @@ export const VIEW = { width: 1256, height: 360, x0: 40, x1: 1120, top: 44, y0: 3
 /** A pause longer than this many intervals between two samples is drawn as a gap. */
 export const GAP_INTERVALS = 2.5;
 export const OTHER = 'Other';
+/** The time ranges the chart offers, in minutes. */
+export const RANGES = [15, 60] as const;
+export type Range = (typeof RANGES)[number];
 /** The series counts as still filling in when its first sample is this many intervals after the window start. */
 const FILL_INTERVALS = 3;
 
