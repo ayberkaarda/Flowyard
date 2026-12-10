@@ -1,6 +1,6 @@
 # ADR 0010: Fair scheduling between tenants sharing the worker pool
 
-Status: Proposed (revised after one review; see [Review findings](#review-findings))
+Status: Accepted (revised after one review; see [Review findings](#review-findings))
 
 ## Context
 
