@@ -49,6 +49,7 @@ The recording shows the real dashboard against a running stack: a worker is kill
 - **Run cancellation.** `POST /runs/{id}/cancel` cancels the run and every unfinished task in one transaction; a running attempt is fenced out and its result discarded ([Cancel](docs/execution-model.md#cancel)).
 - **Live event stream.** An event outbox table, written by triggers in the same transaction and read by the API with a snapshot cursor, fanned out over Server-Sent Events with bounded per-client queues, keepalives and a resync signal after a reader reconnect ([docs/api.md](docs/api.md#event-stream-get-events)).
 - **Dashboard.** React app with the live DAG graph, run list, task inspector with per-attempt history and live log, workflow versions, a definition editor that shows rejected cycles, the dead-letter page, cancel and requeue actions, and a dark theme.
+- **Fair scheduling.** Worker slots are shared between tenants by weight, so a large run cannot starve the others; priority orders work inside a tenant, and a Scheduling page shows who held the pool ([docs/scheduling.md](docs/scheduling.md)).
 - **Operator token.** One bearer token guards every API route and the dashboard sign-in; health checks stay open ([Authentication](docs/api.md#authentication)).
 
 Non-goals: arbitrary code upload or sandboxing (task handlers are registered in worker code), and exactly-once delivery. Flowyard provides at-least-once delivery plus idempotency keys.
@@ -221,6 +222,14 @@ Try it: start a run of [`examples/fanout-flaky.json`](examples/fanout-flaky.json
 ![Replay of a failed thumbnails run at change 5 of 10: resize[1] has failed attempt 1 and is ready for attempt 2 while its siblings run, the readout shows the failed attempt with its error, the task drawer shows resize[1] as of that change, and the scrubber marks failed attempts](docs/images/app/15-replay.png)
 
 The scrubber, keys, deep links, retention, the re-run plan, idempotency, settings, metrics and troubleshooting: [docs/replay.md](docs/replay.md). Recording, the ordering proof, the sequencer and the re-run contract: [ADR-0009](docs/adr/0009-run-replay.md).
+
+### Fair scheduling (M5)
+
+Every run has a tenant (by default its workflow name) and a priority from 0 to 9. When a worker has free slots, it gives them to the tenants that have work waiting by weight, one at a time to the tenant with the lowest running count divided by its weight, so a run that makes 20,000 tasks ready at once no longer keeps a 50-task run of another tenant waiting behind it. Every claim computes this from the task rows alone, in the same single `SKIP LOCKED` statement, without a dispatcher, a shared counter or a dependency on the leader, and it never comes back empty while unlocked tasks are available. Priority orders work only inside a tenant, so setting every task to 9 gains nothing over other tenants. Tenant and priority are set on the start request, a trigger or the workflow definition's `scheduling` block; weights are set per tenant (1 to 100). There is no preemption: a tenant above its share loses slots as its tasks finish. `flowyard.worker.claim-policy=fifo` returns to the previous claim. The dashboard's *Scheduling* page shows running slots per tenant against each tenant's fair share, with weights editable in place, and Grafana has a *Tenants* row.
+
+Try it: start two workflows with different names, one with a large fan-out such as [`examples/fanout-wide-200.json`](examples/fanout-wide-200.json) and one small, then open *Scheduling* in the dashboard and raise one tenant's weight.
+
+Tenants, priority, the fair share, configuration, endpoints, metrics, the Scheduling page and limits: [docs/scheduling.md](docs/scheduling.md). The claim statement, its bounds and the tests: [ADR-0010](docs/adr/0010-fair-scheduling.md).
 
 ### Highly available control plane (M6)
 
