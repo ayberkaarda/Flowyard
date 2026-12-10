@@ -369,7 +369,16 @@ export function TenantTable({
                   }}
                 >
                   <td>
-                    <div className="sc-name">
+                    {/* The row is clickable for the mouse; this button is the keyboard's way to select. */}
+                    <button
+                      type="button"
+                      className="sc-name"
+                      aria-pressed={on}
+                      aria-label={`Select ${row.tenant}`}
+                      onClick={() => {
+                        onSelect(row.tenant);
+                      }}
+                    >
                       <span
                         className={`tsw${row.idle && !slotOf(palette, row.tenant) ? ' tsw--idle' : ''}`}
                         style={{ background: tenantColor(palette, row.tenant) }}
@@ -379,7 +388,7 @@ export function TenantTable({
                         <b style={row.idle ? { color: 'var(--fy-ink-2)' } : undefined}>{row.tenant}</b>
                         {row.description && <span className="sc-sub">{row.description}</span>}
                       </div>
-                    </div>
+                    </button>
                   </td>
                   <td>
                     {editing === row.tenant ? (

@@ -231,6 +231,12 @@ describe('the Scheduling page', () => {
     fireEvent.click(within(legend).getByRole('button', { name: /^etl/ }));
     await screen.findByRole('region', { name: 'Priorities of etl' });
     expect(screen.getByTestId('where')).toHaveTextContent('/scheduling?tenant=etl');
+    // Every row, named colour or not, can be selected with a button (keyboard reachable).
+    const select = screen.getByRole('button', { name: 'Select crm-sync' });
+    expect(select).toHaveAttribute('aria-pressed', 'false');
+    fireEvent.click(select);
+    await screen.findByRole('region', { name: 'Priorities of crm-sync' });
+    expect(screen.getByRole('button', { name: 'Select crm-sync' })).toHaveAttribute('aria-pressed', 'true');
   });
 
   it("does not show the previous tenant's open runs while the next tenant's load", async () => {
