@@ -26,6 +26,8 @@ export function rankTenants<T extends Busy>(tenants: readonly T[]): T[] {
 }
 
 export function assignPalette(tenants: readonly Busy[], previous: Palette | null): Palette {
+  // An idle pass (nothing running or ready) keeps the colours: a one-sample lull must not reshuffle them.
+  if (previous && !tenants.some((t) => t.tenant !== DEFAULT_TENANT && t.running + t.available > 0)) return previous;
   const top = rankTenants(tenants.filter((t) => t.tenant !== DEFAULT_TENANT && t.running + t.available > 0))
     .slice(0, NAMED_SLOTS.length)
     .map((t) => t.tenant);

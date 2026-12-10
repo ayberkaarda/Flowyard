@@ -106,6 +106,13 @@ describe('palette', () => {
     expect(replaced.e).toBeUndefined();
   });
 
+  it('keeps the colours through an idle pass', () => {
+    const busy = assignPalette([t('a', 9), t('b', 8)], null);
+    const idle = assignPalette([], busy);
+    expect(idle).toBe(busy);
+    expect(assignPalette([t('b', 3), t('a', 1)], idle)).toEqual(busy);
+  });
+
   it('treats prototype names as plain tenants', () => {
     const palette = assignPalette([t('constructor', 3)], null);
     expect(palette.constructor).toBe('t1');
@@ -238,6 +245,16 @@ describe('chart', () => {
     expect(model.yMax).toBe(8);
     expect(model.xTicks.length).toBeGreaterThan(0);
     expect(model.filling).toBe(true);
+  });
+
+  it('draws an idle pass as zero, not as a gap', () => {
+    const samples = [sample(at(0), [['a', 4, 9]]), { ...sample(at(5), []), runningTotal: 0 }, sample(at(10), [['a', 2, 9]])];
+    const palette = assignPalette([{ tenant: 'a', running: 4, available: 9 }], null);
+    const model = buildChart({ samples, palette, selected: 'a', minutes: 15, intervalMillis: 5000, now: at(12) });
+    expect(model.gaps).toHaveLength(0);
+    expect(model.values.map((v) => v[0])).toEqual([4, 0, 2]);
+    expect(model.fairBySample[1]?.get('a') ?? 0).toBe(0);
+    expect(model.bands[0]?.paths).toHaveLength(1);
   });
 
   it('finds the sample under the pointer and rounds the axis', () => {
