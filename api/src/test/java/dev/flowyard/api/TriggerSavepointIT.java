@@ -57,8 +57,9 @@ class TriggerSavepointIT {
         }
 
         @Override
-        public UUID create(String workflowName, Integer version, JsonNode params, Origin origin) {
-            UUID run = super.create(workflowName, version, params, origin);
+        public UUID create(String workflowName, Integer version, JsonNode params, Origin origin,
+                dev.flowyard.common.workflow.Scheduling override) {
+            UUID run = super.create(workflowName, version, params, origin, override);
             if (FAIL_AFTER_INSERT.get()) {
                 throw new BadRequestException("refused after inserting run " + run);
             }
