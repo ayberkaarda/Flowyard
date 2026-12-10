@@ -60,8 +60,9 @@ function Tip({ model, index, selected }: { model: ChartModel; index: number; sel
 function Plot({ model, selected, change }: { model: ChartModel; selected: string | null; change: WeightChange | undefined }) {
   const hatch = `sc-gap-${useId().replace(/[^A-Za-z0-9_-]/g, '')}`;
   const svgRef = useRef<SVGSVGElement>(null);
-  const [hover, setHover] = useState<number | null>(null);
-  const shown = hover !== null && hover < model.samples.length ? hover : null;
+  // The hovered sample by its time, not its index: the window slides every second and drops old samples.
+  const [hoverAt, setHover] = useState<number | null>(null);
+  const shown = hoverAt !== null && model.samples.length > 0 ? sampleIndexAt(model.samples, hoverAt) : null;
 
   const onMove = (e: PointerEvent<HTMLDivElement>) => {
     const rect = svgRef.current?.getBoundingClientRect();
@@ -72,7 +73,7 @@ function Plot({ model, selected, change }: { model: ChartModel; selected: string
       return;
     }
     const at = model.start + ((vx - VIEW.x0) / (VIEW.x1 - VIEW.x0)) * (model.end - model.start);
-    setHover(sampleIndexAt(model.samples, at));
+    setHover(model.samples[sampleIndexAt(model.samples, at)]?.at ?? null);
   };
   const onKey = (e: KeyboardEvent<HTMLDivElement>) => {
     const last = model.samples.length - 1;
@@ -80,10 +81,9 @@ function Plot({ model, selected, change }: { model: ChartModel; selected: string
     if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
       e.preventDefault();
       const step = e.shiftKey ? 12 : 1;
-      setHover((h) => {
-        const from = h ?? last;
-        return Math.min(last, Math.max(0, from + (e.key === 'ArrowLeft' ? -step : step)));
-      });
+      const from = shown ?? last;
+      const next = Math.min(last, Math.max(0, from + (e.key === 'ArrowLeft' ? -step : step)));
+      setHover(model.samples[next]?.at ?? null);
     } else if (e.key === 'Escape') {
       setHover(null);
     }

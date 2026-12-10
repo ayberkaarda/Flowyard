@@ -5,6 +5,7 @@ import { RouterProvider, createMemoryRouter, useLocation } from 'react-router';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { schedulingKeys, type Overview } from '../../api/scheduling';
 import { StartRunPanel } from '../../components/StartRunPanel';
+import { clock } from '../../domain/format';
 import { createDispatcher } from '../../events/dispatch';
 import { parseEvent } from '../../events/eventTypes';
 import { RunsPage } from '../../pages/RunsPage';
@@ -202,6 +203,23 @@ describe('the Scheduling page', () => {
     expect(chart.querySelectorAll('[data-testid="fair-line"]').length).toBeGreaterThan(0);
     expect(screen.getByRole('group', { name: 'Tenant to compare with its fair share' })).toHaveTextContent('billing28 · fair 28.4');
     expect(screen.getByTestId('chart-headline')).toHaveTextContent(/billing's weight went from 1 to 4/);
+  });
+
+  it('reads the samples from the keyboard, one sample per arrow key', async () => {
+    stubApi(schedulingApi());
+    renderAt('/scheduling', schedulingRoutes);
+    await screen.findByTestId('fairness-chart');
+    const plot = screen.getByLabelText('Chart: use the arrow keys to read the samples');
+    plot.focus();
+    fireEvent.keyDown(plot, { key: 'ArrowLeft' });
+    const at = (k: number) => clock(Date.parse(SAMPLES.samples[k]?.ts ?? ''));
+    expect(screen.getByRole('status', { name: `Sample at ${at(2)}` })).toHaveTextContent('64 running');
+    fireEvent.keyDown(plot, { key: 'ArrowLeft' });
+    expect(screen.getByRole('status', { name: `Sample at ${at(1)}` })).toBeInTheDocument();
+    fireEvent.keyDown(plot, { key: 'ArrowRight', shiftKey: true });
+    expect(screen.getByRole('status', { name: `Sample at ${at(3)}` })).toBeInTheDocument();
+    fireEvent.keyDown(plot, { key: 'Escape' });
+    expect(screen.queryByRole('status', { name: /^Sample at/ })).toBeNull();
   });
 
   it('selects the tenant named in the address, and from the legend', async () => {
