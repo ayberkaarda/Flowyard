@@ -79,6 +79,142 @@ public final class ExecutionSql {
                       t.trace_parent, t.fan_out::text AS fan_out, t.fan_in::text AS fan_in""";
 
     /**
+     * The row selection of {@link #CLAIM_FAIR} (ADR 0010), up to and including the locking step {@code picked}:
+     * <ol>
+     *   <li>{@code lanes}: a skip scan over {@code ix_task_instance_ready_fair} of the (tenant, priority) pairs with a
+     *       READY row, from {@code :startKey} on and wrapping around once, stopping after {@code :maxTenants}
+     *       tenants;</li>
+     *   <li>{@code open_lanes}: the walked lanes with an available row, and the time of that row;</li>
+     *   <li>{@code running}, {@code tenants}: the running count and weight of each open tenant (the running count is
+     *       skipped by a one-time filter when only one tenant is open), the tie hash of worker and tenant;</li>
+     *   <li>{@code quota}: sequential water-filling of the {@code :limit} slots on {@code (running + n) / weight};</li>
+     *   <li>{@code candidates}: the oldest {@code k + :slack} rows of each lane of a chosen tenant;</li>
+     *   <li>{@code fifo_tail}: the {@code :limit + :slack} oldest available rows of any tenant, ranked behind every
+     *       fair candidate, so the claim falls back to the first-in, first-out order rather than to nothing;</li>
+     *   <li>{@code picked}: the first {@code :limit} rows of the ranked id list that nobody else holds.</li>
+     * </ol>
+     * Two forms steer the planner and must not be "simplified": the lane probes are row ranges (an equality on
+     * tenant and priority lets the planner pick {@code ix_task_instance_ready} with a filter), and {@code picked}
+     * locks through an id array (a join to the candidates lets the planner hash the whole READY set).
+     * {@code ClaimPlanIT} pins the plan. Parameters: {@code workerId}, {@code limit}, {@code slack},
+     * {@code maxTenants}, {@code startKey} (empty to start at the first tenant).
+     */
+    public static final String CLAIM_FAIR_SELECTION = """
+            WITH RECURSIVE lanes(tenant, priority, depth, wrapped) AS (
+                    SELECT * FROM (
+                        (SELECT t.tenant, t.priority, 1, false FROM task_instance t
+                         WHERE t.state = 'READY' AND t.tenant >= :startKey
+                         ORDER BY t.tenant, t.priority LIMIT 1)
+                        UNION ALL
+                        (SELECT t.tenant, t.priority, 1, true FROM task_instance t
+                         WHERE t.state = 'READY' AND t.tenant < :startKey
+                         ORDER BY t.tenant, t.priority LIMIT 1)
+                        LIMIT 1) a
+                UNION ALL
+                    SELECT n.tenant, n.priority, l.depth + (n.tenant <> l.tenant)::int, n.wrapped
+                    FROM lanes l
+                    CROSS JOIN LATERAL (
+                        (SELECT t.tenant, t.priority, l.wrapped AS wrapped FROM task_instance t
+                         WHERE t.state = 'READY' AND (t.tenant, t.priority) > (l.tenant, l.priority)
+                           AND (NOT l.wrapped OR t.tenant < :startKey)
+                         ORDER BY t.tenant, t.priority LIMIT 1)
+                        UNION ALL
+                        (SELECT t.tenant, t.priority, true FROM task_instance t
+                         WHERE NOT l.wrapped AND t.state = 'READY' AND t.tenant < :startKey
+                         ORDER BY t.tenant, t.priority LIMIT 1)
+                        LIMIT 1) n
+                    WHERE l.depth <= :maxTenants),
+            open_lanes AS MATERIALIZED (
+                SELECT l.tenant, l.priority, h.available_at AS head_at
+                FROM lanes l
+                CROSS JOIN LATERAL (
+                    SELECT t.available_at FROM task_instance t
+                    WHERE t.state = 'READY'
+                      AND (t.tenant, t.priority, t.available_at) >= (l.tenant, l.priority, '-infinity')
+                      AND (t.tenant, t.priority, t.available_at) <= (l.tenant, l.priority, now())
+                    ORDER BY t.tenant, t.priority, t.available_at LIMIT 1) h
+                WHERE l.depth <= :maxTenants),
+            running AS MATERIALIZED (
+                SELECT tenant, count(*) AS n FROM task_instance
+                WHERE state = 'RUNNING' AND (SELECT count(DISTINCT tenant) FROM open_lanes) > 1
+                GROUP BY tenant),
+            tenants AS MATERIALIZED (
+                SELECT o.tenant, min(o.head_at) AS head_at, coalesce(max(r.n), 0) AS running,
+                       coalesce(max(s.weight), 1) AS weight, hashtext(:workerId || o.tenant) AS spread
+                FROM open_lanes o
+                LEFT JOIN running r ON r.tenant = o.tenant
+                LEFT JOIN scheduling_tenant s ON s.tenant = o.tenant
+                GROUP BY o.tenant),
+            quota AS MATERIALIZED (
+                SELECT q.tenant, count(*) AS k FROM (
+                    SELECT t.tenant FROM tenants t CROSS JOIN generate_series(1, :limit) AS g(n)
+                    ORDER BY (t.running + g.n)::float8 / t.weight, t.spread, t.head_at
+                    LIMIT :limit) q
+                GROUP BY q.tenant),
+            candidates AS MATERIALIZED (
+                SELECT c.id, c.tenant, c.priority, c.available_at,
+                       row_number() OVER (PARTITION BY c.tenant ORDER BY c.priority DESC, c.available_at, c.id) AS n
+                FROM quota q
+                JOIN open_lanes o ON o.tenant = q.tenant
+                CROSS JOIN LATERAL (
+                    SELECT t.id, t.tenant, t.priority, t.available_at FROM task_instance t
+                    WHERE t.state = 'READY'
+                      AND (t.tenant, t.priority, t.available_at) >= (o.tenant, o.priority, '-infinity')
+                      AND (t.tenant, t.priority, t.available_at) <= (o.tenant, o.priority, now())
+                    ORDER BY t.tenant, t.priority, t.available_at LIMIT q.k + :slack) c),
+            fifo_tail AS MATERIALIZED (
+                SELECT coalesce(array_agg(f.id ORDER BY f.available_at), '{}') AS ids FROM (
+                    SELECT t.id, t.available_at FROM task_instance t
+                    WHERE t.state = 'READY' AND t.available_at <= now()
+                    ORDER BY t.available_at LIMIT :limit + :slack) f),
+            fair_ranked AS MATERIALIZED (
+                SELECT coalesce((SELECT array_agg(c.id ORDER BY (s.running + c.n)::float8 / s.weight, s.spread,
+                                                                s.head_at, c.priority DESC, c.available_at, c.id)
+                                 FROM candidates c JOIN tenants s ON s.tenant = c.tenant), '{}') AS ids),
+            ranked AS MATERIALIZED (
+                SELECT f.ids || t.ids AS ids FROM fair_ranked f, fifo_tail t),
+            picked AS MATERIALIZED (
+                SELECT t.id FROM task_instance t, ranked r
+                WHERE t.id = ANY (r.ids) AND t.state = 'READY' AND t.available_at <= now()
+                ORDER BY array_position(r.ids, t.id)
+                LIMIT :limit
+                FOR UPDATE OF t SKIP LOCKED)""";
+
+    /**
+     * The selection of {@link #CLAIM_FAIR} as a plain query, which the claim-plan endpoint explains (with
+     * {@code :limit} = 1). Parameters as {@link #CLAIM_FAIR_SELECTION}.
+     */
+    public static final String CLAIM_FAIR_CANDIDATES = CLAIM_FAIR_SELECTION + "\nSELECT id FROM picked";
+
+    /**
+     * The fair claim (ADR 0010): {@link #CLAIM}'s update of the rows {@link #CLAIM_FAIR_SELECTION} locked, one
+     * autocommit statement that never waits. Returns {@link #CLAIM}'s columns plus {@code tenant}, {@code priority}
+     * and {@code from_tail} (the row came from the first-in, first-out tail, not from a fair candidate). With one
+     * tenant and one priority it takes the same rows as {@link #CLAIM}, up to the order of rows with equal
+     * {@code available_at}. Parameters: {@code workerId}, {@code leaseMillis}, {@code limit}, {@code slack},
+     * {@code maxTenants}, {@code startKey}.
+     */
+    public static final String CLAIM_FAIR = CLAIM_FAIR_SELECTION + "\n" + """
+            UPDATE task_instance t
+            SET state = 'RUNNING',
+                worker_id = :workerId,
+                lease_token = gen_random_uuid(),
+                lease_until = now() + :leaseMillis * interval '1 millisecond',
+                attempt = t.attempt + 1,
+                updated_at = now()
+            FROM picked p
+            WHERE t.id = p.id AND t.state = 'READY'
+            RETURNING t.id, t.run_id, t.task_key, t.handler, t.attempt, t.max_attempts, t.lease_token,
+                      t.idempotency_key, t.input::text AS input, t.timeout_ms AS timeout_millis,
+                      (SELECT r.params::text FROM run r WHERE r.id = t.run_id) AS params,
+                      t.release_count AS releases,
+                      GREATEST(0, (EXTRACT(EPOCH FROM (now() - t.available_at)) * 1000)::bigint)
+                          AS queue_wait_millis,
+                      t.trace_parent, t.fan_out::text AS fan_out, t.fan_in::text AS fan_in,
+                      t.tenant, t.priority,
+                      array_position((SELECT f.ids FROM fair_ranked f), t.id) IS NULL AS from_tail""";
+
+    /**
      * Tags the rest of the transaction with the cause of its changes, which every run history entry it writes records
      * (ADR 0009): {@code CANCEL}, {@code REQUEUE}, {@code REAPER}, {@code SWEEP}. The first statement of those rare
      * multi-row paths; transaction-local, so it ends with the transaction. Parameter: {@code cause}.
@@ -155,8 +291,8 @@ public final class ExecutionSql {
 
     /**
      * Inserts the children of one fan-out, READY with attempt 0, born with the template's handler and retry settings
-     * and the source's trace context. {@code :children} is a JSON array of {@code {idx, task_key, idempotency_key,
-     * input}}. {@code available_at}, {@code created_at} and {@code updated_at} are one {@code clock_timestamp()}. A
+     * and the source's trace context, tenant and priority (ADR 0010). {@code :children} is a JSON array of
+     * {@code {idx, task_key, idempotency_key, input}}. {@code available_at}, {@code created_at} and {@code updated_at} are one {@code clock_timestamp()}. A
      * plain insert: a duplicate key is an error. Parameters: {@code sourceId}, {@code children}, {@code handler},
      * {@code maxAttempts}, {@code backoffMillis}, {@code maxBackoffMillis}, {@code timeoutMillis},
      * {@code fanOutKey}.
@@ -166,10 +302,10 @@ public final class ExecutionSql {
             INSERT INTO task_instance
                 (run_id, task_key, handler, state, attempt, max_attempts, available_at, idempotency_key, input,
                  backoff_base_ms, backoff_cap_ms, timeout_ms, trace_parent, fan_out_key, fan_out_index,
-                 created_at, updated_at)
+                 created_at, updated_at, tenant, priority)
             SELECT s.run_id, c.task_key, :handler, 'READY', 0, :maxAttempts, born.ts, c.idempotency_key, c.input,
                    :backoffMillis, :maxBackoffMillis, :timeoutMillis, s.trace_parent, :fanOutKey, c.idx,
-                   born.ts, born.ts
+                   born.ts, born.ts, s.tenant, s.priority
             FROM jsonb_to_recordset(CAST(:children AS jsonb))
                      AS c(idx int, task_key text, idempotency_key text, input jsonb)
             CROSS JOIN born
