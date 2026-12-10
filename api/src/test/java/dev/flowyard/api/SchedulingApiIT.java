@@ -90,13 +90,19 @@ class SchedulingApiIT extends PostgresIT {
         assertThat(taskKeys(UUID.fromString(run.path("id").asText()))).containsExactly("it-other:9");
 
         for (String bad : List.of("{\"priority\": 10}", "{\"priority\": -1}", "{\"tenant\": \"no spaces\"}",
-                "{\"tenant\": \"-dash-first\"}")) {
+                "{\"tenant\": \"-dash-first\"}", "{\"priority\": 9.7}", "{\"priority\": 7.0}",
+                "{\"priority\": \"7\"}")) {
             assertThat(postJson("/workflows/" + withBlock + "/runs", bad).getStatusCode()).as(bad)
                     .isEqualTo(HttpStatus.BAD_REQUEST);
         }
         assertThat(postJson("/workflows", "{\"name\": \"" + uniqueName("bad") + "\", \"tasks\": [{\"key\": \"a\", "
                 + "\"handler\": \"echo\"}], \"scheduling\": {\"priority\": 12}}").getStatusCode())
                 .isEqualTo(HttpStatus.BAD_REQUEST);
+        for (String bad : List.of("{\"priority\": 7.5}", "{\"priority\": \"7\"}", "{\"tenant\": 3}")) {
+            assertThat(postJson("/workflows", "{\"name\": \"" + uniqueName("bad") + "\", \"tasks\": [{\"key\": "
+                    + "\"a\", \"handler\": \"echo\"}], \"scheduling\": " + bad + "}").getStatusCode()).as(bad)
+                    .isEqualTo(HttpStatus.BAD_REQUEST);
+        }
 
         // The runs list filters by tenant and shows both fields.
         JsonNode listed = json(get("/runs?tenant=it-team"));
@@ -142,6 +148,10 @@ class SchedulingApiIT extends PostgresIT {
         assertThat(jdbc.queryForObject("SELECT r.tenant || ':' || r.priority FROM run r JOIN trigger_firing f "
                 + "ON f.run_id = r.id WHERE f.trigger_id = ?::uuid", String.class, partialId)).isEqualTo("it-def:1");
 
+        assertThat(postJson("/triggers", """
+                {"name": "%s", "kind": "CRON", "workflow": {"name": "%s"}, "priority": "8",
+                 "cron": {"expression": "0 2 * * *", "timezone": "UTC"}}""".formatted(uniqueName("t"), wf))
+                .getStatusCode()).isEqualTo(HttpStatus.BAD_REQUEST);
         assertThat(postJson("/triggers", """
                 {"name": "%s", "kind": "CRON", "workflow": {"name": "%s"}, "priority": 11,
                  "cron": {"expression": "0 2 * * *", "timezone": "UTC"}}""".formatted(uniqueName("t"), wf)).getStatusCode())
@@ -232,6 +242,60 @@ class SchedulingApiIT extends PostgresIT {
                 .isZero();
     }
 
+    // ---- 21. An idle system: every pass is a sample, empty when nothing is ready or running ----
+
+    @Test
+    void anIdlePassIsARecentEmptySampleAndClearsTheGauges() {
+        // A database of its own: the shared one holds READY rows of other tests.
+        try (dev.flowyard.api.leader.TestDatabases.Db db = dev.flowyard.api.leader.TestDatabases.create()) {
+            SchedulingRepository repository = new SchedulingRepository(db.client());
+            io.micrometer.core.instrument.simple.SimpleMeterRegistry registry =
+                    new io.micrometer.core.instrument.simple.SimpleMeterRegistry();
+            SchedulingSampler own = new SchedulingSampler(repository,
+                    dev.flowyard.api.scheduling.SchedulingProperties.defaults(), registry);
+            own.termStarted(null);
+            UUID defId = UUID.randomUUID();
+            UUID runId = UUID.randomUUID();
+            db.jdbc().update("INSERT INTO workflow_def (id, name, version, definition) VALUES (?, 'idle', 1, "
+                    + "'{}'::jsonb)", defId);
+            db.jdbc().update("INSERT INTO run (id, workflow_def_id, state) VALUES (?, ?, 'RUNNING')", runId, defId);
+            db.jdbc().update("INSERT INTO task_instance (run_id, task_key, handler, state, worker_id, lease_token, "
+                    + "lease_until, attempt) VALUES (?, 'a', 'echo', 'RUNNING', 'w', gen_random_uuid(), "
+                    + "now() + interval '1 hour', 1)", runId);
+            own.pass(() -> true);
+            assertThat(registry.find("flowyard.tenant.tasks").tag("tenant", "idle").tag("state", "running")
+                    .gauge().value()).isEqualTo(1.0);
+
+            // The work ends: the next pass samples nothing, which is what the overview and the gauges show.
+            db.jdbc().update("UPDATE task_instance SET state = 'SUCCEEDED', lease_until = NULL WHERE run_id = ?", runId);
+            db.jdbc().update("UPDATE scheduling_sample SET ts = ts - interval '10 seconds'");
+            own.pass(() -> true);
+            SchedulingRepository.Sample latest = repository.latest();
+            assertThat(latest.ts()).isNotNull();
+            assertThat(latest.rows()).isEmpty();
+            assertThat(java.time.Duration.between(latest.ts().toInstant(), java.time.Instant.now()))
+                    .isLessThan(java.time.Duration.ofSeconds(5));
+            assertThat(registry.find("flowyard.tenant.tasks").gauges()).isEmpty();
+            dev.flowyard.api.scheduling.SchedulingService service = new dev.flowyard.api.scheduling.SchedulingService(
+                    repository, dev.flowyard.api.scheduling.SchedulingProperties.defaults(),
+                    new dev.flowyard.api.web.JsonSupport(mapper));
+            dev.flowyard.api.scheduling.SchedulingService.Overview overview = service.overview(null);
+            assertThat(overview.tenants()).isEmpty();
+            assertThat(overview.sampleAgeMillis()).isLessThan(5_000L);
+            List<dev.flowyard.api.scheduling.SchedulingService.SeriesPoint> series = service.series(5).samples();
+            assertThat(series).hasSize(2);
+            assertThat(series.get(1).tenants()).isEmpty();
+            assertThat(series.get(1).runningTotal()).isZero();
+
+            // A replica whose term ended exports nothing, even if a pass was still under way.
+            db.jdbc().update("UPDATE task_instance SET state = 'RUNNING', lease_until = now() + interval '1 hour' "
+                    + "WHERE run_id = ?", runId);
+            own.termEnded(null);
+            own.pass(() -> true);
+            assertThat(registry.find("flowyard.tenant.tasks").gauges()).isEmpty();
+        }
+    }
+
     // ---- 21. Sampler and overview ----
 
     @Test
@@ -255,8 +319,9 @@ class SchedulingApiIT extends PostgresIT {
                     + "gen_random_uuid(), now() + interval '1 hour', 1 FROM generate_series(1, 3) g", runId);
             jdbc.update("INSERT INTO scheduling_tenant (tenant, weight) VALUES ('it-sb', 3)");
 
-            assertThat(samples.sample(4)).isGreaterThanOrEqualTo(2);
-            List<SchedulingRepository.SampleRow> latest = samples.latest();
+            List<SchedulingRepository.SampleRow> latest = samples.sample(4);
+            assertThat(latest.size()).isGreaterThanOrEqualTo(2);
+            assertThat(samples.latest().rows()).containsExactlyInAnyOrderElementsOf(latest);
             SchedulingRepository.SampleRow a = latest.stream().filter(r -> r.tenant().equals("it-sa")).findFirst()
                     .orElseThrow();
             assertThat(a.available()).as("capped").isEqualTo(4);
