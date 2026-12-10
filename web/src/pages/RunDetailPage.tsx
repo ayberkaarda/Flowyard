@@ -13,6 +13,7 @@ import { ChaosPanel } from '../features/chaos/ChaosPanel';
 import { StartedBy } from '../features/triggers/StartedBy';
 import { PriorityBadge, TenantLink } from '../features/scheduling/TenantBadge';
 import { useTenantPalette } from '../features/scheduling/useTenantPalette';
+import { runAgainScheduling } from '../features/scheduling/resolve';
 import { DagView } from '../features/dag/DagView';
 import { openedGroups, toggleGroup } from '../features/dag/expandedGroups';
 import { CancelRunButton } from '../features/run/CancelRun';
@@ -252,8 +253,7 @@ export function RunDetailPage() {
                 disabled={startRun.isPending}
                 onClick={() => {
                   startRun.mutate(
-                    // Same version, same tenant and priority as this run.
-                    { workflow: data.workflow.name, version: data.workflow.version, tenant: data.tenant ?? null, priority: data.priority ?? null },
+                    { workflow: data.workflow.name, version: data.workflow.version, ...runAgainScheduling(data) },
                     {
                       onSuccess: (next) => {
                         void navigate(`/runs/${next.id}`);

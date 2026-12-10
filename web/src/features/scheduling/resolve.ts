@@ -1,4 +1,5 @@
 import { obj } from '../../api/normalize';
+import { DEFAULT_TENANT } from './palette';
 import { DEFAULT_PRIORITY, MAX_PRIORITY, MIN_PRIORITY, TENANT_RULE, validTenant } from './view';
 
 /** What a run gets when nothing else names a tenant or priority (ADR 0010, "Resolution"). */
@@ -47,4 +48,13 @@ export function effectiveScheduling(tenant: string, priority: string, defaults: 
   const usable = typed !== '' && tenantFieldError(typed) === null;
   const p = priorityOf(priority);
   return { tenant: usable ? typed : defaults.tenant, priority: p ?? defaults.priority, overridden: usable || p !== null };
+}
+
+/**
+ * "Run again" keeps the run's tenant and priority. A run from before the upgrade (tenant `default`, ADR 0010
+ * D8) sends neither, so both resolve again from the definition.
+ */
+export function runAgainScheduling(run: { tenant?: string | null; priority?: number | null }): { tenant?: string; priority?: number } {
+  if (!run.tenant || run.tenant === DEFAULT_TENANT) return {};
+  return run.priority === null || run.priority === undefined ? { tenant: run.tenant } : { tenant: run.tenant, priority: run.priority };
 }

@@ -3,6 +3,7 @@ import { toOverview, toSeries, type Sample } from '../../api/scheduling';
 import { buildChart, chartBands, niceMax, sampleIndexAt, OTHER } from './chart';
 import { fairOfSample, waterFill } from './fairShare';
 import { assignPalette, rankTenants, tenantColor } from './palette';
+import { runAgainScheduling } from './resolve';
 import {
   chartHeadline,
   formatCount,
@@ -73,6 +74,14 @@ describe('waterFill', () => {
     expect(close(fair, 'billing')).toBeCloseTo(28.444, 2);
     expect(close(fair, 'etl')).toBeCloseTo(7.111, 2);
     expect(close(fair, 'build')).toBeCloseTo(14.222, 2);
+  });
+});
+
+describe('run again', () => {
+  it('keeps tenant and priority, but lets a pre-upgrade run resolve both from the definition', () => {
+    expect(runAgainScheduling({ tenant: 'billing', priority: 9 })).toEqual({ tenant: 'billing', priority: 9 });
+    expect(runAgainScheduling({ tenant: 'default', priority: 5 })).toEqual({});
+    expect(runAgainScheduling({ tenant: null, priority: null })).toEqual({});
   });
 });
 
