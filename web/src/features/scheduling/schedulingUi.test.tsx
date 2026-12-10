@@ -231,6 +231,10 @@ describe('the Scheduling page', () => {
     fireEvent.click(within(legend).getByRole('button', { name: /^etl/ }));
     await screen.findByRole('region', { name: 'Priorities of etl' });
     expect(screen.getByTestId('where')).toHaveTextContent('/scheduling?tenant=etl');
+    // The range is kept in the address beside the tenant.
+    fireEvent.click(screen.getByRole('button', { name: '15 min' }));
+    expect(screen.getByTestId('where')).toHaveTextContent('/scheduling?tenant=etl&range=15');
+    expect(screen.getByRole('button', { name: '15 min' })).toHaveAttribute('aria-pressed', 'true');
     // Every row, named colour or not, can be selected with a button (keyboard reachable).
     const select = screen.getByRole('button', { name: 'Select crm-sync' });
     expect(select).toHaveAttribute('aria-pressed', 'false');

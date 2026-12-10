@@ -119,7 +119,18 @@ function legendRows(rows: TenantRow[], palette: Overview['palette'], selected: s
 
 export function SchedulingPage() {
   const [params, setParams] = useSearchParams();
-  const [minutes, setMinutes] = useState<Range>(RANGES[1]);
+  const minutes: Range = params.get('range') === String(RANGES[0]) ? RANGES[0] : RANGES[1];
+  const setMinutes = (m: Range) => {
+    setParams(
+      (prev) => {
+        const next = new URLSearchParams(prev);
+        if (m === RANGES[1]) next.delete('range');
+        else next.set('range', String(m));
+        return next;
+      },
+      { replace: true },
+    );
+  };
   const [adding, setAdding] = useState(false);
   const overview = useSchedulingOverview({ poll: true });
   const samples = useSchedulingSamples(minutes);
@@ -146,6 +157,9 @@ export function SchedulingPage() {
   };
 
   const age = data ? sampleAge(data, overview.dataUpdatedAt, now) : null;
+  // The chart's right edge on the server's clock: sampledAt + age is the server's time when the overview was read.
+  const skew = data?.sampledAt && data.sampleAgeMillis !== null ? Date.parse(data.sampledAt) + data.sampleAgeMillis - overview.dataUpdatedAt : 0;
+  const serverNow = now + (Number.isFinite(skew) ? skew : 0);
   const stale = data ? isStale(age, data.sampleIntervalMillis) : false;
   const withWork = rows.filter((r) => !r.idle);
   const waiting = withWork.filter((r) => r.waiting).length;
@@ -192,7 +206,7 @@ export function SchedulingPage() {
           minutes={minutes}
           onMinutes={setMinutes}
           onSelect={select}
-          now={now}
+          now={serverNow}
         />
         {samples.isError && !samples.data && (
           <div className="banner banner--error" role="alert">
