@@ -47,6 +47,12 @@ class ClaimLoopOverClaimTest {
         }
 
         @Override
+        public List<ClaimedTask> claimFair(String workerId, int limit, Duration lease, int slack, int maxTenants,
+                String startKey) {
+            return claim(workerId, limit, lease);
+        }
+
+        @Override
         public boolean release(ClaimedTask task) {
             released.add(task.id());
             return true;

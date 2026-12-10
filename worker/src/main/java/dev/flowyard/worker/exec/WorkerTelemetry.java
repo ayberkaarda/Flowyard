@@ -62,6 +62,8 @@ public final class WorkerTelemetry {
     private final Timer claimDuration;
     private final Timer completionDuration;
     private final Counter claimedTasks;
+    private final Counter claimFallbacks;
+    private final Counter claimTailRows;
     private final Map<String, Counter> heartbeats;
 
     public WorkerTelemetry(MeterRegistry registry, OpenTelemetry openTelemetry, String workerId) {
@@ -83,6 +85,14 @@ public final class WorkerTelemetry {
                 .register(registry);
         this.claimedTasks = Counter.builder("flowyard.claimed.tasks")
                 .description("Tasks claimed by this worker")
+                .register(registry);
+        this.claimFallbacks = Counter.builder("flowyard.claim.fallbacks")
+                .description("Fair claims that returned fewer tasks than asked for and were followed by a plain "
+                        + "claim (ADR 0010)")
+                .register(registry);
+        this.claimTailRows = Counter.builder("flowyard.claim.tail.rows")
+                .description("Tasks a fair claim took from its first-in, first-out tail rather than by fair share "
+                        + "(ADR 0010)")
                 .register(registry);
         this.heartbeats = Map.of(
                 "ok", heartbeatCounter("ok"),
@@ -114,6 +124,18 @@ public final class WorkerTelemetry {
     void claimed(long nanos, int count) {
         claimDuration.record(nanos, TimeUnit.NANOSECONDS);
         claimedTasks.increment(count);
+    }
+
+    /** A fair claim came back short and is followed by a plain claim. */
+    void claimFallback() {
+        claimFallbacks.increment();
+    }
+
+    /** A fair claim took {@code count} rows from its first-in, first-out tail. */
+    void claimTailRows(int count) {
+        if (count > 0) {
+            claimTailRows.increment(count);
+        }
     }
 
     /** Runs the store call that records a successful attempt and times it, whatever its result. */
@@ -155,6 +177,12 @@ public final class WorkerTelemetry {
                 .setAttribute("flowyard.task.handler", task.handler())
                 .setAttribute("flowyard.worker.id", workerId)
                 .startSpan();
+        if (task.tenant() != null) {
+            span.setAttribute("flowyard.tenant", task.tenant());
+        }
+        if (task.priority() != null) {
+            span.setAttribute("flowyard.priority", task.priority().longValue());
+        }
         if (claimNanos > 0) {
             dbSpan("claim", parent.with(span))
                     .setStartTimestamp(startEpochNanos, TimeUnit.NANOSECONDS)
