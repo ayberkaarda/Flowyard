@@ -41,7 +41,7 @@ test('a worker killed from the run page is replaced and the timeline shows the r
   await page.getByRole('button', { name: 'Start a run' }).click();
   await expect(page).toHaveURL(/\/runs\/[0-9a-f-]{36}/);
   const runId = /\/runs\/([0-9a-f-]{36})/.exec(page.url())?.[1] ?? '';
-  await expect(page.getByText('Live', { exact: true })).toBeVisible();
+  await expect(page.getByRole('banner').getByText('Live', { exact: true })).toBeVisible();
   await expect(page.locator('[data-task-key="long-sleep"]')).toHaveAttribute('data-state', 'RUNNING', { timeout: 30_000 });
 
   // The menu starts on the worker that holds the running task.

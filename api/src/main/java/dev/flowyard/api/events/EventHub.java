@@ -77,6 +77,11 @@ public class EventHub implements SmartLifecycle {
      * its stream ends and the client reconnects (and should reload the state it shows).
      */
     public void publish(String name, UUID runId, String data) {
+        publish(name, runId, data, null);
+    }
+
+    /** Like {@link #publish(String, UUID, String)}, also routed to the streams filtered on {@code sourceRunId}. */
+    public void publish(String name, UUID runId, String data, UUID sourceRunId) {
         for (BiConsumer<String, String> listener : listeners) {
             try {
                 listener.accept(name, data);
@@ -84,7 +89,7 @@ public class EventHub implements SmartLifecycle {
                 log.debug("Event listener failed: {}", e.getMessage());
             }
         }
-        StreamEvent event = new StreamEvent(sequence.incrementAndGet(), name, runId, data);
+        StreamEvent event = new StreamEvent(sequence.incrementAndGet(), name, runId, data, sourceRunId);
         for (Subscription subscription : subscriptions) {
             if (subscription.matches(event) && !subscription.offer(event)) {
                 subscriptions.remove(subscription);

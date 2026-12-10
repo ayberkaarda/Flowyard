@@ -47,6 +47,15 @@ export interface RunStateChanged {
   ts: string;
 }
 
+/** A re-run was created from a run at rest (ADR 0009). Reaches streams filtered on either run. */
+export interface RunRerunCreated {
+  type: 'run.rerun_created';
+  runId: string;
+  sourceRunId: string;
+  fromTaskKey: string;
+  ts: string;
+}
+
 /** A fan-out was materialised: its children exist now, all READY at attempt 0. Sent once per fan-out. */
 export interface RunGraphExtended {
   type: 'run.graph_extended';
@@ -123,6 +132,7 @@ export type FlowEvent =
   | TaskLog
   | RunStateChanged
   | RunGraphExtended
+  | RunRerunCreated
   | ChaosInjected
   | LeaderChanged
   | TriggerFired
@@ -135,6 +145,7 @@ export const EVENT_NAMES = [
   'run.state_changed',
   'run.finished',
   'run.graph_extended',
+  'run.rerun_created',
   'chaos.injected',
   'leader.changed',
   'trigger.fired',
@@ -192,6 +203,11 @@ export function parseEvent(name: string, data: string): FlowEvent | null {
   }
   const runId = s(o.runId);
   if (!runId) return null;
+  if (name === 'run.rerun_created') {
+    const sourceRunId = s(o.sourceRunId);
+    if (!sourceRunId) return null;
+    return { type: name, runId, sourceRunId, fromTaskKey: s(o.fromTaskKey), ts: s(o.ts) };
+  }
   switch (name) {
     case 'task.state_changed': {
       if (!isTaskState(o.state)) return null;

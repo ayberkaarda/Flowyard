@@ -342,7 +342,7 @@ public class TaskRunner {
         }
         try {
             String json = outputJson;
-            if (telemetry.db("complete", () -> store.succeed(task, json, plans))) {
+            if (telemetry.db("complete", () -> telemetry.completion(() -> store.succeed(task, json, plans)))) {
                 taskLog.info("attempt " + task.attempt() + " succeeded");
                 return WorkerTelemetry.SUCCEEDED;
             }

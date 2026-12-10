@@ -166,10 +166,15 @@ class ObservabilityIT extends PostgresIT {
                 defId, uniqueName("history"));
         jdbc.update("INSERT INTO run (id, workflow_def_id, state) VALUES (?, ?, 'RUNNING')", runId, defId);
         try {
-            // A long history of finished tasks and a handful of open ones.
+            // A long history of finished tasks and a handful of open ones. Finished includes cancelled tasks, which
+            // ix_task_instance_open (state <> 'SUCCEEDED') also holds: without them both partial indexes hold the
+            // same few rows and the planner's choice between them is a tie.
             jdbc.update("""
                     INSERT INTO task_instance (run_id, task_key, handler, state)
                     SELECT ?, 'done-' || g, 'echo', 'SUCCEEDED' FROM generate_series(1, 20000) g""", runId);
+            jdbc.update("""
+                    INSERT INTO task_instance (run_id, task_key, handler, state)
+                    SELECT ?, 'cancelled-' || g, 'echo', 'CANCELLED' FROM generate_series(1, 2000) g""", runId);
             jdbc.update("""
                     INSERT INTO task_instance (run_id, task_key, handler, state)
                     SELECT ?, 'open-' || g, 'echo', 'READY' FROM generate_series(1, 3) g""", runId);

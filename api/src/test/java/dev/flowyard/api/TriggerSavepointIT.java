@@ -1,5 +1,7 @@
 package dev.flowyard.api;
 
+import dev.flowyard.api.history.CreationHistory;
+
 import static org.assertj.core.api.Assertions.assertThat;
 
 import com.fasterxml.jackson.databind.JsonNode;
@@ -49,13 +51,14 @@ class TriggerSavepointIT {
     /** The real creator, which inserts the run and its tasks, then refuses (when armed). */
     static class FailingRunCreator extends RunCreator {
 
-        FailingRunCreator(WorkflowRepository workflows, RunRepository runs, JsonSupport json, LimitsProperties limits) {
-            super(workflows, runs, json, limits);
+        FailingRunCreator(WorkflowRepository workflows, RunRepository runs, JsonSupport json, LimitsProperties limits,
+                CreationHistory history) {
+            super(workflows, runs, json, limits, history);
         }
 
         @Override
-        public UUID create(String workflowName, Integer version, JsonNode params) {
-            UUID run = super.create(workflowName, version, params);
+        public UUID create(String workflowName, Integer version, JsonNode params, Origin origin) {
+            UUID run = super.create(workflowName, version, params, origin);
             if (FAIL_AFTER_INSERT.get()) {
                 throw new BadRequestException("refused after inserting run " + run);
             }
@@ -68,8 +71,8 @@ class TriggerSavepointIT {
 
         @Bean
         RunCreator runCreator(WorkflowRepository workflows, RunRepository runs, JsonSupport json,
-                LimitsProperties limits) {
-            return new FailingRunCreator(workflows, runs, json, limits);
+                LimitsProperties limits, CreationHistory history) {
+            return new FailingRunCreator(workflows, runs, json, limits, history);
         }
     }
 

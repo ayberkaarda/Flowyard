@@ -95,7 +95,7 @@ test.describe('webhook triggers', () => {
 
       // A live stream and a loaded, empty history first; from here on the history is not read
       // again, so the row can only come from trigger.fired.
-      await expect(page.getByText('Live', { exact: true })).toBeVisible();
+      await expect(page.getByRole('banner').getByText('Live', { exact: true })).toBeVisible();
       await expect(page.getByText('No request has started a run yet.')).toBeVisible();
       let historyReads = 0;
       page.on('request', (r) => {

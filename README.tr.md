@@ -13,7 +13,7 @@
 
 </div>
 
-> **Yayın öncesi.** Faz 0-5 tamamlandı: döngü tespitli, sürümlenen iş akışı tanımları, çalıştırmalar, SKIP LOCKED ile görev alma döngüsü, fencing'li tamamlama ve alt görevlerin terfisi, heartbeat ile yenilenen lease'ler, lease reaper, full-jitter backoff ile yeniden denemeler, yeniden kuyruğa alınabilen dead-letter kuyruğu, canlı olay akışı ve React dashboard; operatör token'ı ile kimlik doğrulama ve çalıştırma iptali; Faz 5'te de Prometheus metrikleri, OpenTelemetry trace'leri, bir Grafana dashboard'u, bir benchmark ve run kilidi olmadan görev tamamlama. Hepsi entegrasyon, container ve tarayıcı üzerinden uçtan uca testlerle kapsanıyor. Ardından ADR-0005'teki olay outbox'ı satır başına `NOTIFY`'ın yerini aldı. Beş isteğe bağlı modül de tamamlandı: cron ve webhook tetikleyicileri (M2), dinamik fan-out/fan-in (M3), yüksek erişilebilir kontrol düzlemi (M6), kaos eylemleri (M7) ve claim planı görünümü (M9); bkz. [Modüller](#modüller). M1, M4, M5 ve M8 planlanıyor. Ayrıntılar için [Proje durumu](#proje-durumu).
+> **Yayın öncesi.** Faz 0-5 tamamlandı: döngü tespitli, sürümlenen iş akışı tanımları, çalıştırmalar, SKIP LOCKED ile görev alma döngüsü, fencing'li tamamlama ve alt görevlerin terfisi, heartbeat ile yenilenen lease'ler, lease reaper, full-jitter backoff ile yeniden denemeler, yeniden kuyruğa alınabilen dead-letter kuyruğu, canlı olay akışı ve React dashboard; operatör token'ı ile kimlik doğrulama ve çalıştırma iptali; Faz 5'te de Prometheus metrikleri, OpenTelemetry trace'leri, bir Grafana dashboard'u, bir benchmark ve run kilidi olmadan görev tamamlama. Hepsi entegrasyon, container ve tarayıcı üzerinden uçtan uca testlerle kapsanıyor. Ardından ADR-0005'teki olay outbox'ı satır başına `NOTIFY`'ın yerini aldı. Altı isteğe bağlı modül de tamamlandı: cron ve webhook tetikleyicileri (M2), dinamik fan-out/fan-in (M3), çalıştırma tekrarı ve bir düğümden yeniden çalıştırma (M4), yüksek erişilebilir kontrol düzlemi (M6), kaos eylemleri (M7) ve claim planı görünümü (M9); bkz. [Modüller](#modüller). M1, M5 ve M8 planlanıyor. Ayrıntılar için [Proje durumu](#proje-durumu).
 
 **Göz atmaya değer:**
 
@@ -211,6 +211,16 @@ Denemek için: [`examples/fanout-thumbnails.json`](examples/fanout-thumbnails.js
 ![Süren 200 alt görevli bir fan-out: kaynak başarılı olmuş, grup düğümü alt görevleri duruma göre renklenen bir nokta matrisiyle gösteriyor, join 200'den 36'sı gelmiş halde bekliyor, inceleyici de bir alt görevi sıra numarası, şablonu ve işlenmiş girdisiyle gösteriyor](docs/images/app/12-fan-out.png)
 
 Sözdizimi: [Fan-out and fan-in](docs/workflow-definition.md#fan-out-and-fan-in). Tasarım, kilitleme ve denetlenen yarış senaryoları: [ADR-0006](docs/adr/0006-dynamic-fan-out.md).
+
+### Çalıştırma tekrarı (M4)
+
+Her çalıştırma kendi durumundaki, görevlerinin durumlarındaki her değişikliği ve her fan-out genişlemesini kaydeder; kayıt, değişikliği yapan transaction içinde loglanan, yalnızca eklemeye açık bir gelen kutusuna yazılır ve sıcak yola ek kilit, commit ya da gidiş dönüş eklemez. Yalnızca liderde çalışan bir sıralayıcı, biten transaction'ları yalnızca commit edilmiş veriye bağlı nedensel bir sırayla numaralar: bir görevin değişiklikleri tam olarak sırasıyla görünür, bir transaction asla bölünmez ve her değişiklik, bağlı olduğu değişikliklerden sonra gelir; birbiriyle ilgisiz iki değişikliğin sırası hangisinin önce commit edildiği hakkında bir şey söylemez ve kaydırıcı da bunu açıkça belirtir. Dashboard bir çalıştırmayı, hâlâ sürerken bile, grafiği üzerinde transaction transaction oynatır; oynatma, hız, klavyeyle adım adım ilerleme ve her konuma doğrudan bağlantı vardır. Durulmuş bir çalıştırmanın herhangi bir görevinde *Re-run from here*, aynı iş akışı sürümüyle yeni bir çalıştırma başlatır: seçilen görevin alt görevleri dışında başarılı olan her görevin çıktısını kopyalar, seçilen görevi ve ondan sonraki her şeyi yeniden çalıştırır, başarısız olanları da yeniden çalıştırır; istek bir `Idempotency-Key` ile idempotent'tir.
+
+Deneyin: [Hızlı başlangıç](#hızlı-başlangıç)'taki gibi [`examples/fanout-flaky.json`](examples/fanout-flaky.json) için bir çalıştırma başlatın, açın, *Live*'ın yanındaki *Replay*'e basın ve ok tuşlarıyla adım adım ilerleyin. Çalıştırma bittiğinde bir görev seçip *Re-run from here*'a basın; yeni çalıştırmayı oluşturmadan önce hangi görevlerin kopyalanacağını, yeniden çalıştırılacağını, tekrar çalışacağını ya da düşürüleceğini görürsünüz.
+
+![Başarısız bir thumbnails çalıştırmasının 10 değişiklikten 5.'sindeki tekrarı: resize[1] 1. denemesinde başarısız olmuş ve 2. deneme için hazır, kardeşleri çalışıyor; okuma paneli başarısız denemeyi hatasıyla, görev çekmecesi resize[1]'i o değişiklikteki haliyle gösteriyor, kaydırıcı da başarısız denemeleri işaretliyor](docs/images/app/15-replay.png)
+
+Kaydırıcı, tuşlar, doğrudan bağlantılar, saklama süresi, yeniden çalıştırma planı, idempotency, ayarlar, metrikler ve sorun giderme: [docs/replay.md](docs/replay.md). Kayıt, sıralamanın kanıtı, sıralayıcı ve yeniden çalıştırma sözleşmesi: [ADR-0009](docs/adr/0009-run-replay.md).
 
 ### Yüksek erişilebilir kontrol düzlemi (M6)
 
@@ -421,11 +431,11 @@ Yığının tamamı için bir güvenlik incelemesi yapıldı ve bulguları düze
 |---|---|---|
 | M2 | Tetikleyiciler: çalıştırma başlatan, kaçırılan çalıştırma politikalı cron zamanlamaları ve imzalı webhook'lar; her zamanlama dilimi ya da teslimat için en fazla bir çalıştırma (ADR-0008, [docs/triggers.md](docs/triggers.md)) | Tamamlandı |
 | M3 | Dinamik fan-out/fan-in: bir görevin çıktısından, onun başarı transaction'ı içinde oluşturulan alt görevler, fan-in verisi alan join'ler, grafiğin canlı büyümesi (ADR-0006) | Tamamlandı |
+| M4 | Çalıştırma tekrarı: nedensel sırada çalıştırma başına bir geçmiş, süren ve bitmiş çalıştırmaları oynatan bir kaydırıcı ve yukarı akış çıktılarını yeniden kullanan, herhangi bir görevden idempotent yeniden çalıştırma (ADR-0009, [docs/replay.md](docs/replay.md)) | Tamamlandı |
 | M6 | Yüksek erişilebilir kontrol düzlemi: birden çok API kopyası, PostgreSQL advisory lock ile lider seçimi, kopyalar arasında paylaşılan akış biletleri, failover demosu (ADR-0007) | Tamamlandı |
 | M7 | Kaos eylemleri: dashboard'dan bir worker'ı öldürmek ya da veritabanını durdurmak, kurtarma zaman çizelgesi ([docs/chaos.md](docs/chaos.md)) | Tamamlandı |
 | M9 | Claim planı görünümü: Internals sayfasında claim sorgusunun `EXPLAIN ANALYZE` çıktısı | Tamamlandı |
 | M1 | Kod olarak iş akışı: iş akışlarını JSON yerine kodla tanımlamak için bir DSL ya da SDK | Planlandı |
-| M4 | Çalıştırma tekrarı ve zamanda yolculuk: bitmiş bir çalıştırmanın geçmişinde adım adım gezinmek | Planlandı |
 | M5 | Worker havuzunu paylaşan iş akışları ya da kiracılar arasında adil zamanlama | Planlandı |
 | M8 | Çok dilli worker: Java dışındaki dillerde yazılmış görev handler'ları | Planlandı |
 
@@ -471,9 +481,10 @@ Belgeler İngilizcedir.
 | [docs/execution-model.md](docs/execution-model.md) | Claim, heartbeat'ler, deneme zaman aşımı, fencing, tamamlama ve terfi, yeniden deneme politikası, lease reaper, dead-letter kuyruğu, iptal, güvenlik taraması, kapanış, ayarlar, testler |
 | [docs/observability.md](docs/observability.md) | `observability` profili, yönetim portları, bütün metrikler, örnek PromQL sorguları, trace yapısı, tracing'i açıp kapatma |
 | [docs/benchmarks.md](docs/benchmarks.md) | İş hacmi, claim gecikmesi ve kurtarma rakamları, ADR-0004 öncesi ve sonrası, yöntem, iş hacminin worker sayısıyla neden artmadığı, çekinceler |
-| [docs/adr/](docs/adr/) | Mimari karar kayıtları: [0001](docs/adr/0001-postgres-skip-locked-queue.md) görev kuyruğu olarak PostgreSQL SKIP LOCKED, [0002](docs/adr/0002-lease-fencing-tokens.md) lease'ler, heartbeat'ler ve fencing token'lar, [0003](docs/adr/0003-sse-over-websockets.md) canlı dashboard için Server-Sent Events, [0004](docs/adr/0004-completion-without-run-lock.md) run kilidi olmadan görev tamamlama, [0005](docs/adr/0005-event-delivery-without-per-row-notify.md) satır başına `NOTIFY` olmadan olay teslimi, [0006](docs/adr/0006-dynamic-fan-out.md) dinamik fan-out ve fan-in, [0007](docs/adr/0007-highly-available-control-plane.md) yüksek erişilebilir kontrol düzlemi, [0008](docs/adr/0008-triggers.md) cron ve webhook tetikleyicileri |
+| [docs/adr/](docs/adr/) | Mimari karar kayıtları: [0001](docs/adr/0001-postgres-skip-locked-queue.md) görev kuyruğu olarak PostgreSQL SKIP LOCKED, [0002](docs/adr/0002-lease-fencing-tokens.md) lease'ler, heartbeat'ler ve fencing token'lar, [0003](docs/adr/0003-sse-over-websockets.md) canlı dashboard için Server-Sent Events, [0004](docs/adr/0004-completion-without-run-lock.md) run kilidi olmadan görev tamamlama, [0005](docs/adr/0005-event-delivery-without-per-row-notify.md) satır başına `NOTIFY` olmadan olay teslimi, [0006](docs/adr/0006-dynamic-fan-out.md) dinamik fan-out ve fan-in, [0007](docs/adr/0007-highly-available-control-plane.md) yüksek erişilebilir kontrol düzlemi, [0008](docs/adr/0008-triggers.md) cron ve webhook tetikleyicileri, [0009](docs/adr/0009-run-replay.md) çalıştırma tekrarı ve bir düğümden yeniden çalıştırma |
 | [docs/chaos.md](docs/chaos.md) | Kaos eylemleri: açma, worker öldürme ve veritabanını durdurma, olaylar ve zaman çizelgesi, kötüye kullanıma karşı önlemler, ayarlar, testler |
 | [docs/triggers.md](docs/triggers.md) | Cron ve webhook tetikleyicileri: cron sözdizimi, kaçırılan çalıştırma politikaları, saat dilimleri ve yaz saati, webhook eşlemeleri ve imzalama, sır ve şifreleme anahtarı yenileme, sınırlar, durum kodları |
+| [docs/replay.md](docs/replay.md) | Çalıştırma tekrarı ve bir düğümden yeniden çalıştırma: neyin kaydedildiği, sıranın anlamı, süren ve durulmuş çalıştırmalar, kaydırıcı, tuşlar ve doğrudan bağlantılar, saklama süresi ve kesme, yeniden çalıştırma planı, idempotency, sınırlar, ayarlar, metrikler, sorun giderme |
 
 ## Katkı
 

@@ -83,7 +83,7 @@ test('a registered workflow runs to success and the graph follows it live', asyn
   await page.getByRole('button', { name: 'Register', exact: true }).click();
   await expect(page).toHaveURL(new RegExp(`/workflows/${name}$`));
   await expect(page.getByRole('heading', { level: 2, name })).toBeVisible();
-  await expect(page.getByText('Live', { exact: true })).toBeVisible();
+  await expect(page.getByRole('banner').getByText('Live', { exact: true })).toBeVisible();
 
   // Start it from the workflow page and land on the run.
   await page.getByRole('button', { name: 'Start a run' }).click();

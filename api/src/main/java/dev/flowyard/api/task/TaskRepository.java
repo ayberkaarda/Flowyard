@@ -15,7 +15,7 @@ public class TaskRepository {
             int maxAttempts, OffsetDateTime availableAt, OffsetDateTime leaseUntil, String workerId,
             String idempotencyKey, String input, String output, String error, OffsetDateTime createdAt,
             OffsetDateTime updatedAt, OffsetDateTime startedAt, OffsetDateTime finishedAt, String fanOutKey,
-            Integer fanOutIndex) {
+            Integer fanOutIndex, UUID copiedFromTaskId, UUID copiedFromRunId) {
     }
 
     /**
@@ -39,8 +39,13 @@ public class TaskRepository {
         return jdbc.sql("""
                         SELECT id, run_id, task_key, handler, state, attempt, max_attempts, available_at, lease_until,
                                worker_id, idempotency_key, input::text AS input, output::text AS output, error,
-                               created_at, updated_at, started_at, finished_at, fan_out_key, fan_out_index
-                        FROM task_instance WHERE id = :id""")
+                               created_at, updated_at, started_at, finished_at, fan_out_key, fan_out_index,
+                               copied_from_task_id,
+                               CASE WHEN copied_from_task_id IS NOT NULL THEN coalesce(
+                                   (SELECT s.run_id FROM task_instance s WHERE s.id = t.copied_from_task_id),
+                                   (SELECT x.source_run_id FROM run_rerun x WHERE x.run_id = t.run_id)) END
+                                   AS copied_from_run_id
+                        FROM task_instance t WHERE id = :id""")
                 .param("id", id)
                 .query(TaskDetailRow.class)
                 .optional();

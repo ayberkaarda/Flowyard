@@ -1,0 +1,804 @@
+/* ---------- Replay (ADR 0009): scrubber, readout, task as of a position, re-run plan ---------- */
+
+.rp-mode {
+  align-self: flex-start;
+}
+
+/* A small button with words (the shared .btn--sm is icon-sized). */
+.btn.rp-btn-sm {
+  height: 32px;
+  padding: 0 12px;
+  font-size: 13px;
+}
+
+.rp-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 24px;
+  align-items: start;
+}
+
+@media (min-width: 1240px) {
+  .rp-grid {
+    grid-template-columns: minmax(0, 1fr) 400px;
+  }
+}
+
+.rp-stage__head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 12px 24px;
+}
+
+.rp-graph.is-jumping {
+  opacity: 0.55;
+}
+
+.rp-side {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  min-width: 0;
+}
+
+.rp-hint {
+  margin: 0;
+  padding: 4px 4px 0;
+}
+
+.rp-small {
+  font-size: 12.5px;
+}
+
+/* Changed by the transaction shown: a ring in the accent around the disc. */
+.gn.is-changed {
+  box-shadow: 0 0 0 4px var(--fy-stage), 0 0 0 7px var(--fy-accent);
+}
+
+.gl.gl--changed i {
+  color: var(--fy-accent);
+  font-weight: 700;
+}
+
+/* Copied from the source run: a small copy mark on the disc. */
+.gn-copy {
+  position: absolute;
+  left: -10px;
+  top: -10px;
+  width: 22px;
+  height: 22px;
+  border-radius: 50%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--fy-surface);
+  color: var(--fy-st-succeeded-ink);
+  box-shadow: 0 0 0 1.5px var(--fy-st-succeeded);
+  pointer-events: none;
+}
+
+/* The re-run plan on the graph: colour by plan, not by state. */
+.gn.pl {
+  box-shadow: none;
+}
+
+.gn.pl-copy {
+  background: var(--fy-st-succeeded-soft);
+  color: var(--fy-st-succeeded-ink);
+  border: 2px solid var(--fy-st-succeeded);
+}
+
+.gn.pl-rerun {
+  background: var(--fy-accent);
+  color: var(--fy-on-disc);
+  border: 3px solid var(--fy-surface);
+}
+
+.gn.pl-run {
+  background: var(--fy-st-retry);
+  color: var(--fy-on-disc);
+  border: 3px solid var(--fy-surface);
+}
+
+.gn.pl-drop {
+  background: var(--fy-surface);
+  color: var(--fy-ink-3);
+  border: 2px dashed var(--fy-node-ring);
+}
+
+/* ---------- Scrubber ---------- */
+
+.rp-scrub {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 18px 20px;
+  border-radius: 16px;
+  background: var(--fy-surface);
+  border: 1px solid var(--fy-line);
+}
+
+.rp-transport {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px 12px;
+}
+
+.rp-pos {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  margin-right: auto;
+}
+
+.rp-pos b {
+  font-size: 28px;
+  line-height: 1;
+  font-variant-numeric: tabular-nums;
+}
+
+.rp-pos span {
+  color: var(--fy-ink-3);
+  font-weight: 600;
+}
+
+.rp-play {
+  width: 48px;
+  height: 48px;
+  border-radius: 50%;
+  border: 0;
+  background: var(--fy-ink);
+  color: var(--fy-surface);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+}
+
+.rp-play:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.rp-play:focus-visible,
+.rp-track:focus-visible {
+  outline: 2px solid var(--fy-accent);
+  outline-offset: 3px;
+}
+
+.rp-track {
+  position: relative;
+  height: 58px;
+  cursor: pointer;
+  touch-action: none;
+  border-radius: 12px;
+}
+
+.rp-rail,
+.rp-fill {
+  position: absolute;
+  left: 12px;
+  top: 30px;
+  height: 4px;
+  border-radius: 999px;
+}
+
+.rp-rail {
+  right: 12px;
+  background: var(--fy-line-strong);
+}
+
+.rp-fill {
+  background: var(--fy-ink);
+}
+
+.rp-settle {
+  position: absolute;
+  top: 28px;
+  height: 8px;
+  border-radius: 999px;
+  background: repeating-linear-gradient(90deg, var(--fy-accent) 0 3px, transparent 3px 6px);
+  opacity: 0.75;
+}
+
+.rp-tick {
+  position: absolute;
+  top: 27px;
+  width: 2px;
+  height: 10px;
+  margin-left: -1px;
+  border-radius: 1px;
+  background: var(--fy-ink-3);
+  opacity: 0.5;
+}
+
+.rp-mark {
+  position: absolute;
+  pointer-events: none;
+}
+
+.rp-mark--fail {
+  top: 6px;
+  width: 0;
+  height: 0;
+  margin-left: -6px;
+  border-left: 6px solid transparent;
+  border-right: 6px solid transparent;
+  border-top: 9px solid var(--fy-st-dead);
+}
+
+.rp-mark--cause {
+  top: 7px;
+  width: 9px;
+  height: 9px;
+  margin-left: -4.5px;
+  background: var(--fy-st-retry);
+  transform: rotate(45deg);
+}
+
+.rp-cut {
+  position: absolute;
+  top: 18px;
+  height: 28px;
+  width: 2px;
+  margin-left: -1px;
+  background: var(--fy-st-dead);
+}
+
+.rp-thumb {
+  position: absolute;
+  top: 21px;
+  width: 22px;
+  height: 22px;
+  margin-left: -11px;
+  border-radius: 50%;
+  background: var(--fy-surface);
+  border: 3px solid var(--fy-ink);
+  box-shadow: 0 0 0 4px var(--fy-accent-soft);
+  pointer-events: none;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .rp-thumb {
+    transition: left var(--fy-dur-fast) var(--fy-ease-out);
+  }
+
+  .rp-fill {
+    transition: width var(--fy-dur-fast) var(--fy-ease-out);
+  }
+}
+
+.rp-trk-l {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  font-size: 12.5px;
+  color: var(--fy-ink-3);
+}
+
+.rp-trk-l b {
+  color: var(--fy-ink-2);
+  font-weight: 600;
+}
+
+.rp-cut-label {
+  color: var(--fy-error-text);
+  font-weight: 600;
+}
+
+.rp-keys {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 16px;
+  font-size: 12.5px;
+  color: var(--fy-ink-3);
+}
+
+.rp-keys kbd,
+.rp-task kbd {
+  font-family: var(--fy-font-mono);
+  font-size: 11.5px;
+  padding: 1px 6px;
+  border-radius: 5px;
+  background: var(--fy-sunken);
+  border: 1px solid var(--fy-line);
+  color: var(--fy-ink-2);
+}
+
+.rp-key-fail {
+  display: inline-block;
+  width: 0;
+  height: 0;
+  border-left: 5px solid transparent;
+  border-right: 5px solid transparent;
+  border-top: 8px solid var(--fy-st-dead);
+}
+
+.rp-key-cause {
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  background: var(--fy-st-retry);
+  transform: rotate(45deg);
+}
+
+/* ---------- Readout ---------- */
+
+.rp-readout,
+.rp-task,
+.rp-list,
+.rp-reruns {
+  display: flex;
+  flex-direction: column;
+  padding: 0;
+  overflow: hidden;
+}
+
+.rp-readout__head {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 18px 20px;
+  border-bottom: 1px solid var(--fy-line);
+}
+
+.rp-readout__head h3 {
+  margin: 0;
+  font-size: 22px;
+  line-height: 1.1;
+  font-variant-numeric: tabular-nums;
+}
+
+.rp-ents {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.rp-ent {
+  display: grid;
+  grid-template-columns: 44px minmax(0, 1fr);
+  column-gap: 10px;
+  padding: 14px 20px;
+  border-bottom: 1px solid var(--fy-line);
+}
+
+.rp-ent:last-child {
+  border-bottom: 0;
+}
+
+.rp-ent--sel {
+  background: var(--fy-accent-soft);
+}
+
+.rp-ent__n {
+  font-size: 12px;
+  color: var(--fy-ink-3);
+  padding-top: 3px;
+}
+
+.rp-ent__body {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.rp-ent__k {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+}
+
+.rp-arrow {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-weight: 600;
+}
+
+.rp-ent__what {
+  font-weight: 600;
+}
+
+.rp-ent__sub {
+  color: var(--fy-ink-3);
+  font-size: 12.5px;
+  overflow-wrap: anywhere;
+}
+
+.rp-ent__out {
+  font-size: 13.5px;
+  font-weight: 600;
+}
+
+.rp-ent__out--bad {
+  color: var(--fy-error-text);
+}
+
+.rp-ent__cause {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--fy-st-retry-ink);
+}
+
+.rp-det summary {
+  cursor: pointer;
+  color: var(--fy-ink-2);
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.rp-det .err {
+  margin-top: 6px;
+}
+
+/* ---------- Task as of a position ---------- */
+
+.rp-sect {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 16px 20px;
+  border-bottom: 1px solid var(--fy-line);
+}
+
+.rp-sect:last-child {
+  border-bottom: 0;
+}
+
+.rp-h4 {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 700;
+}
+
+.rp-chg {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.rp-chg__btn {
+  display: grid;
+  grid-template-columns: 44px minmax(0, 1fr) auto;
+  align-items: center;
+  column-gap: 10px;
+  width: 100%;
+  min-height: 34px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  font: inherit;
+  font-size: 13px;
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.rp-chg__btn:hover {
+  background: var(--fy-row-hover);
+}
+
+.rp-chg li.is-now .rp-chg__btn {
+  background: var(--fy-accent-soft);
+  font-weight: 600;
+}
+
+.rp-chg li.is-later {
+  color: var(--fy-ink-3);
+}
+
+.rp-chg__n {
+  font-size: 12px;
+  color: var(--fy-ink-3);
+}
+
+.rp-log {
+  margin: 0;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--fy-bg);
+  font-family: var(--fy-font-mono);
+  font-size: 12px;
+  line-height: 19px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 240px;
+  overflow-y: auto;
+  color: var(--fy-ink-2);
+}
+
+.rp-rerun-action {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+}
+
+/* ---------- Stored list, lineage ---------- */
+
+.rp-list > .banner,
+.rp-reruns > .panel-title {
+  margin: 16px 20px;
+}
+
+.rp-tbl {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 13px;
+}
+
+.rp-tbl th {
+  text-align: left;
+  font-weight: 500;
+  color: var(--fy-ink-3);
+  font-size: 12px;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--fy-line);
+  white-space: nowrap;
+}
+
+.rp-tbl td {
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--fy-line);
+  white-space: nowrap;
+}
+
+.rp-tbl .num {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+.rp-tbl tr:last-child td {
+  border-bottom: 0;
+}
+
+.rp-lineage {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+  font-size: 13.5px;
+  color: var(--fy-ink-2);
+}
+
+.rp-lineage a {
+  font-weight: 600;
+}
+
+/* ---------- Re-run dialog ---------- */
+
+.modal.modal--wide {
+  max-width: 980px;
+  max-height: calc(100vh - 48px);
+  overflow-y: auto;
+}
+
+.rp-dlg-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 14px;
+  font-size: 13.5px;
+  color: var(--fy-ink-2);
+}
+
+.rp-dlg-body {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 20px;
+}
+
+@media (min-width: 900px) {
+  .rp-dlg-body {
+    grid-template-columns: minmax(0, 1fr) 300px;
+  }
+}
+
+.rp-dlg-main,
+.rp-dlg-side {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  min-width: 0;
+}
+
+.rp-dlg-foot {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding-top: 14px;
+  border-top: 1px solid var(--fy-line);
+}
+
+.rp-figs {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(120px, 1fr));
+  gap: 10px;
+}
+
+.rp-p-copy { --pl: var(--fy-st-succeeded); --pl-soft: var(--fy-st-succeeded-soft); --pl-ink: var(--fy-st-succeeded-ink); }
+.rp-p-rerun { --pl: var(--fy-accent); --pl-soft: var(--fy-accent-soft); --pl-ink: var(--fy-accent); }
+.rp-p-run { --pl: var(--fy-st-retry); --pl-soft: var(--fy-st-retry-soft); --pl-ink: var(--fy-st-retry-ink); }
+.rp-p-drop { --pl: var(--fy-ink-3); --pl-soft: var(--fy-sunken); --pl-ink: var(--fy-ink-2); }
+
+.rp-fig {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 12px 14px;
+  border-radius: 12px;
+  background: var(--pl-soft);
+}
+
+.rp-fig b {
+  font-size: 30px;
+  line-height: 1;
+  color: var(--pl-ink);
+  font-variant-numeric: tabular-nums;
+}
+
+.rp-fig span {
+  font-size: 13px;
+  font-weight: 700;
+}
+
+.rp-fig i {
+  font-style: normal;
+  font-size: 12.5px;
+  color: var(--fy-ink-2);
+}
+
+.rp-plan-graph {
+  max-height: 340px;
+  overflow: auto;
+  border-radius: 16px;
+  background: var(--fy-stage);
+  padding: 8px;
+}
+
+.rp-groups {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 16px 20px;
+}
+
+.rp-grp {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.rp-grp h4 {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0;
+  font-size: 13px;
+  font-weight: 700;
+}
+
+.rp-grp h4 i {
+  width: 10px;
+  height: 10px;
+  border-radius: 3px;
+  background: var(--pl);
+}
+
+.rp-grp h4 span {
+  font-weight: 500;
+  color: var(--fy-ink-3);
+}
+
+.rp-grp ul {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.rp-grp li {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 28px;
+  padding: 0 10px;
+  border-radius: 8px;
+  background: var(--fy-sunken);
+  font-size: 12.5px;
+}
+
+.rp-grp li em {
+  font-style: normal;
+  font-family: var(--fy-font-ui);
+  font-size: 12px;
+  color: var(--fy-ink-3);
+}
+
+.rp-meter {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-size: 13px;
+}
+
+.rp-meter__row {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.rp-meter__bar {
+  height: 6px;
+  border-radius: 999px;
+  background: var(--fy-sunken);
+  overflow: hidden;
+}
+
+.rp-meter__bar i {
+  display: block;
+  height: 100%;
+  border-radius: 999px;
+  background: var(--fy-ink-2);
+}
+
+.rp-meter__bar.is-over i {
+  background: var(--fy-st-dead);
+}
+
+.rp-params {
+  width: 100%;
+  min-height: 88px;
+  padding: 10px 12px;
+  border: 1px solid var(--fy-line-strong);
+  border-radius: 12px;
+  background: var(--fy-bg);
+  color: var(--fy-ink);
+  font-size: 13px;
+  line-height: 20px;
+  resize: vertical;
+}
+
+.rp-params:focus-visible {
+  outline: none;
+  border-color: var(--fy-accent);
+  box-shadow: 0 0 0 3px var(--fy-accent-soft);
+}
+
+.rp-params[aria-invalid='true'] {
+  border-color: var(--fy-st-dead);
+}
+
+/* Fan-out groups: replay and plan marks on the card and on each cell. */
+.grp__marks {
+  font-size: 12.5px;
+  line-height: 16px;
+  font-weight: 600;
+  color: var(--fy-accent);
+}
+
+.md.is-changed {
+  outline: 2px solid var(--fy-accent);
+  outline-offset: 0;
+}
+
+.md.is-copied i {
+  box-shadow: inset 0 0 0 1.5px var(--fy-st-succeeded-ink);
+}
+
+.md.pl-copy i { background: var(--fy-st-succeeded); }
+.md.pl-rerun i { background: var(--fy-accent); }
+.md.pl-run i { background: var(--fy-st-retry); }
+.md.pl-drop i { background: var(--fy-surface); box-shadow: inset 0 0 0 1.5px var(--fy-node-ring); }

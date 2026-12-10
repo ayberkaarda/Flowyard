@@ -46,7 +46,7 @@ async function registerAndStart(page: Page, definition: { name: string }) {
   await page.getByRole('button', { name: 'Register', exact: true }).click();
   await expect(page).toHaveURL(new RegExp(`/workflows/${definition.name}$`));
   await expect(page.getByTestId('fan-out-template')).toContainText('resize');
-  await expect(page.getByText('Live', { exact: true })).toBeVisible();
+  await expect(page.getByRole('banner').getByText('Live', { exact: true })).toBeVisible();
   await page.getByRole('button', { name: 'Start a run' }).click();
   await expect(page).toHaveURL(/\/runs\/[0-9a-f-]{36}/);
 }

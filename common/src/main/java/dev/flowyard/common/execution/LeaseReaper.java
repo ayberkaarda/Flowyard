@@ -84,9 +84,13 @@ public final class LeaseReaper {
                 }
                 Outcome outcome;
                 try {
-                    outcome = tx.execute(status -> failures.record(
-                            new FailedAttempt(task.runId(), task.id(), task.leaseToken()), FailureKind.LEASE_EXPIRED,
-                            "lease expired on worker " + task.workerId() + " during attempt " + task.attempt(), true));
+                    outcome = tx.execute(status -> {
+                        jdbc.sql(ExecutionSql.SET_HISTORY_CAUSE).param("cause", "REAPER").query().listOfRows();
+                        return failures.record(new FailedAttempt(task.runId(), task.id(), task.leaseToken()),
+                                FailureKind.LEASE_EXPIRED,
+                                "lease expired on worker " + task.workerId() + " during attempt " + task.attempt(),
+                                true);
+                    });
                 } catch (RuntimeException e) {
                     // One bad row must not block the others: it is logged and tried again on the next pass.
                     failed++;

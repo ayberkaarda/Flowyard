@@ -228,7 +228,9 @@ public class OutboxEventReader implements SmartLifecycle {
             }
             String type = node.remove("type").asText();
             UUID runId = node.hasNonNull("runId") ? UUID.fromString(node.get("runId").asText()) : null;
-            hub.publish(type, runId, mapper.writeValueAsString(node));
+            UUID sourceRunId = "run.rerun_created".equals(type) && node.hasNonNull("sourceRunId")
+                    ? UUID.fromString(node.get("sourceRunId").asText()) : null;
+            hub.publish(type, runId, mapper.writeValueAsString(node), sourceRunId);
             if ("run.state_changed".equals(type) && TERMINAL_RUN_STATES.contains(node.path("state").asText())) {
                 ObjectNode finished = mapper.createObjectNode();
                 finished.set("runId", node.get("runId"));

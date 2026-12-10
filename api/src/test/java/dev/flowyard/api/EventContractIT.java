@@ -322,4 +322,57 @@ class EventContractIT extends PostgresIT {
             assertThat(stream.events()).allSatisfy(e -> assertThat(e.data().toString()).doesNotContain("fys_"));
         }
     }
+
+    /**
+     * Golden payload of {@code run.rerun_created} (ADR 0009, docs/api.md): written in the re-run transaction after
+     * the new run's {@code run.state_changed}, routed to unfiltered streams, streams filtered on the new run and
+     * streams filtered on the source run; not to a stream filtered on another run.
+     */
+    @Test
+    void rerunCreatedCarriesItsDocumentedFieldsAndReachesTheSourceStream() throws Exception {
+        String name = uniqueName("contract-rerun");
+        postJson("/workflows", """
+                {"name": "%s", "tasks": [{"key": "a", "handler": "echo"},
+                                          {"key": "b", "handler": "echo", "dependsOn": ["a"]}]}""".formatted(name));
+        UUID source = UUID.fromString(json(postJson("/workflows/" + name + "/runs", "{}")).path("id").asText());
+        assertThat(FanOutSupport.complete(dataSource, source, "a", "{}")).isTrue();
+        assertThat(FanOutSupport.complete(dataSource, source, "b", "{}")).isTrue();
+        try (SseTestClient all = new SseTestClient(port, "/events", mapper);
+                SseTestClient bySource = new SseTestClient(port, "/events?runId=" + source, mapper);
+                SseTestClient other = new SseTestClient(port, "/events?runId=" + UUID.randomUUID(), mapper)) {
+            all.awaitConnected();
+            bySource.awaitConnected();
+            other.awaitConnected();
+            JsonNode created = json(postJson("/runs/" + source + "/rerun", "{\"fromTask\": \"b\"}"));
+            String runId = created.path("run").path("id").asText();
+
+            for (SseTestClient stream : List.of(all, bySource)) {
+                SseTestClient.Event event = stream.await(Duration.ofSeconds(10),
+                        e -> e.name().equals("run.rerun_created") && e.data().path("runId").asText().equals(runId));
+                JsonNode data = event.data();
+                assertThat(fields(data)).containsExactly("runId", "sourceRunId", "fromTaskKey", "copied", "rerun",
+                        "run", "dropped", "ts");
+                Map<String, Object> row = jdbc.queryForMap("SELECT copied_count, rerun_count, run_count, "
+                        + "dropped_count, flowyard_iso(created_at) AS ts FROM run_rerun WHERE run_id = ?::uuid", runId);
+                assertThat(data.path("sourceRunId").asText()).isEqualTo(source.toString());
+                assertThat(data.path("fromTaskKey").asText()).isEqualTo("b");
+                assertThat(data.path("copied").asInt()).isEqualTo(1).isEqualTo(row.get("copied_count"));
+                assertThat(data.path("rerun").asInt()).isEqualTo(1).isEqualTo(row.get("rerun_count"));
+                assertThat(data.path("run").asInt()).isZero().isEqualTo(row.get("run_count"));
+                assertThat(data.path("dropped").asInt()).isZero().isEqualTo(row.get("dropped_count"));
+                assertThat(data.path("ts").asText()).isEqualTo(row.get("ts"))
+                        .matches("\\d{4}-\\d\\d-\\d\\dT\\d\\d:\\d\\d:\\d\\d\\.\\d{3}Z");
+            }
+            long stateChanged = all.events().stream().filter(e -> e.name().equals("run.state_changed")
+                    && e.data().path("runId").asText().equals(runId)).findFirst().orElseThrow().id();
+            long rerunEvent = all.events().stream().filter(e -> e.name().equals("run.rerun_created")
+                    && e.data().path("runId").asText().equals(runId)).findFirst().orElseThrow().id();
+            assertThat(rerunEvent).isGreaterThan(stateChanged);
+            // The new run's own events do not reach the source's stream; nothing reaches an unrelated one.
+            assertThat(bySource.events()).noneMatch(e -> e.name().equals("run.state_changed")
+                    && e.data().path("runId").asText().equals(runId));
+            all.await(Duration.ofSeconds(5), e -> e.name().equals("run.rerun_created"));
+            assertThat(other.events()).noneMatch(e -> e.name().equals("run.rerun_created"));
+        }
+    }
 }

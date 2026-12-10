@@ -13,7 +13,7 @@ English | [Türkçe](README.tr.md)
 
 </div>
 
-> **Pre-release.** Phases 0 to 5 are done: versioned workflow definitions with cycle detection, runs, the SKIP LOCKED claim loop, fenced completion and child promotion, heartbeated leases, the lease reaper, retries with full-jitter backoff, the dead-letter queue with requeue, the live event stream and the React dashboard, operator-token authentication and run cancellation, and in Phase 5 Prometheus metrics, OpenTelemetry traces, a Grafana dashboard, a benchmark and task completion without the run lock, all covered by integration, container and browser end-to-end tests. The event outbox of ADR-0005 has since replaced per-row `NOTIFY`. Five optional modules are done as well: cron and webhook triggers (M2), dynamic fan-out/fan-in (M3), a highly available control plane (M6), chaos actions (M7) and the claim plan view (M9); see [Modules](#modules). M1, M4, M5 and M8 are planned. See [Project status](#project-status).
+> **Pre-release.** Phases 0 to 5 are done: versioned workflow definitions with cycle detection, runs, the SKIP LOCKED claim loop, fenced completion and child promotion, heartbeated leases, the lease reaper, retries with full-jitter backoff, the dead-letter queue with requeue, the live event stream and the React dashboard, operator-token authentication and run cancellation, and in Phase 5 Prometheus metrics, OpenTelemetry traces, a Grafana dashboard, a benchmark and task completion without the run lock, all covered by integration, container and browser end-to-end tests. The event outbox of ADR-0005 has since replaced per-row `NOTIFY`. Six optional modules are done as well: cron and webhook triggers (M2), dynamic fan-out/fan-in (M3), run replay and re-run from a node (M4), a highly available control plane (M6), chaos actions (M7) and the claim plan view (M9); see [Modules](#modules). M1, M5 and M8 are planned. See [Project status](#project-status).
 
 **Worth a look:**
 
@@ -211,6 +211,16 @@ Try it: register [`examples/fanout-thumbnails.json`](examples/fanout-thumbnails.
 ![A 200-child fan-out in progress: the source has succeeded, the group node shows its children as a dot matrix coloured by state, the join waits with 36 of 200 in, and the inspector shows one child with its index, template and rendered input](docs/images/app/12-fan-out.png)
 
 Syntax: [Fan-out and fan-in](docs/workflow-definition.md#fan-out-and-fan-in). Design, locking and the interleavings checked: [ADR-0006](docs/adr/0006-dynamic-fan-out.md).
+
+### Run replay (M4)
+
+Every run records each change of its state, of its tasks' states and each fan-out expansion, written in the same transaction as the change into a logged append-only inbox, with no extra lock, commit or round trip on the hot path. A leader-only sequencer numbers finished transactions in a causal order that depends only on the committed data: the changes of one task appear exactly in order, a transaction is never split, and every change comes after the changes it depended on; two unrelated changes promise nothing about which committed first, and the scrubber says so. The dashboard replays a run on its graph one transaction at a time, also while it is still running, with play, speed, keyboard stepping and a deep link to every position. From any task of a run that has come to rest, *Re-run from here* starts a new run of the same workflow version that copies the outputs of every task that succeeded outside the chosen task's descendants, re-runs the chosen task and everything after it, and runs again what failed; the request is idempotent with an `Idempotency-Key`.
+
+Try it: start a run of [`examples/fanout-flaky.json`](examples/fanout-flaky.json) as in the [Quick start](#quick-start), open it, press *Replay* next to *Live* and step through it with the arrow keys. When the run has finished, select a task and press *Re-run from here* to see which tasks are copied, re-run, run again or dropped before creating the new run.
+
+![Replay of a failed thumbnails run at change 5 of 10: resize[1] has failed attempt 1 and is ready for attempt 2 while its siblings run, the readout shows the failed attempt with its error, the task drawer shows resize[1] as of that change, and the scrubber marks failed attempts](docs/images/app/15-replay.png)
+
+The scrubber, keys, deep links, retention, the re-run plan, idempotency, settings, metrics and troubleshooting: [docs/replay.md](docs/replay.md). Recording, the ordering proof, the sequencer and the re-run contract: [ADR-0009](docs/adr/0009-run-replay.md).
 
 ### Highly available control plane (M6)
 
@@ -421,11 +431,11 @@ Optional modules ([Modules](#modules)):
 |---|---|---|
 | M2 | Triggers: cron schedules with a missed-run policy and signed webhooks that start runs, at most one run per schedule slot or delivery (ADR-0008, [docs/triggers.md](docs/triggers.md)) | Done |
 | M3 | Dynamic fan-out/fan-in: children created from a task's output in its success transaction, joins with fan-in data, live graph growth (ADR-0006) | Done |
+| M4 | Run replay: a per-run history in causal order, a scrubber that replays live and finished runs, and an idempotent re-run from any task that reuses upstream outputs (ADR-0009, [docs/replay.md](docs/replay.md)) | Done |
 | M6 | Highly available control plane: several API replicas, leader election through a PostgreSQL advisory lock, shared stream tickets, failover demo (ADR-0007) | Done |
 | M7 | Chaos actions: kill a worker or stall the database from the dashboard, recovery timeline ([docs/chaos.md](docs/chaos.md)) | Done |
 | M9 | Claim plan view: `EXPLAIN ANALYZE` of the claim query on the Internals page | Done |
 | M1 | Workflow-as-code: a DSL or SDK to define workflows in code instead of JSON | Planned |
-| M4 | Run replay and time travel: step through a finished run's history | Planned |
 | M5 | Fair scheduling between workflows or tenants sharing the worker pool | Planned |
 | M8 | Polyglot worker: task handlers written in languages other than Java | Planned |
 
@@ -469,9 +479,10 @@ Flowyard/
 | [docs/execution-model.md](docs/execution-model.md) | Claim, heartbeats, attempt timeout, fencing, completion and promotion, retry policy, lease reaper, dead-letter queue, cancel, safety sweep, shutdown, settings, tests |
 | [docs/observability.md](docs/observability.md) | The `observability` profile, management ports, every metric, example PromQL queries, trace layout, switching tracing on and off |
 | [docs/benchmarks.md](docs/benchmarks.md) | Throughput, claim latency and recovery numbers, before and after ADR-0004, method, why throughput does not grow with workers, caveats |
-| [docs/adr/](docs/adr/) | Architecture decision records: [0001](docs/adr/0001-postgres-skip-locked-queue.md) PostgreSQL SKIP LOCKED as the task queue, [0002](docs/adr/0002-lease-fencing-tokens.md) leases, heartbeats and fencing tokens, [0003](docs/adr/0003-sse-over-websockets.md) Server-Sent Events for the live dashboard, [0004](docs/adr/0004-completion-without-run-lock.md) task completion without the run lock, [0005](docs/adr/0005-event-delivery-without-per-row-notify.md) event delivery without per-row `NOTIFY`, [0006](docs/adr/0006-dynamic-fan-out.md) dynamic fan-out and fan-in, [0007](docs/adr/0007-highly-available-control-plane.md) highly available control plane, [0008](docs/adr/0008-triggers.md) cron and webhook triggers |
+| [docs/adr/](docs/adr/) | Architecture decision records: [0001](docs/adr/0001-postgres-skip-locked-queue.md) PostgreSQL SKIP LOCKED as the task queue, [0002](docs/adr/0002-lease-fencing-tokens.md) leases, heartbeats and fencing tokens, [0003](docs/adr/0003-sse-over-websockets.md) Server-Sent Events for the live dashboard, [0004](docs/adr/0004-completion-without-run-lock.md) task completion without the run lock, [0005](docs/adr/0005-event-delivery-without-per-row-notify.md) event delivery without per-row `NOTIFY`, [0006](docs/adr/0006-dynamic-fan-out.md) dynamic fan-out and fan-in, [0007](docs/adr/0007-highly-available-control-plane.md) highly available control plane, [0008](docs/adr/0008-triggers.md) cron and webhook triggers, [0009](docs/adr/0009-run-replay.md) run replay and re-run from a node |
 | [docs/chaos.md](docs/chaos.md) | Chaos actions: turning them on, worker kill and database stall, events and timeline, abuse resistance, settings, tests |
 | [docs/triggers.md](docs/triggers.md) | Cron and webhook triggers: cron syntax, missed-run policies, time zones and daylight saving, webhook mappings and signing, secret and wrapping-key rotation, limits, status codes |
+| [docs/replay.md](docs/replay.md) | Run replay and re-run from a node: what is recorded, what the order means, live and at-rest runs, the scrubber, keys and deep links, retention and truncation, the re-run plan, idempotency, limits, settings, metrics, troubleshooting |
 
 ## Contributing
 

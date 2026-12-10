@@ -31,7 +31,16 @@ public class RunRepository {
             OffsetDateTime availableAt, OffsetDateTime leaseUntil, String workerId, String idempotencyKey,
             boolean hasOutput, String error, OffsetDateTime createdAt, OffsetDateTime updatedAt,
             OffsetDateTime startedAt, OffsetDateTime finishedAt, String fanOutKey, Integer fanOutIndex,
-            boolean fanOutExpanded) {
+            boolean fanOutExpanded, UUID copiedFromTaskId, UUID copiedFromRunId) {
+    }
+
+    /** The re-run origin of a run (ADR 0009). */
+    public record RerunRow(UUID sourceRunId, String fromTaskKey, UUID fromTaskId, int copied, int rerun, int run,
+            int dropped, OffsetDateTime createdAt) {
+    }
+
+    /** A re-run of a run, for its {@code reruns} list. */
+    public record RerunRef(UUID runId, String fromTaskKey, String state, OffsetDateTime createdAt) {
     }
 
     /** The stored fan-outs ({@code fan_out}, a FanOutSpec array) of one source row. */
@@ -136,10 +145,36 @@ public class RunRepository {
                         SELECT id, task_key, handler, state, attempt, max_attempts, available_at, lease_until,
                                worker_id, idempotency_key, output IS NOT NULL AS has_output, error,
                                created_at, updated_at, started_at, finished_at, fan_out_key, fan_out_index,
-                               fan_out_expanded_at IS NOT NULL AS fan_out_expanded
-                        FROM task_instance WHERE run_id = :runId""")
+                               fan_out_expanded_at IS NOT NULL AS fan_out_expanded, copied_from_task_id,
+                               CASE WHEN copied_from_task_id IS NOT NULL THEN coalesce(
+                                   (SELECT s.run_id FROM task_instance s WHERE s.id = t.copied_from_task_id),
+                                   (SELECT x.source_run_id FROM run_rerun x WHERE x.run_id = t.run_id)) END
+                                   AS copied_from_run_id
+                        FROM task_instance t WHERE run_id = :runId""")
                 .param("runId", runId)
                 .query(TaskRow.class)
+                .list();
+    }
+
+    public Optional<RerunRow> findRerun(UUID runId) {
+        return jdbc.sql("""
+                        SELECT source_run_id, from_task_key, from_task_id, copied_count AS copied, rerun_count AS rerun,
+                               run_count AS run, dropped_count AS dropped, created_at
+                        FROM run_rerun WHERE run_id = :runId""")
+                .param("runId", runId)
+                .query(RerunRow.class)
+                .optional();
+    }
+
+    /** The newest {@code limit} re-runs of a run. */
+    public List<RerunRef> findReruns(UUID sourceRunId, int limit) {
+        return jdbc.sql("""
+                        SELECT x.run_id, x.from_task_key, r.state, x.created_at
+                        FROM run_rerun x JOIN run r ON r.id = x.run_id
+                        WHERE x.source_run_id = :sourceRunId ORDER BY x.created_at DESC, x.run_id LIMIT :limit""")
+                .param("sourceRunId", sourceRunId)
+                .param("limit", limit)
+                .query(RerunRef.class)
                 .list();
     }
 
@@ -167,6 +202,14 @@ public class RunRepository {
 
     /** Most recent runs first, optionally for one workflow name and one trigger (runs it started). */
     public List<RunSummaryRow> listRuns(String workflowName, UUID triggerId, int limit, long offset) {
+        return listRuns(workflowName, triggerId, null, limit, offset);
+    }
+
+    /**
+     * Most recent runs first, optionally for one workflow name, one trigger (runs it started) and one source run (its
+     * re-runs).
+     */
+    public List<RunSummaryRow> listRuns(String workflowName, UUID triggerId, UUID rerunOf, int limit, long offset) {
         return jdbc.sql("""
                         SELECT r.id, d.name AS workflow_name, d.version AS workflow_version, r.state,
                                r.created_at, r.finished_at,
@@ -178,10 +221,13 @@ public class RunRepository {
                           AND (CAST(:trigger AS uuid) IS NULL OR r.id IN (
                                SELECT f.run_id FROM trigger_firing f WHERE f.trigger_id = :trigger
                                                                          AND f.run_id IS NOT NULL))
+                          AND (CAST(:rerunOf AS uuid) IS NULL OR r.id IN (
+                               SELECT x.run_id FROM run_rerun x WHERE x.source_run_id = :rerunOf))
                         ORDER BY r.created_at DESC, r.id
                         LIMIT :limit OFFSET :offset""")
                 .param("name", workflowName)
                 .param("trigger", triggerId)
+                .param("rerunOf", rerunOf)
                 .param("limit", limit)
                 .param("offset", offset)
                 .query(RunSummaryRow.class)
@@ -193,14 +239,21 @@ public class RunRepository {
     }
 
     public long countRuns(String workflowName, UUID triggerId) {
+        return countRuns(workflowName, triggerId, null);
+    }
+
+    public long countRuns(String workflowName, UUID triggerId, UUID rerunOf) {
         return jdbc.sql("""
                         SELECT count(*) FROM run r JOIN workflow_def d ON d.id = r.workflow_def_id
                         WHERE (CAST(:name AS text) IS NULL OR d.name = :name)
                           AND (CAST(:trigger AS uuid) IS NULL OR r.id IN (
                                SELECT f.run_id FROM trigger_firing f WHERE f.trigger_id = :trigger
-                                                                         AND f.run_id IS NOT NULL))""")
+                                                                         AND f.run_id IS NOT NULL))
+                          AND (CAST(:rerunOf AS uuid) IS NULL OR r.id IN (
+                               SELECT x.run_id FROM run_rerun x WHERE x.source_run_id = :rerunOf))""")
                 .param("name", workflowName)
                 .param("trigger", triggerId)
+                .param("rerunOf", rerunOf)
                 .query(Long.class)
                 .single();
     }

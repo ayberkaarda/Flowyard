@@ -61,3 +61,62 @@ more each) complete fewer times per second per slot and can use more workers bef
   them; past that point adding workers lowers throughput.
 - Single runs, no repetitions or confidence intervals: treat differences below about 10 % as noise.
 - Concurrency per worker is fixed, so the worker count and the number of slots grow together.
+
+## Gate mode
+
+`bash scripts/bench.sh --gate --label NAME --out build/bench/gate-NAME.md` measures the cost gates of ADR 0009
+("Hot-path cost and acceptance"). It writes the report and, next to it, `gate-NAME.tsv` with the median and the
+per-repetition values of every metric; `bash scripts/bench/compare.sh BASELINE.tsv BRANCH.tsv` prints the ratio
+(or difference) of the medians with PASS / FAIL per gate and exits 1 when one fails.
+`bash scripts/bench/baseline.sh <git-ref> <out.md>` exports `<git-ref>` with `git archive` into
+`build/bench/baseline-src`, copies the current bench files and `scripts/bench/completion-timer.patch` over it and
+runs gate mode there with `--label baseline`. Both runs use compose project `fybench`; run them one after the other
+on an otherwise idle machine.
+
+- **Throughput** (`tps`, gate: branch median at least 90 % of the baseline): for each worker count (default 1 and
+  8), `--repeat` (default 5) repetitions of single runs of 2,000 and 8,000 independent `echo` tasks and of 16
+  concurrent runs splitting 2,000 tasks, after one warm-up of 2,000 tasks per worker count. Tasks/s as in the table
+  above (`run.created_at` to `run.finished_at`). Two settings keep the short cases measurable:
+  - The workers' idle poll backoff is bounded at 200 ms (`--max-poll-interval`, compose variable
+    `FYBENCH_WORKER_MAX_POLL_INTERVAL`, product default 2 s), for the baseline and the branch alike. Backed off to
+    2 s, a worker claims a new run 0.2 to 2.2 s after it was created, as long as a whole 2,000-task run on 8
+    workers: that case swung between about 550 and 1,400 tasks/s on one commit. The delay of the first claim is
+    reported per case as `first_claim_s.*` (report only).
+  - The warm-up is 2,000 tasks (it was 200): with 200, the first repetition after scaling to 8 workers ran 15 to
+    25 % slower than the next ones (JIT), which a median over three repetitions did not always absorb.
+- **Probe run**: the largest task count with the largest worker count (8 workers, 8,000 tasks), every repetition.
+  - *Waiting* (`share2` / `share5`, gates: Lock share at most +2, LWLock share at most +5 percentage points): one psql session in the postgres container samples
+    `pg_stat_activity` every 100 ms (a `DO` loop that commits every tick, so it holds no snapshot) for the
+    backends with `application_name = 'flowyard-worker'` and `state = 'active'`, from the moment the run is
+    visible until it has finished. Reported: the share of those samples with `wait_event_type = 'Lock'` and with
+    `'LWLock'`, and the sample count.
+  - *Completion latency* (report only): the worker's `flowyard.task.completion` timer (Prometheus
+    `flowyard_task_completion_seconds`), which times the store call that records a success: the completion
+    transaction with its retries and the run finish check after it. The bench scrapes every worker container
+    (`curl` on the management port 9465) before and after the run, sums the histogram buckets and interpolates
+    p50 / p99 from the delta like `histogram_quantile`. "n/a" when the endpoint or the timer is missing.
+  - *WAL* (report only): `pg_stat_wal.wal_bytes` delta over the run window divided by the task count (read 2 s
+    after the run, since backends flush these statistics at most once a second), and the same from
+    `pg_current_wal_lsn()`.
+  - *History* (only when `run_history_meta` exists, otherwise "n/a"): the run's history must reach
+    `next_seq - 1 = 2 N + 2` (RUN_CREATED, `READY -> RUNNING` and `RUNNING -> SUCCEEDED` per task, one RUN_STATE)
+    with no inbox row left. *Settle* (`max3`, gate: median at most 3 s) is `max(run_history.sequenced_at) -
+    run.finished_at`, the moment the last entry was moved, so the polling interval of the script does not add to
+    it; *lag p99* (`max1`, gate: below 1 s) is the p99 of `sequenced_at - ts` over the run's entries; a history
+    still incomplete after 60 s is reported as `timeout` and fails. Report only: `n_dead_tup` of
+    `run_history_inbox` at the end.
+  - A run with a retried task is flagged in the log; such a repetition should be discarded.
+- **Rare paths** (`rare`, gate: branch median at most 125 % of the baseline): after the throughput cases the
+  workers are scaled to 0 and, per repetition, three fixture runs are inserted directly with SQL: a parent
+  `RUNNING` with 2,000 `PENDING` children (wide promotion), a `RUNNING` run with a running root and 9,999
+  `PENDING` children (cancel), and a `FAILED` run with a `DEAD` root, its dead-letter row and 9,999
+  `UPSTREAM_FAILED` children (requeue). When `run_history_meta` exists each fixture run gets its meta row, as a
+  run created by the API would (`--rare-no-meta` leaves it out). After `VACUUM ANALYZE`, waiting for an empty
+  history inbox (when present) and a `CHECKPOINT`, each path runs the statements of the Java code
+  (`TaskStore.succeed` without fan-out: `LOCK_COMPLETION`, `COMPLETE_SUCCEEDED`, `PROMOTE_CHILDREN`;
+  `RunCancellation.cancel`; `DeadLetters.requeue`) in one psql transaction; cancel and requeue start with
+  `set_config('flowyard.history_cause', ...)` like the branch does. The elapsed time is the sum of psql's
+  `\timing` over `BEGIN` .. `COMMIT`. The SQL is copied into `scripts/bench/gate.sh`: when the Java statements
+  change, change it there too.
+- Smaller sizes for a quick check: `--repeat 1 --gate-tasks "100 400" --parallel-runs 4 --parallel-tasks 100
+  --rare-children 200 --rare-tasks 1000`.

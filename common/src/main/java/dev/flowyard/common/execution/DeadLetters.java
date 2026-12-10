@@ -46,6 +46,7 @@ public final class DeadLetters {
             return new Requeue(Status.NOT_FOUND, null, null, null, null);
         }
         UUID runId = (UUID) task.getFirst().get("run_id");
+        jdbc.sql(ExecutionSql.SET_HISTORY_CAUSE).param("cause", "REQUEUE").query().listOfRows();
         jdbc.sql(ExecutionSql.LOCK_RUN).param("runId", runId).query().listOfRows();
         // Task rows second, all open ones in ascending id: the requeue changes several of them.
         jdbc.sql(ExecutionSql.LOCK_OPEN_TASKS).param("runId", runId).query().listOfRows();

@@ -1,0 +1,51 @@
+diff --git a/worker/src/main/java/dev/flowyard/worker/exec/TaskRunner.java b/worker/src/main/java/dev/flowyard/worker/exec/TaskRunner.java
+index 9eb5cc1..f2759e1 100644
+--- a/worker/src/main/java/dev/flowyard/worker/exec/TaskRunner.java
++++ b/worker/src/main/java/dev/flowyard/worker/exec/TaskRunner.java
+@@ -342,7 +342,7 @@ public class TaskRunner {
+         }
+         try {
+             String json = outputJson;
+-            if (telemetry.db("complete", () -> store.succeed(task, json, plans))) {
++            if (telemetry.db("complete", () -> telemetry.completion(() -> store.succeed(task, json, plans)))) {
+                 taskLog.info("attempt " + task.attempt() + " succeeded");
+                 return WorkerTelemetry.SUCCEEDED;
+             }
+diff --git a/worker/src/main/java/dev/flowyard/worker/exec/WorkerTelemetry.java b/worker/src/main/java/dev/flowyard/worker/exec/WorkerTelemetry.java
+index de4beae..1332e63 100644
+--- a/worker/src/main/java/dev/flowyard/worker/exec/WorkerTelemetry.java
++++ b/worker/src/main/java/dev/flowyard/worker/exec/WorkerTelemetry.java
+@@ -60,6 +60,7 @@ public final class WorkerTelemetry {
+     private final Tracer tracer;
+     private final String workerId;
+     private final Timer claimDuration;
++    private final Timer completionDuration;
+     private final Counter claimedTasks;
+     private final Map<String, Counter> heartbeats;
+ 
+@@ -73,6 +74,13 @@ public final class WorkerTelemetry {
+                 .minimumExpectedValue(Duration.ofMillis(1))
+                 .maximumExpectedValue(Duration.ofSeconds(10))
+                 .register(registry);
++        this.completionDuration = Timer.builder("flowyard.task.completion")
++                .description("Latency of recording a successful attempt: the completion transaction (with its retries)"
++                        + " and the run finish check after it")
++                .publishPercentileHistogram()
++                .minimumExpectedValue(Duration.ofMillis(1))
++                .maximumExpectedValue(Duration.ofSeconds(10))
++                .register(registry);
+         this.claimedTasks = Counter.builder("flowyard.claimed.tasks")
+                 .description("Tasks claimed by this worker")
+                 .register(registry);
+@@ -108,6 +116,11 @@ public final class WorkerTelemetry {
+         claimedTasks.increment(count);
+     }
+ 
++    /** Runs the store call that records a successful attempt and times it, whatever its result. */
++    <T> T completion(Supplier<T> call) {
++        return completionDuration.record(call);
++    }
++
+     /** A heartbeat result: {@code ok}, {@code lost} or {@code error}. */
+     void heartbeat(String result) {
+         Counter counter = heartbeats.get(result);

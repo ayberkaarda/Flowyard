@@ -14,6 +14,7 @@ import { summarizeChildren } from '../dag/graphView';
 import { StateBar } from '../dag/StateBar';
 import { attemptSpanMs, outcomeView, seconds } from './attempts';
 import { childItemPath, fanInOf, parentsOf } from './fanOutInfo';
+import { RerunAction } from '../replay/RerunDialog';
 
 function LeaseBlock({ task, now }: { task: RunTask; now: number }) {
   const lease = leaseView(task, now);
@@ -258,6 +259,15 @@ export function TaskInspector({ run, task, now, onClose }: { run: RunDetail; tas
         </p>
       </div>
 
+      {task.copiedFrom && (
+        <div className="callout" data-testid="copied-from">
+          <b>
+            Copied from <Link to={`/runs/${task.copiedFrom.runId}?task=${encodeURIComponent(task.key)}`}>Run {shortId(task.copiedFrom.runId)}</Link>
+          </b>
+          <span>Output reused from the source run; it was not run again here.</span>
+        </div>
+      )}
+
       {task.fanOut && <ChildBlock run={run} task={task} fanOut={fanOut} />}
 
       {display === 'running' && <LeaseBlock task={task} now={now} />}
@@ -408,6 +418,7 @@ export function TaskInspector({ run, task, now, onClose }: { run: RunDetail; tas
           </button>
         </div>
       )}
+      <RerunAction run={run} taskKey={task.key} />
     </section>
   );
 }

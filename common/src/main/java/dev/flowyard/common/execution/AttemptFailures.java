@@ -112,6 +112,7 @@ public final class AttemptFailures {
                 .param("id", attempt.taskId())
                 .param("leaseToken", attempt.leaseToken())
                 .param("onlyExpired", onlyIfLeaseExpired)
+                .param("reason", kind.name())
                 .query().listOfRows().stream().findFirst();
         if (row.isEmpty()) {
             return Outcome.LOST;
@@ -152,6 +153,7 @@ public final class AttemptFailures {
                 .param("id", attempt.taskId())
                 .param("leaseToken", attempt.leaseToken())
                 .param("onlyExpired", onlyIfLeaseExpired)
+                .param("reason", kind.name())
                 .query().listOfRows().stream().findFirst();
         if (row.isEmpty()) {
             return Outcome.LOST;

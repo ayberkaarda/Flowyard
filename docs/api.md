@@ -399,6 +399,114 @@ curl -X POST http://127.0.0.1:3000/api/hooks/$TRIGGER_ID -H 'Content-Type: appli
   previous key can go. A secret under a key in neither setting answers `401` and shows `secretReadable: false` until
   it is rotated (the rotation then keeps no previous secret: `previousSecretValidUntil: null`).
 
+## Run history
+
+Every run created by this version records its state changes ([ADR 0009](adr/0009-run-replay.md)). The history is
+an ordered list of entries, each the change of one row (`RUN_CREATED`, `RUN_STATE`, `TASK_STATE`,
+`FAN_OUT_EXPANDED`). Entries are numbered `seq` (gap-free per run) and grouped by `tx`, the database transaction that
+made them; `txEnd: true` marks the last entry of a transaction. The order is causal per run, not commit order:
+the changes of one task (and of the run) appear exactly in the order they were committed, the entries of one
+transaction are consecutive, and an entry comes after every change it was recorded as having seen. The order of two
+unrelated transactions says nothing about which committed first, and `ts` is not monotonic along the list.
+
+A leader-only sequencer moves finished transactions into the history, normally within a second. Reads never wait for
+it: `caughtUp: false` says that entries of the run are still waiting. Lease renewals and log lines are not recorded.
+
+### `GET /runs/{id}/history?afterSeq=0&limit=500`
+
+`afterSeq` default 0, `limit` 1 to `flowyard.history.page-max` (2000). One snapshot, no lock.
+
+```json
+{"runId": "6f0c...", "recorded": true, "replayable": true, "runState": "RUNNING",
+ "live": true, "caughtUp": false, "complete": false,
+ "firstSeq": 1, "lastSeq": 42, "lastTx": 30, "truncatedAfterSeq": null, "droppedCount": 0, "prunedAt": null,
+ "entries": [
+   {"seq": 1, "tx": 1, "txEnd": true, "kind": "RUN_CREATED", "ts": "2026-12-09T10:15:30.120Z", "cause": null,
+    "taskId": null, "taskKey": null,
+    "data": {"state": "RUNNING", "workflow": {"id": "0a1b...", "name": "thumbnails", "version": 1},
+             "params": {}, "origin": {"kind": "API"},
+             "tasks": [{"taskId": "a1...", "key": "list", "state": "READY", "fanOut": null, "copiedFromTaskId": null}]}},
+   {"seq": 2, "tx": 2, "txEnd": true, "kind": "TASK_STATE", "ts": "...", "cause": null,
+    "taskId": "a1...", "taskKey": "list",
+    "data": {"state": "RUNNING", "previousState": "READY", "attempt": 1, "workerId": "worker-1", "error": null,
+             "errorTruncated": false, "leaseUntil": "...", "availableAt": "...", "attemptEnded": null}}],
+ "nextAfterSeq": 2, "hasMore": true, "gap": false}
+```
+
+- Page with `afterSeq = nextAfterSeq` until `hasMore` is false; never use `lastSeq` as a cursor. A page may end
+  inside a transaction; a transaction is complete for the client once it holds its `txEnd` entry.
+- `recorded`: the run has a history (created after the upgrade). `replayable`: `firstSeq` is 1 and something is
+  stored, so states can be folded. `lastSeq`/`lastTx`: numbers issued so far, also when retention deleted them.
+- `live`: the run is not at rest. At rest means `SUCCEEDED`, `FAILED` or `CANCELLED` with no task `PENDING`, `READY`
+  or `RUNNING` (a `FAILED` run stays live while independent tasks finish). `caughtUp`: no unsequenced entry of the
+  run. `complete`: `!live && caughtUp && !hasMore`; it turns `false` again after a dead-letter requeue.
+- `gap: true`: retention deleted entries the cursor had not passed; the page starts at `firstSeq`. Drop any partial
+  transaction and do not fold across a gap. A fully pruned history answers `entries: []`, `gap: true`,
+  `nextAfterSeq = lastSeq`, `hasMore: false`.
+- `truncatedAfterSeq`: the last entry kept when the per-run cap (`max-entries-per-run`, 200,000, fixed when the run
+  is created) was reached, always a transaction end; `droppedCount` counts what came later.
+- `TASK_STATE.data`: the row's `state`, `attempt`, `workerId` and `error` after the change, the `leaseUntil` and
+  `availableAt` written by it (lease renewals are not recorded), and `attemptEnded` when a running attempt ended:
+  `{attempt, workerId, outcome, failure}` with `outcome` one of `SUCCEEDED`, `RETRY` (`failure`: `HANDLER_ERROR`,
+  `ATTEMPT_TIMEOUT`, `LEASE_EXPIRED`), `DEAD`, `CANCELLED`, `RELEASED` (attempt not counted) and
+  `ENDED_UNRECORDED` (attempt counted, no reason recorded: a counted release, or a retry by an older worker).
+- `cause`: `CANCEL`, `REQUEUE`, `REAPER`, `SWEEP` for the changes of those paths, else `null`.
+- `FAN_OUT_EXPANDED.data`: `{fanOut, count, tasks: [{taskId, key, index}]}`, in the transaction of the source's
+  success; a fan-out without one there expanded to zero children.
+- `404` unknown run, `400` bad parameters, `503` with `Retry-After: 1` on a statement timeout.
+
+Live replay: open `GET /events?runId=` and treat every event, `stream.resync` and a reconnect as a wake-up only;
+page again on every wake-up (debounced) and at least every 2 s while `complete` is `false`.
+
+### `GET /runs/{id}/history/snapshot?tx=N`
+
+The run folded up to the end of transaction `N`: `{runId, tx, seq, ts, runState, workflow, tasks: [{id, key,
+state, attempt, workerId, error, fanOut, copiedFromTaskId, createdTx, lastChangeTx}], edges: [{parent, child,
+fanOut}], fanOuts: [{key, expanded, count}]}`, tasks in the order of `GET /runs/{id}`. Folding rule: start from
+`RUN_CREATED.tasks` (attempt 0), add children at `FAN_OUT_EXPANDED` (`READY`), copy `state`, `attempt`, `workerId`
+and `error` of each `TASK_STATE`, take the run state from `RUN_CREATED`/`RUN_STATE`. `409` when the history is not
+replayable, `400` when `N < 1` or `N > lastTx`.
+
+### Re-run from a node
+
+`GET /runs/{id}/rerun-preview?fromTask={key}` shows the plan of a re-run of a run at rest from one of its rows (a
+task of the definition or a fan-out child such as `resize[3]`); `POST /runs/{id}/rerun` creates it. Every row of the
+source gets one plan: `RERUN` (the selected row and its descendants), `DROP` (fan-out children whose source is
+re-run; the fan-out materialises again), `COPY` (every other row that succeeded: inserted `SUCCEEDED` with the
+source's input and output, never executed) and `RUN` (every other row: dead, upstream-failed or cancelled rows run
+again). The new run uses the source's exact workflow version and its params with the request's `params` merged
+over them (top-level keys; copied outputs were computed with the source's params).
+
+```json
+{"sourceRunId": "6f0c...", "sourceState": "FAILED", "allowed": true, "reason": null,
+ "fromTask": {"taskId": "c1...", "key": "collect", "fanOut": null},
+ "workflow": {"id": "0a1b...", "name": "thumbnails", "version": 1, "latestVersion": 2},
+ "paramsNote": "outputs of copied tasks were computed with the source run's params",
+ "counts": {"COPY": 3, "RERUN": 2, "RUN": 1, "DROP": 0},
+ "size": {"tasks": 6, "edges": 5, "maxRunTasks": 10000, "maxEdges": 50000},
+ "tasks": [{"key": "list", "sourceTaskId": "a1...", "sourceState": "SUCCEEDED", "plan": "COPY",
+            "initialState": "SUCCEEDED"}]}
+```
+
+`allowed: false` with `reason` when the source is not at rest or the new run would exceed `max-run-tasks` or
+`max-edges` (rows to insert plus, for every fan-out that can still expand, `min(maxItems, max-fan-out-items)`).
+`404` unknown run or re-run disabled (`FLOWYARD_RERUN_ENABLED=false`), `400` unknown `fromTask`.
+
+`POST /runs/{id}/rerun` with `{"fromTask": "collect", "params": {...}}` and an optional `Idempotency-Key` header (1
+to 200 visible ASCII characters) answers `201` (or `200` with `"duplicate": true` for a key already used with the
+same body) and `Location: /runs/{newId}`: `{"run": <GET /runs/{id}>, "rerun": {sourceRunId, fromTaskKey, fromTaskId,
+copied, rerun, run, dropped, createdAt}, "duplicate": false}`. Requests are the same when `fromTask` and the
+`params` value are equal as stored (`1` and `1.0` differ; numbers are kept exactly; absent, `null` and `{}` params
+are the same). Errors in order: `400` malformed key, unknown fields, `params` not an object or containing U+0000;
+`404`; `409` key used with a different body; `400` unknown `fromTask`; `409` source not at rest; `400` limits;
+`413` body too large; `503` (`Retry-After: 1`) when the source run stays locked.
+
+`GET /runs/{id}` and `GET /runs` add `rerun` (the origin of a re-run, else `null`), `reruns` (the newest 20 re-runs
+of the run), `history` (`{recorded, replayable, firstSeq, lastSeq, lastTx, truncatedAfterSeq}`) and
+`tasks[].copiedFrom` (`{runId, taskId}` for a copied row); `GET /tasks/{id}` adds `copiedFrom`; `GET
+/runs?rerunOf={id}` lists the re-runs of a run. The event `run.rerun_created` (`{runId, sourceRunId, fromTaskKey,
+copied, rerun, run, dropped, ts}`) reaches unfiltered streams and streams filtered on either run.
+
 ## Event stream: `GET /events`
 
 `GET /events?ticket=` streams changes of all runs; `GET /events?ticket=&runId={uuid}` only those of one run (see

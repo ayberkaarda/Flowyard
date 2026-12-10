@@ -60,6 +60,7 @@ public final class WorkerTelemetry {
     private final Tracer tracer;
     private final String workerId;
     private final Timer claimDuration;
+    private final Timer completionDuration;
     private final Counter claimedTasks;
     private final Map<String, Counter> heartbeats;
 
@@ -69,6 +70,13 @@ public final class WorkerTelemetry {
         this.workerId = workerId;
         this.claimDuration = Timer.builder("flowyard.claim.duration")
                 .description("Latency of the claim statement (one statement claims up to the free slots)")
+                .publishPercentileHistogram()
+                .minimumExpectedValue(Duration.ofMillis(1))
+                .maximumExpectedValue(Duration.ofSeconds(10))
+                .register(registry);
+        this.completionDuration = Timer.builder("flowyard.task.completion")
+                .description("Latency of recording a successful attempt: the completion transaction (with its retries)"
+                        + " and the run finish check after it")
                 .publishPercentileHistogram()
                 .minimumExpectedValue(Duration.ofMillis(1))
                 .maximumExpectedValue(Duration.ofSeconds(10))
@@ -106,6 +114,11 @@ public final class WorkerTelemetry {
     void claimed(long nanos, int count) {
         claimDuration.record(nanos, TimeUnit.NANOSECONDS);
         claimedTasks.increment(count);
+    }
+
+    /** Runs the store call that records a successful attempt and times it, whatever its result. */
+    <T> T completion(Supplier<T> call) {
+        return completionDuration.record(call);
     }
 
     /** A heartbeat result: {@code ok}, {@code lost} or {@code error}. */

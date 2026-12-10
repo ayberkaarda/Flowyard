@@ -17,6 +17,9 @@ import { CancelRunButton } from '../features/run/CancelRun';
 import { LiveLog } from '../features/run/LiveLog';
 import { runNarrative } from '../features/run/narrative';
 import { TaskInspector } from '../features/run/TaskInspector';
+import { parseReplayParam } from '../features/replay/describe';
+import { RerunOf, RerunsList } from '../features/replay/Lineage';
+import { ReplayView } from '../features/replay/ReplayView';
 import { useNow } from '../hooks/useNow';
 
 /** The task worth looking at first: something running, then trouble, then the first stop. */
@@ -27,6 +30,29 @@ function pickTask(run: RunDetail): RunTask | undefined {
     if (hit) return hit;
   }
   return run.tasks[run.tasks.length - 1];
+}
+
+function withParam(prev: URLSearchParams, name: string, value: string): URLSearchParams {
+  const next = new URLSearchParams(prev);
+  next.set(name, value);
+  return next;
+}
+
+/** Live or Replay: offered when the run has a history; a run whose prefix was pruned offers History. */
+function ModeSwitch({ run, replaying, onMode }: { run: RunDetail; replaying: boolean; onMode: (replay: boolean) => void }) {
+  const history = run.history;
+  if (!replaying && !history?.recorded) return null;
+  const pruned = !!history && history.recorded && history.firstSeq > 1;
+  return (
+    <div className="seg rp-mode" role="group" aria-label="Run view">
+      <button type="button" aria-pressed={!replaying} onClick={() => { onMode(false); }}>
+        Live
+      </button>
+      <button type="button" aria-pressed={replaying} onClick={() => { onMode(true); }} data-testid="mode-replay">
+        {pruned ? 'History' : 'Replay'}
+      </button>
+    </div>
+  );
 }
 
 function LoadingRun({ id }: { id: string }) {
@@ -98,21 +124,37 @@ export function RunDetailPage() {
   );
 
   const requested = params.get('task');
+  const replaying = params.has('replay');
+  const replayAt = parseReplayParam(params.get('replay'));
   const selected = data && requested ? (data.tasks.find((t) => t.key === requested) ?? null) : null;
 
   // First visit: open the most telling task so the inspector and log have something to say.
   useEffect(() => {
-    if (!data || requested !== null) return;
+    if (!data || requested !== null || replaying) return;
     const pick = pickTask(data);
-    if (pick) setParams({ task: pick.key }, { replace: true });
-  }, [data, requested, setParams]);
+    if (pick) setParams((prev) => withParam(prev, 'task', pick.key), { replace: true });
+  }, [data, requested, replaying, setParams]);
 
   const select = useCallback(
     (key: string | null) => {
-      setParams(key ? { task: key } : { task: '' }, { replace: true });
+      setParams((prev) => withParam(prev, 'task', key ?? ''), { replace: true });
     },
     [setParams],
   );
+  const onReplayPosition = useCallback(
+    (position: number | null) => {
+      setParams((prev) => withParam(prev, 'replay', position === null ? '' : String(position)), { replace: true });
+    },
+    [setParams],
+  );
+  const setMode = (replay: boolean) => {
+    setParams((prev) => {
+      const next = new URLSearchParams(prev);
+      if (replay) next.set('replay', '');
+      else next.delete('replay');
+      return next;
+    });
+  };
   const onSelect = useCallback(
     (key: string) => {
       select(key === requested ? null : key);
@@ -188,7 +230,9 @@ export function RunDetailPage() {
             )}
           </div>
           {data.trigger && <StartedBy trigger={data.trigger} />}
+          <RerunOf run={data} />
           <h1 className="disp h-xl">{data.workflow.name}</h1>
+          <ModeSwitch run={data} replaying={replaying} onMode={setMode} />
         </div>
         <div className="stats">
           <Stat value={done} of={total} label="tasks done" accent testId="stat-done" />
@@ -225,6 +269,55 @@ export function RunDetailPage() {
         </div>
       </div>
 
+      {replaying ? (
+        <ReplayView
+          key={data.id}
+          run={data}
+          requested={replayAt}
+          selectedKey={requested || null}
+          onSelect={select}
+          onPosition={onReplayPosition}
+          expanded={groups}
+          onToggleGroup={onToggleGroup}
+        />
+      ) : (
+        <LiveView
+          data={data}
+          groups={groups}
+          onToggleGroup={onToggleGroup}
+          selected={selected}
+          onSelect={onSelect}
+          closeInspector={closeInspector}
+          now={now}
+          story={story}
+        />
+      )}
+      <RerunsList run={data} />
+    </>
+  );
+}
+
+function LiveView({
+  data,
+  groups,
+  onToggleGroup,
+  selected,
+  onSelect,
+  closeInspector,
+  now,
+  story,
+}: {
+  data: RunDetail;
+  groups: ReadonlySet<string>;
+  onToggleGroup: (key: string) => void;
+  selected: RunTask | null;
+  onSelect: (key: string) => void;
+  closeInspector: (key: string) => void;
+  now: number;
+  story: { headline: string; body: string };
+}) {
+  return (
+    <>
       <section className="stage" aria-label="Task graph">
         <div className="stage__head">
           <h2 className="disp" data-testid="run-headline">
