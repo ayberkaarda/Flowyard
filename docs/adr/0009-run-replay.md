@@ -82,9 +82,23 @@ CREATE TABLE run_history_inbox (
     task_key text,
     cause    text,
     ts       timestamptz NOT NULL,
-    data     jsonb       NOT NULL,
+    data     jsonb,                      -- null for TASK_STATE, stored in the typed columns below
+    -- TASK_STATE as typed columns (cheaper to write than a jsonb object)
+    t_state           text,
+    t_previous_state  text,
+    t_attempt         int,
+    t_worker_id       text,
+    t_error           text,              -- cut to 4,000 characters
+    t_error_truncated boolean,
+    t_lease_until     timestamptz,
+    t_available_at    timestamptz,
+    t_ended_attempt   int,               -- attemptEnded, when the previous state was RUNNING
+    t_ended_worker_id text,
+    t_ended_outcome   text,
+    t_ended_failure   text,
     CONSTRAINT pk_run_history_inbox PRIMARY KEY (run_id, xid, id),
-    CONSTRAINT ck_run_history_inbox_kind CHECK (kind IN ('RUN_CREATED', 'RUN_STATE', 'TASK_STATE', 'FAN_OUT_EXPANDED'))
+    CONSTRAINT ck_run_history_inbox_kind CHECK (kind IN ('RUN_CREATED', 'RUN_STATE', 'TASK_STATE', 'FAN_OUT_EXPANDED')),
+    CONSTRAINT ck_run_history_inbox_data CHECK (data IS NOT NULL OR (kind = 'TASK_STATE' AND t_state IS NOT NULL))
 );
 ALTER TABLE run_history_inbox SET (autovacuum_vacuum_scale_factor = 0, autovacuum_vacuum_threshold = 5000,
                                    autovacuum_vacuum_cost_delay = 0);
@@ -417,24 +431,38 @@ The unit is one transaction (READ COMMITTED, `statement_timeout` 30 s). `K` is `
    entries are reached:
 
    ```sql
-   WITH p AS (SELECT last_id, xid, entries, sum(entries) OVER (ORDER BY last_id) AS upto
-              FROM (SELECT last_id, xid, entries FROM run_history_pending
-                    WHERE run_id = :runId AND last_id <= :settledId ORDER BY last_id LIMIT :K) d),
+   WITH f AS (SELECT ... FROM unnest(:fLast, :fXid, :fEntries)),        -- transactions this unit just staged
+   c AS ((SELECT last_id, xid, entries FROM run_history_pending
+          WHERE run_id = :runId AND last_id <= :settledId ORDER BY last_id LIMIT :K)
+         UNION ALL SELECT last_id, xid, entries FROM f WHERE last_id <= :settledId),
+   p AS (SELECT last_id, xid, entries, sum(entries) OVER (ORDER BY last_id) AS upto
+         FROM (SELECT last_id, xid, entries FROM c ORDER BY last_id LIMIT :K) d),
    picked AS (SELECT last_id, xid, upto - entries AS before, row_number() OVER (ORDER BY last_id) AS g,
                      :nextSeq + upto - 1 <= :maxEntries AS keep        -- the run's meta.max_entries
               FROM p WHERE upto - entries < :K),                       -- at least one, whole transactions
-   gone AS (DELETE FROM run_history_pending d USING picked p
-            WHERE d.run_id = :runId AND d.last_id = p.last_id),
-   moved AS (DELETE FROM run_history_inbox i USING picked p WHERE i.run_id = :runId AND i.xid = p.xid
-             RETURNING i.xid, i.id, i.kind, i.task_id, i.task_key, i.cause, i.ts, i.data),
-   ins AS (INSERT INTO run_history (run_id, seq, tx, tx_end, inbox_id, kind, task_id, task_key, cause, ts, data)
+   gone AS (DELETE FROM run_history_pending d
+            WHERE d.run_id = :runId AND d.last_id = ANY (ARRAY(SELECT last_id FROM picked))),
+   later AS (INSERT INTO run_history_pending (run_id, last_id, xid, entries)
+             SELECT :runId, f.last_id, f.xid, f.entries FROM f         -- staged but not picked
+             WHERE f.last_id <> ALL (ARRAY(SELECT last_id FROM picked))),
+   moved AS (DELETE FROM run_history_inbox i
+             WHERE i.run_id = :runId AND i.xid = ANY (ARRAY(SELECT xid FROM picked))
+             RETURNING i.xid, i.id, i.kind, i.task_id, i.task_key, i.cause, i.ts, i.data,
+                       i.t_state, ..., i.t_ended_failure),             -- the typed TASK_STATE columns
+   ins AS (INSERT INTO run_history (run_id, seq, tx, tx_end, inbox_id, kind, task_id, task_key, cause, ts, data,
+                                    t_state, ..., t_ended_failure)
            SELECT :runId, :nextSeq + p.before + row_number() OVER (PARTITION BY m.xid ORDER BY m.id) - 1,
-                  :nextTx + p.g - 1, m.id = p.last_id, m.id, m.kind, m.task_id, m.task_key, m.cause, m.ts, m.data
+                  :nextTx + p.g - 1, m.id = p.last_id, m.id, m.kind, m.task_id, m.task_key, m.cause, m.ts, m.data,
+                  m.t_state, ..., m.t_ended_failure                    -- copied unchanged
            FROM moved m JOIN picked p ON p.xid = m.xid WHERE p.keep
            RETURNING seq, tx)
    SELECT (SELECT count(*) FROM moved) AS moved, (SELECT count(*) FROM ins) AS inserted,
           (SELECT max(seq) FROM ins) AS last_seq, (SELECT max(tx) FROM ins) AS last_tx;
    ```
+
+   The candidates are the run's pending rows plus the transactions the same unit staged in step 4 (passed as
+   arrays, not yet written); staged ones that are not picked are written as pending rows (`later`). See the WAL
+   amendment under "Hot-path cost and acceptance".
 
    Then: `next_seq += inserted`; `next_tx := last_tx + 1` when `inserted > 0`; `last_entry_at := now()` when
    `moved > 0`; and when `moved > inserted`: `truncated_after_seq := next_seq - 1` (the last entry really kept)
