@@ -43,7 +43,11 @@ function page<T>(raw: unknown, map: (item: unknown) => T): Page<T> {
 export function useRuns(workflow: string | null, pageNo = 0, tenant: string | null = null) {
   return useQuery({
     queryKey: keys.runs(workflow, pageNo, tenant),
-    placeholderData: keepPreviousData,
+    // Paging keeps the rows on screen; another workflow or tenant must not show the old filter's runs.
+    placeholderData: (previous: Page<RunSummary> | undefined, previousQuery) => {
+      const key = previousQuery?.queryKey;
+      return key && key[1] === (workflow ?? '') && key[3] === (tenant ?? '') ? keepPreviousData(previous) : undefined;
+    },
     queryFn: async ({ signal }) => {
       const query = new URLSearchParams({ page: String(pageNo), size: String(RUNS_PAGE_SIZE) });
       if (workflow) query.set('workflow', workflow);

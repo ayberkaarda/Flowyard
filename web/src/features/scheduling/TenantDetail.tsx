@@ -70,7 +70,7 @@ export function OpenRuns({ tenant }: { tenant: string }) {
           All runs of {tenant}
         </Link>
       </div>
-      {runs.isPending ? (
+      {runs.isPending || runs.isPlaceholderData ? (
         <div style={{ padding: 16, display: 'flex', flexDirection: 'column', gap: 12 }} aria-busy="true">
           <Skeleton width="80%" height={14} />
           <Skeleton width="60%" height={14} />

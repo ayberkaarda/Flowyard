@@ -14,7 +14,7 @@ import { TriggerFormPage } from '../../pages/TriggerFormPage';
 import { PriorityBadge, TenantLink } from './TenantBadge';
 
 type Answer = { status: number; body?: unknown };
-type Handler = (method: string, path: string, body: unknown) => Answer | undefined;
+type Handler = (method: string, path: string, body: unknown) => Answer | Promise<Answer> | undefined;
 
 function json(status: number, body?: unknown): Response {
   return new Response(body === undefined ? null : JSON.stringify(body), {
@@ -33,8 +33,8 @@ function stubApi(handler: Handler) {
       const method = init?.method ?? 'GET';
       const body = typeof init?.body === 'string' ? (JSON.parse(init.body) as unknown) : undefined;
       calls.push({ method, path, body });
-      const answer = handler(method, path, body) ?? { status: 404, body: { detail: `no stub for ${method} ${path}` } };
-      return Promise.resolve(json(answer.status, answer.body));
+      const fallback: Answer = { status: 404, body: { detail: `no stub for ${method} ${path}` } };
+      return Promise.resolve(handler(method, path, body) ?? fallback).then((answer) => json(answer.status, answer.body));
     }),
   );
   return calls;
@@ -231,6 +231,27 @@ describe('the Scheduling page', () => {
     fireEvent.click(within(legend).getByRole('button', { name: /^etl/ }));
     await screen.findByRole('region', { name: 'Priorities of etl' });
     expect(screen.getByTestId('where')).toHaveTextContent('/scheduling?tenant=etl');
+  });
+
+  it("does not show the previous tenant's open runs while the next tenant's load", async () => {
+    let answerEtl: (a: Answer) => void = () => undefined;
+    const etlRuns = new Promise<Answer>((resolve) => {
+      answerEtl = resolve;
+    });
+    stubApi((method, path, body) => (path === '/runs?page=0&size=50&tenant=etl' ? etlRuns : schedulingApi()(method, path, body)));
+    renderAt('/scheduling', schedulingRoutes);
+    const billing = await screen.findByRole('region', { name: 'Runs of billing' });
+    await waitFor(() => {
+      expect(billing).toHaveTextContent('settle-invoices');
+    });
+    fireEvent.click(within(screen.getByRole('group', { name: 'Tenant to compare with its fair share' })).getByRole('button', { name: /^etl/ }));
+    const etl = await screen.findByRole('region', { name: 'Runs of etl' });
+    expect(etl).not.toHaveTextContent('settle-invoices');
+    expect(etl.querySelector('[aria-busy="true"]')).not.toBeNull();
+    answerEtl({ status: 200, body: { items: [RUN({ id: 'eeee0000-0000-4000-8000-000000000003', workflowName: 'backfill', tenant: 'etl', priority: 5 })], page: 0, size: 50, total: 1 } });
+    await waitFor(() => {
+      expect(etl).toHaveTextContent('backfill');
+    });
   });
 
   it('edits a weight in place, refusing what the API would refuse', async () => {
