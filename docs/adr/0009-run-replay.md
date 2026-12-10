@@ -110,8 +110,9 @@ CREATE TABLE run_history (
     task_key     text,
     cause        text,
     ts           timestamptz NOT NULL,
-    data         jsonb       NOT NULL,
+    data         jsonb,                                   -- null for TASK_STATE (see the WAL amendment)
     sequenced_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+    -- t_state ... t_ended_failure: TASK_STATE as typed columns, as in the inbox
     CONSTRAINT pk_run_history PRIMARY KEY (run_id, seq)
 );
 
@@ -1178,7 +1179,29 @@ Backend:
   Its cause is commit flushing, not locks: the workers' active samples are 49 % `LWLock:WALWrite` and 36 % CPU
   (PostgreSQL itself uses about two cores), and the branch writes 1.8 times the WAL per task (5.7 against 3.2 KB:
   about 1.5 KB from the sequencer's move, 0.3 KB from staging, 0.7 KB from the two inbox rows). Open, for an
-  amendment: the WAL levers (shrinking the entry and the staging rows); no gate threshold is changed.
+  amendment: the WAL levers (shrinking the entry and the staging rows); no gate threshold is changed. Decided in
+  the next item.
+- **Amendment: WAL per task (the levers of "Hot-path cost and acceptance").** Deriving `PENDING -> READY` in the fold
+  does nothing for the failing case (its tasks are roots, two entries each), and the entries themselves cannot be
+  dropped. The sequencer's share was the large one, so the amendment cuts what the move and staging write, and leaves
+  the hot transactions, the order and every guarantee as they were:
+  - `run_history` stores `TASK_STATE` in the same typed columns as the inbox (`t_state` ... `t_ended_failure`,
+    `data` null), copied unchanged by the move. Readers (the history page, the snapshot) build the documented `data`
+    object with `flowyard_history_entry_data(run_history)`, the function the move used before, so the API's
+    entries are unchanged. A stored entry is about half its jsonb size (key names and formatted timestamps).
+  - A transaction that one unit stages and moves is never written to `run_history_pending`. The unit keeps the
+    transactions it staged in memory and passes them to the move statement as arrays; the move picks from the run's
+    pending rows and those together (same order, same `K` bound, whole transactions) and writes the staged ones it
+    did not pick as pending rows in the same statement. The result equals inserting them first and moving from the
+    table: the unit is one transaction either way, and a pending row still exists exactly while its transaction is
+    staged and not moved. A staged transaction with `last_id > V` (the case of test 4) still becomes a pending row;
+    `HistoryOrderIT` asserts it. The rebase path and the tests that stage on their own keep the old `stage`.
+  - Measured (8 workers, one 2,000-task run after a 2,000-task warm-up, `pg_current_wal_lsn()` from run creation
+    until the history is complete, after `VACUUM ANALYZE` and a `CHECKPOINT`, per-relation split with
+    `pg_walinspect`): 6,129 bytes per task before, 5,349 after. History relations 2.2 KB to 1.4 KB per task:
+    `run_history` 918 to 464 bytes, `run_history_pending` and its key 352 to 0; the inbox (710) and the
+    `run_history` key (236) are unchanged. The gate is not re-run here; whether 8 workers and 8,000 tasks now
+    reach 90 % is for the next bench round.
 - Bench: the lag p99 and the settle time are computed from the run's `run_history` rows (`sequenced_at - ts`, and
   `max(sequenced_at) - run.finished_at`), the exact per-entry values the histogram would hold; the rare paths run the
   statements of `RunCancellation`, `DeadLetters` and the completion in one psql transaction timed with `\timing`, on
