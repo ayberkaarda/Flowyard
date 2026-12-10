@@ -195,6 +195,10 @@ class HistoryOrderIT {
             d.commit();
             unitsUnder(sequencer, mark);                      // ripe: C's xid is above N
             assertThat(db.markers(run)).as("D is finished but its last id is above V").isEmpty();
+            // Staged by the unit that could not move it: kept as a pending row (the move writes the staged
+            // transactions it does not pick), so the next mark moves it without staging it again.
+            assertThat(db.jdbc.queryForObject("SELECT count(*) FROM run_history_pending WHERE run_id = ?", Long.class,
+                    run)).as("D waits as a pending row").isEqualTo(1L);
             c.commit();
         }
         db.settle();

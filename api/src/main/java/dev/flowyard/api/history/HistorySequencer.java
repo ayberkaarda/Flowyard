@@ -285,10 +285,13 @@ public class HistorySequencer implements LeaderTask {
                     targetId = mark.v();
                 }
                 long settled = meta.settledId();
+                HistoryUnits.Fresh fresh = HistoryUnits.Fresh.NONE;
                 if (targetXid != null) {
                     long staged = meta.stagedXid();
                     if (staged < targetXid) {
-                        staged = units.stage(runId, staged, targetXid);
+                        HistoryUnits.Staged step = units.stageDeferred(runId, staged, targetXid);
+                        staged = step.stagedXid();
+                        fresh = step.fresh();
                         progress = true;
                     }
                     if (staged >= targetXid) {
@@ -297,8 +300,10 @@ public class HistorySequencer implements LeaderTask {
                         progress = true;
                     }
                 }
-                if (units.hasSettledPending(runId, settled)) {
-                    moved[0] = units.move(runId, meta, settled);
+                // The move also writes the staged transactions it does not pick as pending rows, so it runs
+                // whenever this unit staged any.
+                if (fresh.count() > 0 || units.hasSettledPending(runId, settled)) {
+                    moved[0] = units.move(runId, meta, settled, fresh);
                     progress |= moved[0].moved() > 0;
                 }
                 return progress ? UnitResult.PROGRESS : UnitResult.IDLE;

@@ -81,20 +81,32 @@ final class HistoryUnits {
             SELECT EXISTS (SELECT 1 FROM run_history_pending WHERE run_id = :runId AND last_id <= :settled)""";
 
     /**
-     * Moves pending transactions with {@code last_id <= settled_id}, lowest first, whole, until {@code K} entries are
-     * reached (at least one transaction). A transaction whose last entry would exceed the run's cap, and every later
-     * one, is deleted without being inserted. {@code TASK_STATE} keeps its typed columns; readers build its data
-     * object ({@code flowyard_history_entry_data}).
+     * Moves staged transactions with {@code last_id <= settled_id}, lowest first, whole, until {@code K} entries are
+     * reached (at least one transaction). The candidates are the run's pending rows and the transactions this unit
+     * staged ({@code :fLast}, {@code :fXid}, {@code :fEntries}, never written to the pending table): the result is the
+     * same as inserting those first and moving from the pending table alone, but a transaction staged and moved by
+     * the same unit costs no pending row. Staged transactions not picked become pending rows. A transaction whose last
+     * entry would exceed the run's cap, and every later one, is deleted without being inserted. {@code TASK_STATE}
+     * keeps its typed columns; readers build its data object ({@code flowyard_history_entry_data}).
      */
     static final String MOVE = """
-            WITH p AS (SELECT last_id, xid, entries, sum(entries) OVER (ORDER BY last_id) AS upto
-                       FROM (SELECT last_id, xid, entries FROM run_history_pending
-                             WHERE run_id = :runId AND last_id <= :settled ORDER BY last_id LIMIT :k) d),
+            WITH f AS (SELECT f.last_id, CAST(f.xid AS xid8) AS xid, f.entries
+                       FROM unnest(CAST(:fLast AS bigint[]), CAST(:fXid AS text[]), CAST(:fEntries AS int[]))
+                            AS f(last_id, xid, entries)),
+            c AS ((SELECT last_id, xid, entries FROM run_history_pending
+                   WHERE run_id = :runId AND last_id <= :settled ORDER BY last_id LIMIT :k)
+                  UNION ALL
+                  SELECT last_id, xid, entries FROM f WHERE last_id <= :settled),
+            p AS (SELECT last_id, xid, entries, sum(entries) OVER (ORDER BY last_id) AS upto
+                  FROM (SELECT last_id, xid, entries FROM c ORDER BY last_id LIMIT :k) d),
             picked AS (SELECT last_id, xid, upto - entries AS before, row_number() OVER (ORDER BY last_id) AS g,
                               :nextSeq + upto - 1 <= :maxEntries AS keep
                        FROM p WHERE upto - entries < :k),
             gone AS (DELETE FROM run_history_pending d
                      WHERE d.run_id = :runId AND d.last_id = ANY (ARRAY(SELECT last_id FROM picked))),
+            later AS (INSERT INTO run_history_pending (run_id, last_id, xid, entries)
+                      SELECT :runId, f.last_id, f.xid, f.entries FROM f
+                      WHERE f.last_id <> ALL (ARRAY(SELECT last_id FROM picked))),
             moved AS (DELETE FROM run_history_inbox i
                       WHERE i.run_id = :runId AND i.xid = ANY (ARRAY(SELECT xid FROM picked))
                       RETURNING i.xid, i.id, i.kind, i.task_id, i.task_key, i.cause, i.ts, i.data, i.t_state,
@@ -176,16 +188,39 @@ final class HistoryUnits {
     }
 
     /**
-     * One staging step towards {@code n}: stages the finished transactions of the next slice and returns the new
-     * {@code staged_xid}, which is {@code n} once no entry with {@code xid <= n} is left unstaged.
+     * Staged transactions not yet in the pending table, as the arrays of {@link #INSERT_PENDING} and {@link #MOVE}:
+     * {@code last_id}, xid as text and entry count, in xid order.
+     */
+    record Fresh(String lastIds, String xids, String entries, int count) {
+
+        static final Fresh NONE = new Fresh("{}", "{}", "{}", 0);
+    }
+
+    /** One staging step: the new {@code staged_xid} and the transactions it staged, not yet written anywhere. */
+    record Staged(long stagedXid, Fresh fresh) {
+    }
+
+    /**
+     * One staging step towards {@code n}: stages the finished transactions of the next slice into the pending table
+     * and returns the new {@code staged_xid}, which is {@code n} once no entry with {@code xid <= n} is left unstaged.
      */
     long stage(UUID runId, long stagedXid, long n) {
+        Staged staged = stageDeferred(runId, stagedXid, n);
+        insertPending(runId, staged.fresh());
+        return staged.stagedXid();
+    }
+
+    /**
+     * {@link #stage} without the pending rows: the caller must pass {@code fresh} to {@link #move} in the same
+     * transaction, which moves the ones it can and writes the others as pending rows.
+     */
+    Staged stageDeferred(UUID runId, long stagedXid, long n) {
         List<Map<String, Object>> slice = jdbc.sql(STAGE_SLICE).param("runId", runId)
                 .param("staged", Long.toString(stagedXid)).param("n", Long.toString(n)).param("k", k)
                 .query().listOfRows();
         if (slice.isEmpty()) {
             jdbc.sql(STAGED).param("runId", runId).param("staged", Long.toString(n)).update();
-            return n;
+            return new Staged(n, Fresh.NONE);
         }
         Map<Long, long[]> groups = new LinkedHashMap<>();   // xid -> {last_id, entries}, in xid order
         for (Map<String, Object> row : slice) {
@@ -214,12 +249,17 @@ final class HistoryUnits {
             xidText.append(sep).append(xids.get(i));
             entries.append(sep).append(group[1]);
         }
-        jdbc.sql(INSERT_PENDING).param("runId", runId).param("lastIds", lastIds.append('}').toString())
-                .param("xids", xidText.append('}').toString()).param("entries", entries.append('}').toString())
-                .update();
         long staged = whole ? n : xids.getLast();
         jdbc.sql(STAGED).param("runId", runId).param("staged", Long.toString(staged)).update();
-        return staged;
+        return new Staged(staged, new Fresh(lastIds.append('}').toString(), xidText.append('}').toString(),
+                entries.append('}').toString(), xids.size()));
+    }
+
+    private void insertPending(UUID runId, Fresh fresh) {
+        if (fresh.count() > 0) {
+            jdbc.sql(INSERT_PENDING).param("runId", runId).param("lastIds", fresh.lastIds())
+                    .param("xids", fresh.xids()).param("entries", fresh.entries()).update();
+        }
     }
 
     /** The target is reached: transactions with {@code last_id <= v} may move; the pinned target is cleared. */
@@ -233,7 +273,13 @@ final class HistoryUnits {
     }
 
     Moved move(UUID runId, Meta meta, long settled) {
+        return move(runId, meta, settled, Fresh.NONE);
+    }
+
+    /** {@link #MOVE} over the pending rows and {@code fresh}; the unpicked part of {@code fresh} becomes pending. */
+    Moved move(UUID runId, Meta meta, long settled, Fresh fresh) {
         Map<String, Object> r = jdbc.sql(MOVE).param("runId", runId).param("settled", settled).param("k", k)
+                .param("fLast", fresh.lastIds()).param("fXid", fresh.xids()).param("fEntries", fresh.entries())
                 .param("nextSeq", meta.nextSeq()).param("nextTx", meta.nextTx())
                 .param("maxEntries", meta.maxEntries()).query().singleRow();
         long moved = num(r.get("moved"));

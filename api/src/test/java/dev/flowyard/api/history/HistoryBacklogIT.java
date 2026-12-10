@@ -180,7 +180,8 @@ class HistoryBacklogIT {
             units.stage(big, staged, mark.n());
             HistoryUnits.Meta meta = units.meta(big).orElseThrow();
             long b = explainIn(db.client, HistoryUnits.MOVE, Map.of("runId", big, "settled", Long.MAX_VALUE, "k", K,
-                    "nextSeq", meta.nextSeq(), "nextTx", meta.nextTx(), "maxEntries", meta.maxEntries()));
+                    "fLast", "{}", "fXid", "{}", "fEntries", "{}", "nextSeq", meta.nextSeq(), "nextTx", meta.nextTx(),
+                    "maxEntries", meta.maxEntries()));
             s.setRollbackOnly();
             return b;
         }));
