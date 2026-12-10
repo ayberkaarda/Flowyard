@@ -252,7 +252,8 @@ export function SchedulingPage() {
         )}
       </div>
 
-      {data && stale && (
+      {/* While polls fail the age grows from the last answer: that is the API, not the leader (the error banner says so). */}
+      {data && stale && !overview.isError && (
         <div className="banner banner--warn" role="status" data-testid="stale-banner">
           <Icon name="warning" size={16} strokeWidth={1.8} />
           <span>No leader is sampling right now. Workers keep claiming fairly; only this view is behind. It catches up at the next leader&apos;s first sample.</span>
