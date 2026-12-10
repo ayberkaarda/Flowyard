@@ -1,7 +1,7 @@
 import { useId, useState, type ReactNode } from 'react';
 import { Link } from 'react-router';
 import { describeError } from '../../api/errors';
-import { useRemoveWeight, useSetWeight } from '../../api/scheduling';
+import { useRemoveWeight, useSetWeight, useTenantWeights } from '../../api/scheduling';
 import { Icon } from '../../components/icons';
 import { useToast } from '../../components/toastContext';
 import { clock } from '../../domain/format';
@@ -82,8 +82,14 @@ function WeightEditor({ row, onDone }: { row: TenantRow; onDone: () => void }) {
 /** "Set a weight" for any tenant, also one with no work yet. */
 export function NewWeightForm({ onClose, known }: { onClose: () => void; known: ReadonlySet<string> }) {
   const [tenant, setTenant] = useState('');
-  const [weight, setWeight] = useState('2');
-  const [description, setDescription] = useState('');
+  // Null until edited: a tenant that already has a stored row starts from its weight and description,
+  // so saving a new weight does not wipe the description (the PUT replaces it).
+  const [weightText, setWeight] = useState<string | null>(null);
+  const [descriptionText, setDescription] = useState<string | null>(null);
+  const weights = useTenantWeights();
+  const stored = weights.data?.find((w) => w.tenant === tenant.trim());
+  const weight = weightText ?? (stored ? String(stored.weight) : '2');
+  const description = descriptionText ?? stored?.description ?? '';
   const [touched, setTouched] = useState(false);
   const [refused, setRefused] = useState<string | null>(null);
   const save = useSetWeight();

@@ -303,6 +303,26 @@ describe('the Scheduling page', () => {
     expect(calls.find((c) => c.method === 'PUT')).toMatchObject({ path: '/scheduling/tenants/ml-eval', body: { weight: 2 } });
   });
 
+  it('starts from the stored weight and description of a known tenant, so a new weight keeps the description', async () => {
+    const calls = stubApi((method, path, body) => {
+      if (method === 'PUT' && path === '/scheduling/tenants/billing') return { status: 200, body: { tenant: 'billing', weight: 6, description: 'Invoice settlement', createdAt: null, updatedAt: null } };
+      return schedulingApi()(method, path, body);
+    });
+    renderAt('/scheduling', schedulingRoutes);
+    fireEvent.click(await screen.findByRole('button', { name: 'Set a weight' }));
+    const form = screen.getByRole('form', { name: 'Set a weight' });
+    fireEvent.change(within(form).getByLabelText('Tenant'), { target: { value: 'billing' } });
+    await waitFor(() => {
+      expect(within(form).getByLabelText(/Description/)).toHaveValue('Invoice settlement');
+    });
+    expect(within(form).getByLabelText('Weight')).toHaveValue('4');
+    fireEvent.change(within(form).getByLabelText('Weight'), { target: { value: '6' } });
+    fireEvent.click(within(form).getByRole('button', { name: 'Save weight' }));
+    await waitFor(() => {
+      expect(calls.find((c) => c.method === 'PUT')?.body).toEqual({ weight: 6, description: 'Invoice settlement' });
+    });
+  });
+
   it('applies a tenant.changed event at once, then reads the overview again', async () => {
     let reportWeight = 1;
     const calls = stubApi((method, path, body) => {
