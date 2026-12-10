@@ -26,6 +26,7 @@ public class CreationHistory {
                 'workflow', jsonb_build_object('id', d.id, 'name', d.name, 'version', d.version),
                 'params', r.params,
                 'origin', CAST(:origin AS jsonb),
+                'scheduling', jsonb_build_object('tenant', r.tenant, 'priority', r.priority),
                 'tasks', (SELECT coalesce(jsonb_agg(jsonb_build_object(
                                      'taskId', t.id, 'key', t.task_key, 'state', t.state,
                                      'fanOut', CASE WHEN t.fan_out_key IS NULL THEN NULL

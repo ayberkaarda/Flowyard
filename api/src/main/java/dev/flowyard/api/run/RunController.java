@@ -29,9 +29,13 @@ class RunController {
 
     static final int MAX_PAGE_SIZE = 100;
 
-    /** Optional body of {@code POST /workflows/{name}/runs}. */
-    record CreateRunRequest(JsonNode params, Integer version) {
+    /**
+     * Optional body of {@code POST /workflows/{name}/runs}. {@code tenant} and {@code priority} override the
+     * definition's {@code scheduling} block for this run (ADR 0010).
+     */
+    record CreateRunRequest(JsonNode params, Integer version, String tenant, Integer priority) {
     }
+
 
     record WorkflowRef(UUID id, String name, int version) {
     }
@@ -80,14 +84,14 @@ class RunController {
     record RunResponse(UUID id, WorkflowRef workflow, String state, JsonNode params, OffsetDateTime createdAt,
             OffsetDateTime finishedAt, Map<String, Integer> taskCounts, List<TaskResponse> tasks,
             List<EdgeResponse> edges, List<FanOutResponse> fanOuts, TriggerRef trigger, RerunResponse rerun,
-            List<RerunRefResponse> reruns, HistoryService.Summary history) {
+            List<RerunRefResponse> reruns, HistoryService.Summary history, String tenant, int priority) {
     }
 
     private static final java.time.format.DateTimeFormatter ISO = java.time.format.DateTimeFormatter
             .ofPattern("uuuu-MM-dd'T'HH:mm:ss.SSS'Z'").withZone(java.time.ZoneOffset.UTC);
 
     record RunSummary(UUID id, String workflowName, int workflowVersion, String state, OffsetDateTime createdAt,
-            OffsetDateTime finishedAt, JsonNode taskCounts) {
+            OffsetDateTime finishedAt, JsonNode taskCounts, String tenant, int priority) {
     }
 
     record RunListResponse(List<RunSummary> items, int page, int size, long total) {
@@ -111,12 +115,26 @@ class RunController {
     @PostMapping("/workflows/{name}/runs")
     ResponseEntity<RunResponse> create(@PathVariable String name,
             @RequestBody(required = false) CreateRunRequest request) {
-        CreateRunRequest body = request == null ? new CreateRunRequest(null, null) : request;
+        CreateRunRequest body = request == null ? new CreateRunRequest(null, null, null, null) : request;
+        dev.flowyard.common.workflow.Scheduling override = schedulingOverride(body.tenant(), body.priority());
         // The span covers the whole transaction, commit included; its context is stored with every task.
         UUID id = tracing.inSpan("run create", Map.of("flowyard.workflow.name", name),
-                () -> service.create(name, body.version(), body.params()));
+                () -> service.create(name, body.version(), body.params(), override));
         URI location = UriComponentsBuilder.fromPath("/runs/{id}").buildAndExpand(id).toUri();
         return ResponseEntity.created(location).body(toResponse(service.get(id)));
+    }
+
+    /** A request's tenant and priority, checked (400 when out of range); null when neither is set. */
+    static dev.flowyard.common.workflow.Scheduling schedulingOverride(String tenant, Integer priority) {
+        if (tenant != null && !dev.flowyard.common.workflow.Scheduling.validTenant(tenant)) {
+            throw new BadRequestException("tenant must match "
+                    + dev.flowyard.common.workflow.Scheduling.TENANT_PATTERN.pattern());
+        }
+        if (priority != null && !dev.flowyard.common.workflow.Scheduling.validPriority(priority)) {
+            throw new BadRequestException("priority must be between 0 and 9");
+        }
+        return tenant == null && priority == null ? null
+                : new dev.flowyard.common.workflow.Scheduling(tenant, priority);
     }
 
     /** Cancels a run that has not finished: 200 with the cancelled run, 409 when it already finished. */
@@ -161,7 +179,8 @@ class RunController {
         }
         for (java.util.Iterator<String> names = tree.fieldNames(); names.hasNext(); ) {
             String name = names.next();
-            if (!name.equals("fromTask") && !name.equals("params")) {
+            if (!name.equals("fromTask") && !name.equals("params") && !name.equals("tenant")
+                    && !name.equals("priority")) {
                 throw new BadRequestException("unknown field '" + name + "'");
             }
         }
@@ -189,7 +208,25 @@ class RunController {
             throw new BadRequestException("fromTask must be a string");
         }
         String fromTask = from == null || from.isNull() ? "" : from.asText();
-        RerunService.Created created = reruns.create(id, fromTask, paramsJson, key);
+        JsonNode tenantNode = tree.get("tenant");
+        if (tenantNode != null && !tenantNode.isNull() && !tenantNode.isTextual()) {
+            throw new BadRequestException("tenant must be a string");
+        }
+        JsonNode priorityNode = tree.get("priority");
+        if (priorityNode != null && !priorityNode.isNull() && !priorityNode.canConvertToExactIntegral()) {
+            throw new BadRequestException("priority must be an integer between 0 and 9");
+        }
+        String tenant = tenantNode == null || tenantNode.isNull() ? null : tenantNode.textValue();
+        Integer priority = null;
+        if (priorityNode != null && !priorityNode.isNull()) {
+            java.math.BigDecimal value = priorityNode.decimalValue();
+            if (value.signum() < 0 || value.compareTo(java.math.BigDecimal.valueOf(9)) > 0) {
+                throw new BadRequestException("priority must be between 0 and 9");
+            }
+            priority = value.intValueExact();
+        }
+        schedulingOverride(tenant, priority);
+        RerunService.Created created = reruns.create(id, fromTask, paramsJson, key, tenant, priority);
         RunService.RunGraph graph = service.get(created.runId());
         RunResponse run = toResponse(graph);
         URI location = UriComponentsBuilder.fromPath("/runs/{id}").buildAndExpand(created.runId()).toUri();
@@ -206,11 +243,15 @@ class RunController {
     @GetMapping("/runs")
     RunListResponse list(@RequestParam(defaultValue = "0") int page, @RequestParam(defaultValue = "20") int size,
             @RequestParam(required = false) String workflow, @RequestParam(required = false) UUID trigger,
-            @RequestParam(required = false) UUID rerunOf) {
+            @RequestParam(required = false) UUID rerunOf, @RequestParam(required = false) String tenant) {
         if (page < 0 || size < 1 || size > MAX_PAGE_SIZE) {
             throw new BadRequestException("page must be >= 0 and size between 1 and " + MAX_PAGE_SIZE);
         }
-        RunService.RunPage result = service.list(workflow, trigger, rerunOf, page, size);
+        if (tenant != null && !dev.flowyard.common.workflow.Scheduling.validTenant(tenant)) {
+            throw new BadRequestException("tenant must match "
+                    + dev.flowyard.common.workflow.Scheduling.TENANT_PATTERN.pattern());
+        }
+        RunService.RunPage result = service.list(workflow, trigger, rerunOf, tenant, page, size);
         return new RunListResponse(result.items().stream().map(this::toSummary).toList(),
                 result.page(), result.size(), result.total());
     }
@@ -218,7 +259,7 @@ class RunController {
     private RunSummary toSummary(RunSummaryRow row) {
         JsonNode counts = row.taskCounts() == null ? json.tree("{}") : json.tree(row.taskCounts());
         return new RunSummary(row.id(), row.workflowName(), row.workflowVersion(), row.state(), row.createdAt(),
-                row.finishedAt(), counts);
+                row.finishedAt(), counts, row.tenant(), row.priority());
     }
 
     RunResponse toResponse(RunService.RunGraph graph) {
@@ -244,7 +285,8 @@ class RunController {
                 .toList();
         return new RunResponse(run.id(), new WorkflowRef(run.workflowDefId(), run.workflowName(),
                 run.workflowVersion()), run.state(), json.tree(run.params()), run.createdAt(), run.finishedAt(),
-                counts, tasks, edges, fanOuts, trigger, rerun, reruns, history.summary(run.id()));
+                counts, tasks, edges, fanOuts, trigger, rerun, reruns, history.summary(run.id()), run.tenant(),
+                run.priority());
     }
 
     private TaskResponse toTask(TaskRow t) {

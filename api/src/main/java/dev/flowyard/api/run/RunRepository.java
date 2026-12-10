@@ -16,11 +16,12 @@ import org.springframework.stereotype.Repository;
 public class RunRepository {
 
     public record RunRow(UUID id, UUID workflowDefId, String workflowName, int workflowVersion, String definition,
-            String state, String params, OffsetDateTime createdAt, OffsetDateTime finishedAt) {
+            String state, String params, OffsetDateTime createdAt, OffsetDateTime finishedAt, String tenant,
+            int priority) {
     }
 
     public record RunSummaryRow(UUID id, String workflowName, int workflowVersion, String state,
-            OffsetDateTime createdAt, OffsetDateTime finishedAt, String taskCounts) {
+            OffsetDateTime createdAt, OffsetDateTime finishedAt, String taskCounts, String tenant, int priority) {
     }
 
     /**
@@ -72,25 +73,31 @@ public class RunRepository {
         this.batch = batch;
     }
 
-    public void insertRun(UUID id, UUID workflowDefId, String state, String paramsJson) {
-        jdbc.sql("INSERT INTO run (id, workflow_def_id, state, params) "
-                        + "VALUES (:id, :defId, :state, CAST(:params AS jsonb))")
+    /** {@code tenant} and {@code priority}: the resolved scheduling keys of the run (ADR 0010). */
+    public void insertRun(UUID id, UUID workflowDefId, String state, String paramsJson, String tenant, int priority) {
+        jdbc.sql("INSERT INTO run (id, workflow_def_id, state, params, tenant, priority) "
+                        + "VALUES (:id, :defId, :state, CAST(:params AS jsonb), :tenant, :priority)")
                 .param("id", id)
                 .param("defId", workflowDefId)
                 .param("state", state)
                 .param("params", paramsJson)
+                .param("tenant", tenant)
+                .param("priority", priority)
                 .update();
     }
 
-    /** {@code traceParent}: W3C trace context the workers continue (null when the request is not traced). */
-    public void insertTasks(UUID runId, List<NewTask> tasks, String traceParent) {
+    /**
+     * {@code traceParent}: W3C trace context the workers continue (null when the request is not traced);
+     * {@code tenant} and {@code priority}: the run's, copied onto every task row (ADR 0010).
+     */
+    public void insertTasks(UUID runId, List<NewTask> tasks, String traceParent, String tenant, int priority) {
         batch.batchUpdate("""
                         INSERT INTO task_instance
                             (run_id, task_key, handler, state, attempt, max_attempts, available_at,
                              idempotency_key, input, backoff_base_ms, backoff_cap_ms, timeout_ms, trace_parent,
-                             fan_out, fan_in)
+                             fan_out, fan_in, tenant, priority)
                         VALUES (?, ?, ?, ?, 0, ?, now(), ?, CAST(? AS jsonb), ?, ?, ?, ?, CAST(? AS jsonb),
-                                CAST(? AS jsonb))""",
+                                CAST(? AS jsonb), ?, ?)""",
                 tasks, 500, (ps, task) -> {
                     ps.setObject(1, runId);
                     ps.setString(2, task.key());
@@ -105,6 +112,8 @@ public class RunRepository {
                     ps.setString(11, traceParent);
                     ps.setString(12, task.fanOutJson());
                     ps.setString(13, task.fanInJson());
+                    ps.setString(14, tenant);
+                    ps.setShort(15, (short) priority);
                 });
     }
 
@@ -122,7 +131,7 @@ public class RunRepository {
         return jdbc.sql("""
                         SELECT r.id, r.workflow_def_id, d.name AS workflow_name, d.version AS workflow_version,
                                d.definition::text AS definition, r.state, r.params::text AS params,
-                               r.created_at, r.finished_at
+                               r.created_at, r.finished_at, r.tenant, r.priority
                         FROM run r JOIN workflow_def d ON d.id = r.workflow_def_id
                         WHERE r.id = :id""")
                 .param("id", id)
@@ -210,14 +219,22 @@ public class RunRepository {
      * re-runs).
      */
     public List<RunSummaryRow> listRuns(String workflowName, UUID triggerId, UUID rerunOf, int limit, long offset) {
+        return listRuns(workflowName, triggerId, rerunOf, null, limit, offset);
+    }
+
+    /** As above, optionally for one tenant (ADR 0010, served by {@code ix_run_tenant}). */
+    public List<RunSummaryRow> listRuns(String workflowName, UUID triggerId, UUID rerunOf, String tenant, int limit,
+            long offset) {
         return jdbc.sql("""
                         SELECT r.id, d.name AS workflow_name, d.version AS workflow_version, r.state,
                                r.created_at, r.finished_at,
                                (SELECT jsonb_object_agg(c.state, c.n)::text
                                 FROM (SELECT state, count(*) AS n FROM task_instance
-                                      WHERE run_id = r.id GROUP BY state) c) AS task_counts
+                                      WHERE run_id = r.id GROUP BY state) c) AS task_counts,
+                               r.tenant, r.priority
                         FROM run r JOIN workflow_def d ON d.id = r.workflow_def_id
                         WHERE (CAST(:name AS text) IS NULL OR d.name = :name)
+                          AND (CAST(:tenant AS text) IS NULL OR r.tenant = :tenant)
                           AND (CAST(:trigger AS uuid) IS NULL OR r.id IN (
                                SELECT f.run_id FROM trigger_firing f WHERE f.trigger_id = :trigger
                                                                          AND f.run_id IS NOT NULL))
@@ -226,6 +243,7 @@ public class RunRepository {
                         ORDER BY r.created_at DESC, r.id
                         LIMIT :limit OFFSET :offset""")
                 .param("name", workflowName)
+                .param("tenant", tenant)
                 .param("trigger", triggerId)
                 .param("rerunOf", rerunOf)
                 .param("limit", limit)
@@ -243,9 +261,14 @@ public class RunRepository {
     }
 
     public long countRuns(String workflowName, UUID triggerId, UUID rerunOf) {
+        return countRuns(workflowName, triggerId, rerunOf, null);
+    }
+
+    public long countRuns(String workflowName, UUID triggerId, UUID rerunOf, String tenant) {
         return jdbc.sql("""
                         SELECT count(*) FROM run r JOIN workflow_def d ON d.id = r.workflow_def_id
                         WHERE (CAST(:name AS text) IS NULL OR d.name = :name)
+                          AND (CAST(:tenant AS text) IS NULL OR r.tenant = :tenant)
                           AND (CAST(:trigger AS uuid) IS NULL OR r.id IN (
                                SELECT f.run_id FROM trigger_firing f WHERE f.trigger_id = :trigger
                                                                          AND f.run_id IS NOT NULL))
@@ -254,6 +277,7 @@ public class RunRepository {
                 .param("name", workflowName)
                 .param("trigger", triggerId)
                 .param("rerunOf", rerunOf)
+                .param("tenant", tenant)
                 .query(Long.class)
                 .single();
     }
