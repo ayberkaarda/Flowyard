@@ -18,7 +18,7 @@ export const RUNS_PAGE_SIZE = 50;
 export const LOG_PAGE_SIZE = 500;
 
 export const keys = {
-  runs: (workflow: string | null, page: number) => ['runs', workflow ?? '', page] as const,
+  runs: (workflow: string | null, page: number, tenant: string | null = null) => ['runs', workflow ?? '', page, tenant ?? ''] as const,
   runsAll: ['runs'] as const,
   run: (id: string) => ['run', id] as const,
   task: (id: string) => ['task', id] as const,
@@ -40,13 +40,14 @@ function page<T>(raw: unknown, map: (item: unknown) => T): Page<T> {
   };
 }
 
-export function useRuns(workflow: string | null, pageNo = 0) {
+export function useRuns(workflow: string | null, pageNo = 0, tenant: string | null = null) {
   return useQuery({
-    queryKey: keys.runs(workflow, pageNo),
+    queryKey: keys.runs(workflow, pageNo, tenant),
     placeholderData: keepPreviousData,
     queryFn: async ({ signal }) => {
       const query = new URLSearchParams({ page: String(pageNo), size: String(RUNS_PAGE_SIZE) });
       if (workflow) query.set('workflow', workflow);
+      if (tenant) query.set('tenant', tenant);
       return page<RunSummary>(await apiGet(`/runs?${query.toString()}`, signal), toRunSummary);
     },
   });
@@ -137,13 +138,14 @@ export function useDeadLetters() {
 export function useStartRun() {
   const client = useQueryClient();
   return useMutation({
-    mutationFn: async (input: { workflow: string; version?: number }) =>
-      toRunDetail(
-        await apiPost(
-          `/workflows/${encodeURIComponent(input.workflow)}/runs`,
-          input.version ? { version: input.version } : {},
-        ),
-      ),
+    mutationFn: async (input: { workflow: string; version?: number; tenant?: string | null; priority?: number | null }) => {
+      // Tenant and priority are sent only when chosen: left out, the definition's (or the default) apply.
+      const body: Record<string, unknown> = {};
+      if (input.version) body.version = input.version;
+      if (input.tenant) body.tenant = input.tenant;
+      if (input.priority !== undefined && input.priority !== null) body.priority = input.priority;
+      return toRunDetail(await apiPost(`/workflows/${encodeURIComponent(input.workflow)}/runs`, body));
+    },
     onSuccess: (run) => {
       client.setQueryData(keys.run(run.id), run);
       void client.invalidateQueries({ queryKey: keys.runsAll });

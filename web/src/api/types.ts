@@ -93,6 +93,10 @@ export interface RunDetail {
   reruns?: RunRerunRef[];
   /** What history the run has (absent from APIs older than replay). */
   history?: RunHistoryMeta | null;
+  /** The fairness key the run is scheduled under (ADR 0010); null from APIs older than fair scheduling. */
+  tenant?: string | null;
+  /** 0 to 9, higher first within the tenant; null from older APIs. */
+  priority?: number | null;
 }
 
 export interface RunRerunOrigin {
@@ -130,6 +134,8 @@ export interface RunSummary {
   createdAt: string;
   finishedAt: string | null;
   taskCounts: Record<string, number>;
+  tenant?: string | null;
+  priority?: number | null;
 }
 
 export interface WorkflowSummary {

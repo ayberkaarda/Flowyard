@@ -39,6 +39,10 @@ function strOrNull(value: unknown): string | null {
   return typeof value === 'string' && value !== '' ? value : null;
 }
 
+function priorityOrNull(value: unknown): number | null {
+  return typeof value === 'number' && Number.isInteger(value) && value >= 0 && value <= 9 ? value : null;
+}
+
 function num(value: unknown, fallback = 0): number {
   return typeof value === 'number' && Number.isFinite(value) ? value : fallback;
 }
@@ -173,6 +177,8 @@ export function toRunDetail(raw: unknown): RunDetail {
     rerun: toRerunOrigin(o.rerun),
     reruns: toRerunRefs(o.reruns),
     history: toHistoryMeta(o.history),
+    tenant: strOrNull(o.tenant),
+    priority: priorityOrNull(o.priority),
   };
 }
 
@@ -209,6 +215,8 @@ export function toRunSummary(raw: unknown): RunSummary {
     createdAt: str(o.createdAt),
     finishedAt: strOrNull(o.finishedAt),
     taskCounts: counts(o.taskCounts),
+    tenant: strOrNull(o.tenant),
+    priority: priorityOrNull(o.priority),
   };
 }
 
