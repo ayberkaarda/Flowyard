@@ -55,15 +55,49 @@ public class TaskStore {
         this(jdbc, tx, new AttemptFailures(jdbc, new Random()));
     }
 
-    /** Claims up to {@code limit} READY tasks for {@code workerId} with a lease of {@code lease}. */
+    /**
+     * Claims up to {@code limit} READY tasks for {@code workerId} with a lease of {@code lease}, oldest first
+     * ({@link ExecutionSql#CLAIM}: the {@code fifo} policy, and the fair policy's backstop).
+     */
     public List<ClaimedTask> claim(String workerId, int limit, Duration lease) {
         return jdbc.sql(ExecutionSql.CLAIM)
                 .param("workerId", workerId)
                 .param("leaseMillis", lease.toMillis())
                 .param("limit", limit)
-                .query(ClaimedTask.class)
+                .query(CLAIMED)
                 .list();
     }
+
+    /**
+     * Claims up to {@code limit} READY tasks by weighted fair share between tenants ({@link ExecutionSql#CLAIM_FAIR},
+     * ADR 0010). {@code slack}: rows read per chosen lane beyond its quota; {@code maxTenants}: tenants walked;
+     * {@code startKey}: the tenant to start the walk at (empty for the first).
+     */
+    public List<ClaimedTask> claimFair(String workerId, int limit, Duration lease, int slack, int maxTenants,
+            String startKey) {
+        return jdbc.sql(ExecutionSql.CLAIM_FAIR)
+                .param("workerId", workerId)
+                .param("leaseMillis", lease.toMillis())
+                .param("limit", limit)
+                .param("slack", slack)
+                .param("maxTenants", maxTenants)
+                .param("startKey", startKey == null ? "" : startKey)
+                .query(CLAIMED)
+                .list();
+    }
+
+    /** Rows of both claims; the scheduling columns only exist in the fair claim's result. */
+    private static final org.springframework.jdbc.core.RowMapper<ClaimedTask> CLAIMED = (rs, row) -> {
+        boolean fair = rs.getMetaData().getColumnCount() > 16;
+        Integer priority = fair ? rs.getInt("priority") : null;
+        return new ClaimedTask(rs.getObject("id", UUID.class), rs.getObject("run_id", UUID.class),
+                rs.getString("task_key"), rs.getString("handler"), rs.getInt("attempt"), rs.getInt("max_attempts"),
+                rs.getObject("lease_token", UUID.class), rs.getString("idempotency_key"), rs.getString("input"),
+                rs.getString("params"), rs.getLong("timeout_millis"), rs.getInt("releases"),
+                rs.getLong("queue_wait_millis"), rs.getString("trace_parent"), rs.getString("fan_out"),
+                rs.getString("fan_in"), fair ? rs.getString("tenant") : null, priority,
+                fair && rs.getBoolean("from_tail"));
+    };
 
     /** Extends the lease to {@code now() + lease}; {@code false} when the lease was lost. */
     public boolean heartbeat(ClaimedTask task, Duration lease) {
