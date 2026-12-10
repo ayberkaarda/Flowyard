@@ -441,11 +441,11 @@ Optional modules ([Modules](#modules)):
 | M2 | Triggers: cron schedules with a missed-run policy and signed webhooks that start runs, at most one run per schedule slot or delivery (ADR-0008, [docs/triggers.md](docs/triggers.md)) | Done |
 | M3 | Dynamic fan-out/fan-in: children created from a task's output in its success transaction, joins with fan-in data, live graph growth (ADR-0006) | Done |
 | M4 | Run replay: a per-run history in causal order, a scrubber that replays live and finished runs, and an idempotent re-run from any task that reuses upstream outputs (ADR-0009, [docs/replay.md](docs/replay.md)) | Done |
+| M5 | Fair scheduling: per-tenant weighted fair share of worker slots, priority within a tenant, a Scheduling page and a fairness chart (ADR-0010, [docs/scheduling.md](docs/scheduling.md)) | Done |
 | M6 | Highly available control plane: several API replicas, leader election through a PostgreSQL advisory lock, shared stream tickets, failover demo (ADR-0007) | Done |
 | M7 | Chaos actions: kill a worker or stall the database from the dashboard, recovery timeline ([docs/chaos.md](docs/chaos.md)) | Done |
 | M9 | Claim plan view: `EXPLAIN ANALYZE` of the claim query on the Internals page | Done |
 | M1 | Workflow-as-code: a DSL or SDK to define workflows in code instead of JSON | Planned |
-| M5 | Fair scheduling between workflows or tenants sharing the worker pool | Planned |
 | M8 | Polyglot worker: task handlers written in languages other than Java | Planned |
 
 ### Known limitations
@@ -488,10 +488,11 @@ Flowyard/
 | [docs/execution-model.md](docs/execution-model.md) | Claim, heartbeats, attempt timeout, fencing, completion and promotion, retry policy, lease reaper, dead-letter queue, cancel, safety sweep, shutdown, settings, tests |
 | [docs/observability.md](docs/observability.md) | The `observability` profile, management ports, every metric, example PromQL queries, trace layout, switching tracing on and off |
 | [docs/benchmarks.md](docs/benchmarks.md) | Throughput, claim latency and recovery numbers, before and after ADR-0004, method, why throughput does not grow with workers, caveats |
-| [docs/adr/](docs/adr/) | Architecture decision records: [0001](docs/adr/0001-postgres-skip-locked-queue.md) PostgreSQL SKIP LOCKED as the task queue, [0002](docs/adr/0002-lease-fencing-tokens.md) leases, heartbeats and fencing tokens, [0003](docs/adr/0003-sse-over-websockets.md) Server-Sent Events for the live dashboard, [0004](docs/adr/0004-completion-without-run-lock.md) task completion without the run lock, [0005](docs/adr/0005-event-delivery-without-per-row-notify.md) event delivery without per-row `NOTIFY`, [0006](docs/adr/0006-dynamic-fan-out.md) dynamic fan-out and fan-in, [0007](docs/adr/0007-highly-available-control-plane.md) highly available control plane, [0008](docs/adr/0008-triggers.md) cron and webhook triggers, [0009](docs/adr/0009-run-replay.md) run replay and re-run from a node, [0010](docs/adr/0010-fair-scheduling.md) fair scheduling between tenants (proposed) |
+| [docs/adr/](docs/adr/) | Architecture decision records: [0001](docs/adr/0001-postgres-skip-locked-queue.md) PostgreSQL SKIP LOCKED as the task queue, [0002](docs/adr/0002-lease-fencing-tokens.md) leases, heartbeats and fencing tokens, [0003](docs/adr/0003-sse-over-websockets.md) Server-Sent Events for the live dashboard, [0004](docs/adr/0004-completion-without-run-lock.md) task completion without the run lock, [0005](docs/adr/0005-event-delivery-without-per-row-notify.md) event delivery without per-row `NOTIFY`, [0006](docs/adr/0006-dynamic-fan-out.md) dynamic fan-out and fan-in, [0007](docs/adr/0007-highly-available-control-plane.md) highly available control plane, [0008](docs/adr/0008-triggers.md) cron and webhook triggers, [0009](docs/adr/0009-run-replay.md) run replay and re-run from a node, [0010](docs/adr/0010-fair-scheduling.md) fair scheduling between tenants |
 | [docs/chaos.md](docs/chaos.md) | Chaos actions: turning them on, worker kill and database stall, events and timeline, abuse resistance, settings, tests |
 | [docs/triggers.md](docs/triggers.md) | Cron and webhook triggers: cron syntax, missed-run policies, time zones and daylight saving, webhook mappings and signing, secret and wrapping-key rotation, limits, status codes |
 | [docs/replay.md](docs/replay.md) | Run replay and re-run from a node: what is recorded, what the order means, live and at-rest runs, the scrubber, keys and deep links, retention and truncation, the re-run plan, idempotency, limits, settings, metrics, troubleshooting |
+| [docs/scheduling.md](docs/scheduling.md) | Fair scheduling: tenants, priority and weights, how the fair share works, priority within a tenant, settings and the `fifo` policy, endpoints, metrics and the Tenants Grafana row, the Scheduling page, limits |
 
 ## Contributing
 
