@@ -229,6 +229,8 @@ Every run has a tenant (by default its workflow name) and a priority from 0 to 9
 
 Try it: start two workflows with different names, one with a large fan-out such as [`examples/fanout-wide-200.json`](examples/fanout-wide-200.json) and one small, then open *Scheduling* in the dashboard and raise one tenant's weight.
 
+![Scheduling page: five tenants with weights 3, 2, 1, 1 and 1 share 8 worker slots, the stacked chart shows running tasks per tenant over 15 minutes with the selected tenant's fair share as a dashed line, and the table shows running, available and oldest wait per tenant with a bar of actual against fair share](docs/images/app/16-scheduling.png)
+
 Tenants, priority, the fair share, configuration, endpoints, metrics, the Scheduling page and limits: [docs/scheduling.md](docs/scheduling.md). The claim statement, its bounds and the tests: [ADR-0010](docs/adr/0010-fair-scheduling.md).
 
 ### Highly available control plane (M6)

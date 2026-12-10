@@ -128,6 +128,8 @@ the label count stays bounded. The Grafana dashboard has a **Tenants** row with 
 
 *Scheduling* in the dashboard navigation, next to *Triggers*:
 
+![Scheduling page: five tenants with weights 3, 2, 1, 1 and 1 share 8 worker slots; the stacked chart shows running tasks per tenant over 15 minutes with the selected tenant's fair share as a dashed line, and the table lists weight, running, available and oldest wait per tenant with a bar of actual against fair share](images/app/16-scheduling.png)
+
 - **Fairness chart.** Running slots per tenant over the last 60 minutes, stacked, with each tenant's fair share as a
   reference line, so who held the pool and who should have read together.
 - **Tenant table.** Weight (editable in place), running, available, delayed, oldest wait, and actual against fair

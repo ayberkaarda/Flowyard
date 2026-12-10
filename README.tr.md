@@ -229,6 +229,8 @@ Her çalıştırmanın bir kiracısı (varsayılan olarak iş akışı adı) ve 
 
 Deneyin: farklı adlı iki iş akışı başlatın, biri [`examples/fanout-wide-200.json`](examples/fanout-wide-200.json) gibi geniş bir fan-out, diğeri küçük olsun; sonra dashboard'da *Scheduling*'i açıp bir kiracının ağırlığını artırın.
 
+![Scheduling sayfası: ağırlıkları 3, 2, 1, 1 ve 1 olan beş kiracı 8 worker slotunu paylaşıyor; yığılmış grafik 15 dakika boyunca kiracı başına çalışan görevleri, seçili kiracının adil payını kesikli çizgiyle gösteriyor; tablo her kiracının çalışan, hazır ve en eski bekleme sayılarını, gerçek payı adil paya karşı gösteren bir çubukla veriyor](docs/images/app/16-scheduling.png)
+
 Kiracılar, öncelik, adil pay, yapılandırma, uç noktalar, metrikler, Scheduling sayfası ve sınırlar: [docs/scheduling.md](docs/scheduling.md). Claim ifadesi, sınırları ve testler: [ADR-0010](docs/adr/0010-fair-scheduling.md).
 
 ### Yüksek erişilebilir kontrol düzlemi (M6)
