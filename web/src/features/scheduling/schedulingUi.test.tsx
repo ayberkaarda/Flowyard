@@ -66,7 +66,23 @@ function renderAt(path: string, routes: { path: string; element: ReactNode }[]) 
   return { client, router };
 }
 
-const tenant = (over: Record<string, unknown>) => ({
+interface RawTenant {
+  tenant: string;
+  weight: number;
+  description: string | null;
+  running: number;
+  available: number;
+  availableCapped: boolean;
+  delayed: number;
+  delayedCapped: boolean;
+  oldestWaitMillis: number | null;
+  fairSlots: number;
+  fairShare: number;
+  actualShare: number;
+  lanes: { priority: number; available: number; capped: boolean }[];
+}
+
+const tenant = (over: Partial<RawTenant> & { tenant: string }): RawTenant => ({
   weight: 1,
   description: null,
   running: 0,
