@@ -204,6 +204,7 @@ CREATE UNLOGGED TABLE scheduling_sample (
     available      int              NOT NULL,   -- capped at ready-count-cap per tenant
     delayed        int              NOT NULL,   -- READY with available_at in the future, capped likewise
     oldest_wait_ms bigint,                      -- now() - oldest available_at; null when nothing is available
+    available_by_priority jsonb     NOT NULL,   -- {"<priority>": available}, each lane capped likewise
     CONSTRAINT pk_scheduling_sample PRIMARY KEY (ts, tenant)
 );
 ```
@@ -526,16 +527,54 @@ that says how old its sample is.
 
 ## API
 
-- `GET /scheduling` (operator token): the overview the page polls, served from the latest sample plus the current
-  weights, so open dashboards on any replica cost one indexed read, not a scan.
-  `{ sampledAt, runningTotal, tenants: [{ tenant, weight, description, running, available, availableCapped,
-  delayed, oldestWaitMillis, fairShare, actualShare }] }`. `fairShare` is the water-filling of `runningTotal`
-  over the tenants with demand (running plus available), capped by each tenant's demand; `actualShare` is
-  `running / runningTotal`.
-- `GET /scheduling/samples?minutes=60`: the sample series, oldest first.
-- `GET /scheduling/tenants`, `PUT /scheduling/tenants/{tenant}` (`{weight, description}`), `DELETE
-  /scheduling/tenants/{tenant}`.
-- `GET /runs?tenant=...`: filter (index `ix_run_tenant`).
+Every route needs the operator token. Shapes as implemented (the dashboard builds against these):
+
+- `GET /scheduling[?tenant=KEY]`: the overview, served from the latest sample plus the current weights, so open
+  dashboards on any replica cost one indexed read, not a scan. `?tenant=` returns only that tenant (shares are
+  still computed over all tenants).
+
+  ```json
+  {
+    "sampledAt": "2026-12-10T10:00:05.123Z",   // null before the first sample; tenants then []
+    "sampleAgeMillis": 1200,                   // now - sampledAt, for the staleness hint
+    "sampleIntervalMillis": 5000,              // flowyard.scheduling.sample-interval
+    "readyCountCap": 10000,                    // flowyard.scheduling.ready-count-cap
+    "runningTotal": 64,                        // sum of running over all tenants of the sample
+    "tenants": [{
+      "tenant": "billing",
+      "weight": 3, "description": "nightly invoices",   // description null without a scheduling_tenant row
+      "running": 40,
+      "available": 10000, "availableCapped": true,       // READY and due now ("ready"), capped per tenant
+      "delayed": 12, "delayedCapped": false,             // READY, not due yet (retries in backoff), capped
+      "oldestWaitMillis": 8400,                          // null when nothing is available
+      "fairSlots": 48.0, "fairShare": 0.75,              // weighted water-filling of runningTotal over demand
+      "actualShare": 0.625,                              // running / runningTotal
+      "lanes": [{"priority": 9, "available": 3, "capped": false},
+                {"priority": 5, "available": 10000, "capped": true}]   // available per priority, highest first
+    }]
+  }
+  ```
+
+  `fairSlots` is the weighted max-min division of `runningTotal` over the tenants with demand (`running +
+  available`), each capped by its demand; `fairShare` is `fairSlots / runningTotal` (0 when nothing runs). A
+  tenant with only running tasks is listed with `available` 0 and `lanes` empty.
+- `GET /scheduling/samples?minutes=60` (1 to 1440): the series, oldest first, one point per sample:
+  `{ sampleIntervalMillis, minutes, samples: [{ ts, runningTotal, tenants: [{ tenant, weight, running, available,
+  delayed, oldestWaitMillis }] }] }`.
+- `GET /scheduling/tenants`: `{ items: [{ tenant, weight, description, createdAt, updatedAt }] }` (rows only).
+- `PUT /scheduling/tenants/{tenant}` with `{ "weight": 1..100, "description": "..." (optional, <= 500) }`: `200`
+  with the row. `DELETE /scheduling/tenants/{tenant}`: `204`, idempotent; the tenant is back to weight 1.
+- `POST /workflows/{name}/runs`: optional `tenant`, `priority` beside `params` and `version`.
+- `POST /runs/{id}/rerun`: optional `tenant`, `priority` beside `fromTask` and `params`.
+- `POST`/`PUT /triggers`: optional `tenant`, `priority` (null: the definition's); the trigger object shows both
+  (`null` when unset), after `params`. A webhook mapping named `tenant` or `priority` is `400`.
+- Workflow definition: optional `"scheduling": {"tenant": "...", "priority": 0..9}`.
+- `GET /runs/{id}`, `GET /runs` items: `tenant`, `priority`. `GET /runs?tenant=KEY` filters (index
+  `ix_run_tenant`).
+- `GET /internals/claim-plan?policy=fifo|fair` (default `fifo`, the existing response): adds `policy` and
+  `lanesWalked` (the rows of the walk's `Recursive Union`, null for `fifo`).
+- Events: `tenant.changed` `{ type, tenant, weight, change: created|updated|deleted, ts }` (on delete the weight
+  that now applies, 1); `trigger.changed` gains `tenant`, `priority`.
 - `400` for a key or priority out of range. No scheduling error refuses a run.
 
 ## Observability
@@ -557,7 +596,8 @@ A design artboard follows; this section fixes what the UI must show, not how.
   - The fairness chart: running slots per tenant over the last 60 minutes from the samples, stacked, with each
     tenant's fair share as a reference line, so "who held the pool" and "who should have" read together.
   - The tenant table: tenant, weight (editable in place, `PUT`), running, available (`10,000+` when capped),
-    delayed, oldest wait, actual against fair share as a bar. A tenant whose oldest wait exceeds 10 s while it
+    delayed, oldest wait, actual against fair share as a bar; for a selected tenant, its available tasks by
+    priority (the `lanes` of the overview). A tenant whose oldest wait exceeds 10 s while it
     holds less than its fair share is flagged as waiting; this is the starvation signal M5 exists to remove.
   - The age of the sample it shows; live by polling `GET /scheduling` every 5 s while visible; `tenant.changed`
     refreshes weights at once.
@@ -825,3 +865,22 @@ One independent review (the claim text and V15 run on PostgreSQL 16 with a 20,00
 - That the insert triggers' `WHEN` clause costs nothing measurable for run creation of 10,000 tasks (the rare-path
   fixtures insert with SQL that omits the columns, so the fixtures exercise the trigger; report the creation
   time).
+
+## Deviations
+
+Where the implementation differs from the text above, and why.
+
+| # | Where | Deviation | Reason |
+|---|---|---|---|
+| 1 | Claim | `ranked` is split into `fair_ranked` (the fair candidates) and `ranked` (`fair_ranked || fifo_tail`), and the claim returns a third extra column, `from_tail` (`array_position(fair ids, id) IS NULL`). | `flowyard_claim_tail_rows_total` needs to know which rows came from the tail; the order and the lock step are unchanged. |
+| 2 | Rotation | The next `startKey` is the last tenant, in the order of the walk that started at the old `startKey`, among the rows the claim took by fair share (tail and fallback rows are ignored; unchanged when there is none), not "the tenant of the last row claimed". | `RETURNING` has no order, and tail rows of an unrelated tenant would make the walk jump. Test 12 holds with it (300 tenants served within 10 claims of 64). |
+| 3 | Claim plan | `GET /internals/claim-plan` explains the plain claim by default and the fair claim with `?policy=fair` (`policy` and `lanesWalked` added). | The API cannot know which policy the workers run; the existing response stays as it was for the dashboard. |
+| 4 | Gauges | The per-tenant gauges live in the sampler (`SchedulingSampler`, loop `scheduling-sampler`), not in `StateGauges`. | They are set from the sample the same pass writes; same leader-only lifecycle (removed when the term ends). |
+| 5 | Sample and overview | `scheduling_sample` has `available_by_priority jsonb` (available rows per lane, each capped); the overview adds `lanes`, `delayedCapped`, `fairSlots`, `sampleAgeMillis`, `sampleIntervalMillis`, `readyCountCap` and `?tenant=`. | Requested for the dashboard's per-tenant priority view and staleness hint. One sample still costs at most `cap` index entries per lane and direction. |
+| 6 | Weights | `DELETE /scheduling/tenants/{tenant}` is idempotent (`204` also without a row). | "Back to weight 1" holds either way. |
+| 7 | Triggers | A webhook mapping named `tenant` or `priority` is refused on create and update; triggers stored before keep firing (their mapped values only ever were params). | Test 14 asks for the refusal; refusing at firing time would turn an old trigger into failed firings. |
+| 8 | Bench | `scripts/bench/compare.sh` is not changed in this step. `gate.sh` writes the new kinds (`tps85`, `tps80`, `pp3`, `max:L`, `min:L`, `band:LO:HI`) to the TSV and evaluates the absolute ones itself in the report ("Absolute gates"); `compare.sh` prints the relative new kinds without a verdict until it learns them. | `compare.sh` is maintained separately. |
+| 9 | Bench | The large-backlog and fairness cases insert their runs with SQL (one workflow registered with one task, then the run and its rows), without the scheduling columns, so the V15 insert triggers give them their tenant. | No API request carries 100,000 or 20,000 tasks within the definition limits; the same SQL runs on the baseline. |
+| 10 | Tests | Test 11 (herding) asserts at least 3 tenants per round for each of four worker-id sets and a mean of at least 4.5, not 5 for one set. | The tie hash spreads like independent draws (8 over 8 tenants: about 5.3 distinct on average); one fixed set of ids can land on 4. A tenant-key tie-break gives 1. |
+| 11 | Tests | Test 8 is the mixed exactly-once test (8 workers, half `fifo`, 10 tenants, weights changed every 3 ms, `pg_stat_database.deadlocks` unchanged); cancels, requeues and `pg_locks` sampling are covered by the existing `CompletionLockingIT`, which runs with the fair policy now (the default of `ClaimLoop.Settings`). Test 16 is covered by the history suites running under the fair policy plus the `RUN_CREATED.scheduling` check; test 20 (HA) by the existing failover suites, the claim needing no leader. Test 22 (web) belongs to the dashboard step. | Scope of this step; every existing worker test now runs the fair claim. |
+| 12 | Metrics | A fallback claim is timed as its own observation of `flowyard_claim_duration_seconds`. | The histogram times one statement per observation, as before. |
