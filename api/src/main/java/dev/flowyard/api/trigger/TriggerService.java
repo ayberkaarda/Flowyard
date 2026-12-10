@@ -74,7 +74,9 @@ public class TriggerService {
      * back to the definition's {@code scheduling} block).
      */
     public record TriggerInput(String name, String kind, Boolean enabled, String description, WorkflowInput workflow,
-            JsonNode params, CronInput cron, WebhookInput webhook, String tenant, Integer priority) {
+            JsonNode params, CronInput cron, WebhookInput webhook, String tenant,
+            @com.fasterxml.jackson.databind.annotation.JsonDeserialize(using = dev.flowyard.api.web.StrictInteger.class)
+            Integer priority) {
 
         public TriggerInput(String name, String kind, Boolean enabled, String description, WorkflowInput workflow,
                 JsonNode params, CronInput cron, WebhookInput webhook) {

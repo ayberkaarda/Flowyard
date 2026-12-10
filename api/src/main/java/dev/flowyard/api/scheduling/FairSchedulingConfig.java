@@ -7,4 +7,10 @@ import org.springframework.context.annotation.Configuration;
 @Configuration(proxyBeanMethods = false)
 @EnableConfigurationProperties(SchedulingProperties.class)
 class FairSchedulingConfig {
+
+    /** Registered on the application's mapper by Spring Boot (every {@code Module} bean is). */
+    @org.springframework.context.annotation.Bean
+    com.fasterxml.jackson.databind.Module schedulingJsonModule() {
+        return SchedulingJson.module();
+    }
 }

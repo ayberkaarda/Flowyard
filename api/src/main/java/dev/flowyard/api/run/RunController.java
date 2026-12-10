@@ -33,7 +33,9 @@ class RunController {
      * Optional body of {@code POST /workflows/{name}/runs}. {@code tenant} and {@code priority} override the
      * definition's {@code scheduling} block for this run (ADR 0010).
      */
-    record CreateRunRequest(JsonNode params, Integer version, String tenant, Integer priority) {
+    record CreateRunRequest(JsonNode params, Integer version, String tenant,
+            @com.fasterxml.jackson.databind.annotation.JsonDeserialize(using = dev.flowyard.api.web.StrictInteger.class)
+            Integer priority) {
     }
 
 
@@ -213,7 +215,7 @@ class RunController {
             throw new BadRequestException("tenant must be a string");
         }
         JsonNode priorityNode = tree.get("priority");
-        if (priorityNode != null && !priorityNode.isNull() && !priorityNode.canConvertToExactIntegral()) {
+        if (priorityNode != null && !priorityNode.isNull() && !priorityNode.isIntegralNumber()) {
             throw new BadRequestException("priority must be an integer between 0 and 9");
         }
         String tenant = tenantNode == null || tenantNode.isNull() ? null : tenantNode.textValue();
