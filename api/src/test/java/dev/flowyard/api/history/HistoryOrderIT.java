@@ -268,8 +268,8 @@ class HistoryOrderIT {
                 sequencer.pass(() -> true);
             }
             db.settle();
-            List<String> order = db.jdbc.queryForList("SELECT tx || ':' || task_key || ':' || (data ->> 'state') "
-                    + "FROM run_history WHERE run_id = ? ORDER BY seq", String.class, run);
+            List<String> order = db.jdbc.queryForList("SELECT tx || ':' || task_key || ':' || (flowyard_history_entry_data(h) ->> 'state') "
+                    + "FROM run_history h WHERE run_id = ? ORDER BY seq", String.class, run);
             assertThat(order).containsExactly("1:b:READY", "2:a:READY", "2:b:RUNNING");
         }
     }
@@ -360,7 +360,8 @@ class HistoryOrderIT {
         db.settle();
         for (UUID run : runs) {
             List<Map<String, Object>> stored = db.jdbc.queryForList("SELECT seq, tx, tx_end, inbox_id, task_id, "
-                    + "data ->> 'state' AS state, data ->> 'previousState' AS previous FROM run_history "
+                    + "flowyard_history_entry_data(h) ->> 'state' AS state, "
+                    + "flowyard_history_entry_data(h) ->> 'previousState' AS previous FROM run_history h "
                     + "WHERE run_id = ? ORDER BY seq", run);
             List<Map<String, Object>> copy = db.jdbc.queryForList("SELECT xid::text AS xid, id FROM inbox_copy "
                     + "WHERE run_id = ?", run);

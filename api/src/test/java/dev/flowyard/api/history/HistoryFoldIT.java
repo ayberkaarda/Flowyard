@@ -102,8 +102,8 @@ class HistoryFoldIT {
     }
 
     private List<Entry> entries(UUID run) {
-        return db.jdbc.query("SELECT seq, tx, tx_end, kind, task_id, task_key, cause, data::text FROM run_history "
-                + "WHERE run_id = ? ORDER BY seq", (rs, i) -> {
+        return db.jdbc.query("SELECT seq, tx, tx_end, kind, task_id, task_key, cause, "
+                + "flowyard_history_entry_data(h)::text FROM run_history h WHERE run_id = ? ORDER BY seq", (rs, i) -> {
                     try {
                         return new Entry(rs.getLong(1), rs.getLong(2), rs.getBoolean(3), rs.getString(4),
                                 (UUID) rs.getObject(5), rs.getString(6), rs.getString(7),

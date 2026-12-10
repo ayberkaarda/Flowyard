@@ -74,7 +74,8 @@ public class HistoryService {
                    m.dropped_count, flowyard_iso(m.pruned_at) AS pruned_at,
                    (SELECT coalesce(json_agg(json_build_object(
                                'seq', h.seq, 'tx', h.tx, 'txEnd', h.tx_end, 'kind', h.kind, 'ts', flowyard_iso(h.ts),
-                               'cause', h.cause, 'taskId', h.task_id, 'taskKey', h.task_key, 'data', h.data)
+                               'cause', h.cause, 'taskId', h.task_id, 'taskKey', h.task_key,
+                               'data', flowyard_history_entry_data(h))
                            ORDER BY h.seq), '[]')::text
                     FROM run_history h
                     WHERE h.run_id = r.id AND h.seq > greatest(:afterSeq, m.first_seq - 1)
@@ -177,8 +178,9 @@ public class HistoryService {
                 throw new BadRequestException("tx must be between 1 and " + summary.lastTx());
             }
             streaming.query("""
-                            SELECT seq, tx, tx_end, kind, task_id, task_key, flowyard_iso(ts) AS ts, data::text AS data
-                            FROM run_history WHERE run_id = ? AND tx <= ? ORDER BY seq""",
+                            SELECT seq, tx, tx_end, kind, task_id, task_key, flowyard_iso(ts) AS ts,
+                                   flowyard_history_entry_data(h)::text AS data
+                            FROM run_history h WHERE run_id = ? AND tx <= ? ORDER BY seq""",
                     rs -> {
                         long seq = rs.getLong("seq");
                         if (seq != last[0] + 1) {

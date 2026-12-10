@@ -83,7 +83,8 @@ final class HistoryUnits {
     /**
      * Moves pending transactions with {@code last_id <= settled_id}, lowest first, whole, until {@code K} entries are
      * reached (at least one transaction). A transaction whose last entry would exceed the run's cap, and every later
-     * one, is deleted without being inserted.
+     * one, is deleted without being inserted. {@code TASK_STATE} keeps its typed columns; readers build its data
+     * object ({@code flowyard_history_entry_data}).
      */
     static final String MOVE = """
             WITH p AS (SELECT last_id, xid, entries, sum(entries) OVER (ORDER BY last_id) AS upto
@@ -96,12 +97,19 @@ final class HistoryUnits {
                      WHERE d.run_id = :runId AND d.last_id = ANY (ARRAY(SELECT last_id FROM picked))),
             moved AS (DELETE FROM run_history_inbox i
                       WHERE i.run_id = :runId AND i.xid = ANY (ARRAY(SELECT xid FROM picked))
-                      RETURNING i.xid, i.id, i.kind, i.task_id, i.task_key, i.cause, i.ts,
-                                flowyard_history_entry_data(i) AS data),
-            ins AS (INSERT INTO run_history (run_id, seq, tx, tx_end, inbox_id, kind, task_id, task_key, cause, ts, data)
+                      RETURNING i.xid, i.id, i.kind, i.task_id, i.task_key, i.cause, i.ts, i.data, i.t_state,
+                                i.t_previous_state, i.t_attempt, i.t_worker_id, i.t_error, i.t_error_truncated,
+                                i.t_lease_until, i.t_available_at, i.t_ended_attempt, i.t_ended_worker_id,
+                                i.t_ended_outcome, i.t_ended_failure),
+            ins AS (INSERT INTO run_history (run_id, seq, tx, tx_end, inbox_id, kind, task_id, task_key, cause, ts, data,
+                                             t_state, t_previous_state, t_attempt, t_worker_id, t_error,
+                                             t_error_truncated, t_lease_until, t_available_at, t_ended_attempt,
+                                             t_ended_worker_id, t_ended_outcome, t_ended_failure)
                     SELECT :runId, :nextSeq + p.before + row_number() OVER (PARTITION BY m.xid ORDER BY m.id) - 1,
                            :nextTx + p.g - 1, m.id = p.last_id, m.id, m.kind, m.task_id, m.task_key, m.cause, m.ts,
-                           m.data
+                           m.data, m.t_state, m.t_previous_state, m.t_attempt, m.t_worker_id, m.t_error,
+                           m.t_error_truncated, m.t_lease_until, m.t_available_at, m.t_ended_attempt,
+                           m.t_ended_worker_id, m.t_ended_outcome, m.t_ended_failure
                     FROM moved m JOIN picked p ON p.xid = m.xid WHERE p.keep
                     RETURNING seq, tx, kind, extract(epoch FROM sequenced_at - ts) AS lag)
             SELECT (SELECT count(*) FROM moved) AS moved, (SELECT count(*) FROM ins) AS inserted,

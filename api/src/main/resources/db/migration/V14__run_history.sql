@@ -67,9 +67,24 @@ CREATE TABLE run_history (
     task_key     text,
     cause        text,
     ts           timestamptz NOT NULL,
-    data         jsonb       NOT NULL,
+    data         jsonb,                                   -- null for TASK_STATE: stored in the columns below
     sequenced_at timestamptz NOT NULL DEFAULT clock_timestamp(),
-    CONSTRAINT pk_run_history PRIMARY KEY (run_id, seq)
+    -- TASK_STATE as the inbox stores it, copied unchanged by the move; readers build the documented data object with
+    -- flowyard_history_entry_data (a jsonb object per entry would double the WAL the move writes)
+    t_state           text,
+    t_previous_state  text,
+    t_attempt         int,
+    t_worker_id       text,
+    t_error           text,
+    t_error_truncated boolean,
+    t_lease_until     timestamptz,
+    t_available_at    timestamptz,
+    t_ended_attempt   int,
+    t_ended_worker_id text,
+    t_ended_outcome   text,
+    t_ended_failure   text,
+    CONSTRAINT pk_run_history PRIMARY KEY (run_id, seq),
+    CONSTRAINT ck_run_history_data CHECK (data IS NOT NULL OR (kind = 'TASK_STATE' AND t_state IS NOT NULL))
 );
 
 -- One row per run that records history. Inserted by RunCreator in the creation transaction; afterwards changed only
@@ -302,9 +317,9 @@ CREATE TRIGGER task_instance_history_children
     FOR EACH STATEMENT
 EXECUTE FUNCTION flowyard_history_children();
 
--- The data object of an inbox entry: its stored jsonb, or for TASK_STATE the object built from the typed columns
--- (ADR 0009, "Entries"). Used by the sequencer when it moves entries into run_history.
-CREATE FUNCTION flowyard_history_entry_data(i run_history_inbox) RETURNS jsonb
+-- The data object of a history entry: its stored jsonb, or for TASK_STATE the object built from the typed columns
+-- (ADR 0009, "Entries"). Used by every reader of run_history, so the API shows the documented object.
+CREATE FUNCTION flowyard_history_entry_data(i run_history) RETURNS jsonb
     LANGUAGE sql STABLE PARALLEL SAFE
 AS $$
 SELECT coalesce(i.data, jsonb_build_object(

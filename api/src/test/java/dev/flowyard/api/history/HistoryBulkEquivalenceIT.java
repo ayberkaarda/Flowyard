@@ -52,7 +52,7 @@ class HistoryBulkEquivalenceIT {
             // The entries of one bulk statement (the promotion of the 400 children) are in ascending task id.
             List<String> promoted = statement.jdbc.queryForList("""
                     SELECT h.task_id::text FROM run_history h JOIN task_instance t ON t.id = h.task_id
-                    WHERE t.task_key LIKE 'c%' AND h.data ->> 'previousState' = 'PENDING' ORDER BY h.seq""",
+                    WHERE t.task_key LIKE 'c%' AND flowyard_history_entry_data(h) ->> 'previousState' = 'PENDING' ORDER BY h.seq""",
                     String.class);
             assertThat(promoted).hasSize(400);
             assertThat(promoted).isSorted();   // uuid order is the unsigned byte order: the order of the text
@@ -106,8 +106,8 @@ class HistoryBulkEquivalenceIT {
         Map<String, List<List<String>>> out = new TreeMap<>();
         for (Map.Entry<String, UUID> e : runs.entrySet()) {
             Map<Long, List<String>> byTx = new TreeMap<>();
-            for (Map<String, Object> r : db.jdbc.queryForList("SELECT tx, kind, task_key, cause, data::text AS data "
-                    + "FROM run_history WHERE run_id = ? ORDER BY seq", e.getValue())) {
+            for (Map<String, Object> r : db.jdbc.queryForList("SELECT tx, kind, task_key, cause, "
+                    + "flowyard_history_entry_data(h)::text AS data FROM run_history h WHERE run_id = ? ORDER BY seq", e.getValue())) {
                 byTx.computeIfAbsent((Long) r.get("tx"), k -> new ArrayList<>()).add(normalize(r));
             }
             out.put(e.getKey(), byTx.values().stream().map(l -> l.stream().sorted().toList()).toList());
