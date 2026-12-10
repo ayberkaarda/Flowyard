@@ -22,7 +22,7 @@ test('a running run is cancelled from its page and every unfinished stop shows C
   await signInAndOpen(page, `/workflows/${name}`);
   await page.getByRole('button', { name: 'Start a run' }).click();
   await expect(page).toHaveURL(/\/runs\/[0-9a-f-]{36}/);
-  await expect(page.getByText('Live', { exact: true })).toBeVisible();
+  await expect(page.getByRole('banner').getByText('Live', { exact: true })).toBeVisible();
   await expect(page.locator('[data-task-key="long-sleep"]')).toHaveAttribute('data-state', 'RUNNING', { timeout: 30_000 });
 
   // Asking first: nothing happens until the operator confirms.
