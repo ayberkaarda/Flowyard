@@ -61,6 +61,9 @@ export interface Trigger {
   /** version null: the latest version at fire time. */
   workflow: { name: string; version: number | null };
   params: Record<string, unknown>;
+  /** Overrides for every run the trigger starts (ADR 0010); null: the definition's. */
+  tenant: string | null;
+  priority: number | null;
   cron: CronSpec | null;
   webhook: WebhookSpec | null;
   lastFiring: Firing | null;
@@ -101,6 +104,9 @@ export interface TriggerInput {
   description: string | null;
   workflow: { name: string; version: number | null };
   params: Record<string, unknown>;
+  /** Null: the definition's (or the default) applies. */
+  tenant: string | null;
+  priority: number | null;
   cron?: CronInput;
   webhook?: WebhookInput;
 }
@@ -221,6 +227,11 @@ export function toTrigger(raw: unknown): Trigger {
     description: strOrNull(o.description),
     workflow: { name: str(wf.name), version: int(wf.version) },
     params: obj(o.params),
+    tenant: strOrNull(o.tenant),
+    priority: (() => {
+      const p = int(o.priority);
+      return p !== null && p >= 0 && p <= 9 ? p : null;
+    })(),
     cron: kind === 'CRON' ? toCron(o.cron) : null,
     webhook: kind === 'WEBHOOK' ? toWebhook(o.webhook ?? {}, id) : null,
     lastFiring: o.lastFiring ? toFiring(o.lastFiring, id) : null,

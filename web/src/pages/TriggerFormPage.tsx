@@ -2,7 +2,7 @@ import { useQueryClient } from '@tanstack/react-query';
 import { useEffect, useId, useMemo, useState, type ReactNode } from 'react';
 import { Link, useNavigate, useParams } from 'react-router';
 import { ApiError } from '../api/client';
-import { useWorkflow, useWorkflows } from '../api/queries';
+import { useWorkflow, useWorkflows, useWorkflowVersion } from '../api/queries';
 import { triggerKeys, useCreateTrigger, useCronPreview, useTrigger, useTriggers, useUpdateTrigger, useWebhooksLearnedOff } from '../api/triggerQueries';
 import type { MissedRunPolicy, Trigger } from '../api/triggers';
 import { ErrorCard } from '../components/ErrorCard';
@@ -11,6 +11,9 @@ import { useToast } from '../components/toastContext';
 import { Skeleton } from '../components/ui';
 import { cronInWords } from '../features/triggers/cronWords';
 import { MAX_MAPPINGS, POLICY_TEXT, checkForm, emptyForm, errorsFromApi, formFromTrigger, schedulingChanges, type Field, type FieldErrors, type FormState } from '../features/triggers/form';
+import { effectiveScheduling, priorityOf, workflowScheduling } from '../features/scheduling/resolve';
+import { DefaultsHint, PrioritySelect, TenantInput } from '../features/scheduling/SchedulingFields';
+import { WithinTenantNote } from '../features/scheduling/TenantBadge';
 import { NavigationGuard } from '../features/triggers/NavigationGuard';
 import { SecretDialog } from '../features/triggers/SecretDialog';
 import { browserZone, intervalWords, needsSeconds, relative, timeZoneOptions, zoneDay, zoneHasClockChanges, zoneTime } from '../features/triggers/time';
@@ -189,6 +192,9 @@ function TriggerForm({ original, initial }: { original?: Trigger; initial: FormS
     workflow: useId(),
     version: useId(),
     params: useId(),
+    tenant: useId(),
+    priority: useId(),
+    schedulingHint: useId(),
     expression: useId(),
     timezone: useId(),
     catchUpLimit: useId(),
@@ -204,6 +210,11 @@ function TriggerForm({ original, initial }: { original?: Trigger; initial: FormS
 
   const versions = workflow.data?.versions.map((v) => v.version).sort((a, b) => b - a) ?? [];
   const latest = workflow.data?.latest.version;
+  // The definition the trigger would run decides what an empty tenant or priority means.
+  const pinned = useWorkflowVersion(state.workflow || null, state.version === '' ? null : Number(state.version));
+  const definition = state.version === '' ? workflow.data?.latest.definition : pinned.data?.definition;
+  const schedulingDefaults = workflowScheduling(definition, state.workflow || 'the workflow');
+  const applied = effectiveScheduling(state.tenant, state.priority, schedulingDefaults);
 
   const submit = () => {
     setGeneral(null);
@@ -371,6 +382,48 @@ function TriggerForm({ original, initial }: { original?: Trigger; initial: FormS
               }}
             />
           </FieldShell>
+
+          <section className="tg-sched" aria-labelledby={ids.schedulingHint}>
+            <div className="tg-sched__head">
+              <span className="field__label" id={ids.schedulingHint}>
+                Scheduling
+              </span>
+              <span className="faint">optional, for every run this trigger starts</span>
+            </div>
+            <div className="sched-fields">
+              <FieldShell label="Tenant" htmlFor={ids.tenant} error={errors.tenant}>
+                <TenantInput
+                  id={ids.tenant}
+                  value={state.tenant}
+                  placeholder={schedulingDefaults.tenant}
+                  error={errors.tenant}
+                  onChange={(v) => {
+                    set('tenant', v);
+                  }}
+                />
+              </FieldShell>
+              <FieldShell label="Priority" htmlFor={ids.priority} error={errors.priority}>
+                <PrioritySelect
+                  id={ids.priority}
+                  value={state.priority}
+                  fallback={schedulingDefaults.priority}
+                  fallbackLabel="Workflow's ({p})"
+                  onChange={(v) => {
+                    set('priority', v);
+                  }}
+                />
+              </FieldShell>
+            </div>
+            <span className="field__hint sched-fields__hint">
+              <DefaultsHint defaults={schedulingDefaults} subject="Empty fields use" />
+              {state.kind === 'WEBHOOK' ? " A webhook payload can't set either, and mappings can't target them." : ''}
+            </span>
+            <WithinTenantNote tenant={applied.tenant} priority={priorityOf(state.priority)}>
+              {state.kind === 'CRON'
+                ? 'A missed-run catch-up lands in this tenant and is shared fairly with the rest.'
+                : 'Other tenants share the workers by weight, whatever their priority.'}
+            </WithinTenantNote>
+          </section>
 
           <hr className="tg-rule" />
 

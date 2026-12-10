@@ -7,7 +7,7 @@ import { createDispatcher } from '../../events/dispatch';
 import { EVENT_NAMES, parseEvent, type TriggerFired } from '../../events/eventTypes';
 import { arrivedRecently } from './arrivals';
 import { cronInWords } from './cronWords';
-import { checkForm, emptyForm, errorsFromApi, formFromTrigger, schedulingChanges } from './form';
+import { checkForm, emptyForm, errorsFromApi, fieldOf, formFromTrigger, schedulingChanges } from './form';
 import { liveFiringsFor, mergeLive, rememberLiveFiring } from './liveFirings';
 import { intervalWords, localNote, needsSeconds, relative, untilClock, zoneDay, zoneDayTime, zoneHasClockChanges, zoneTime } from './time';
 import { applyFired, flattenFirings, prependFiring, webhooksAvailability, type FiringPages } from './triggerView';
@@ -272,8 +272,21 @@ describe('the trigger form', () => {
       description: null,
       workflow: { name: 'report', version: null },
       params: { region: 'eu' },
+      tenant: null,
+      priority: null,
       cron: { expression: '30 2 * * *', timezone: 'Europe/Berlin', missedRunPolicy: 'RUN_ONCE', catchUpLimit: 10 },
     });
+  });
+
+  it('sends a tenant and priority override, or null for the definition\'s, and checks them first', () => {
+    const base = { ...emptyForm('UTC', 'report'), name: 'daily-report', expression: '0 2 * * *' };
+    expect(checkForm({ ...base, tenant: ' reporting ', priority: '9' }).input).toMatchObject({ tenant: 'reporting', priority: 9 });
+    expect(checkForm({ ...base, tenant: '', priority: '' }).input).toMatchObject({ tenant: null, priority: null });
+    expect(checkForm({ ...base, tenant: '-bad' }).errors.tenant).toMatch(/Letters, digits/);
+    expect(checkForm({ ...base, priority: '12' }).errors.priority).toMatch(/0 to 9/);
+    expect(fieldOf('tenant: must match [A-Za-z0-9]')).toBe('tenant');
+    expect(fieldOf('priority: must be between 0 and 9')).toBe('priority');
+    expect(fieldOf('a webhook mapping must not target tenant')).toBe('mappings');
   });
 
   it('turns a webhook form into the contract input', () => {
