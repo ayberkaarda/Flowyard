@@ -423,7 +423,9 @@ public class TriggerFiring {
                     throw new BadRequestException("params too large");
                 }
                 return runs.create(row.workflowName(), row.workflowVersion(), params,
-                        RunCreator.Origin.trigger(row.id(), source));
+                        RunCreator.Origin.trigger(row.id(), source),
+                        row.tenant() == null && row.priority() == null ? null
+                                : new dev.flowyard.common.workflow.Scheduling(row.tenant(), row.priority()));
             });
             return new Created(runId, null);
         } catch (BadRequestException | NotFoundException | InvalidWorkflowException e) {

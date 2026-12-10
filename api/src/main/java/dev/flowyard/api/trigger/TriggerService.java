@@ -2,6 +2,7 @@ package dev.flowyard.api.trigger;
 
 import com.fasterxml.jackson.core.JsonPointer;
 import com.fasterxml.jackson.databind.JsonNode;
+import dev.flowyard.common.workflow.Scheduling;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import dev.flowyard.api.trigger.SecretBox.Sealed;
 import dev.flowyard.api.trigger.TriggerRepository.FiringRow;
@@ -49,6 +50,8 @@ public class TriggerService {
     static final Pattern NAME = Pattern.compile("^[a-z0-9][a-z0-9._-]{0,62}$");
     static final Pattern PARAM = Pattern.compile("^[A-Za-z_][A-Za-z0-9_]{0,63}$");
     static final int MAX_MAPPINGS = 50;
+    /** Mapping names refused (ADR 0010): an outside caller does not choose its share of the pool. */
+    static final java.util.Set<String> RESERVED_MAPPINGS = java.util.Set.of("tenant", "priority");
     static final int MAX_POINTER = 500;
     static final int UPCOMING = 5;
     static final DateTimeFormatter ISO = DateTimeFormatter.ofPattern("uuuu-MM-dd'T'HH:mm:ss.SSS'Z'")
@@ -66,8 +69,17 @@ public class TriggerService {
     public record WebhookInput(JsonNode bodyParam, JsonNode mappings, Integer rateLimitPerMinute) {
     }
 
+    /**
+     * {@code tenant} and {@code priority}: optional overrides for every run the trigger starts (ADR 0010; null falls
+     * back to the definition's {@code scheduling} block).
+     */
     public record TriggerInput(String name, String kind, Boolean enabled, String description, WorkflowInput workflow,
-            JsonNode params, CronInput cron, WebhookInput webhook) {
+            JsonNode params, CronInput cron, WebhookInput webhook, String tenant, Integer priority) {
+
+        public TriggerInput(String name, String kind, Boolean enabled, String description, WorkflowInput workflow,
+                JsonNode params, CronInput cron, WebhookInput webhook) {
+            this(name, kind, enabled, description, workflow, params, cron, webhook, null, null);
+        }
     }
 
     public record PreviewInput(String expression, String timezone, Integer count) {
@@ -79,7 +91,7 @@ public class TriggerService {
     /** A validated input. */
     private record Valid(String name, String kind, boolean enabled, String description, String workflowName,
             Integer workflowVersion, String paramsJson, CronSchedule schedule, String policy, Integer catchUpLimit,
-            String bodyParam, String mappingsJson, Integer rateLimit) {
+            String bodyParam, String mappingsJson, Integer rateLimit, String tenant, Integer priority) {
     }
 
     /** A created trigger and, for a webhook, its secret (shown once). */
@@ -198,11 +210,11 @@ public class TriggerService {
                                 INSERT INTO trigger_def (id, name, kind, workflow_name, workflow_version, params, enabled,
                                     description, cron_expression, timezone, missed_run_policy, catch_up_limit,
                                     next_fire_at, secret_enc, secret_key_id, secret_hint, secret_revision,
-                                    secret_rotated_at, body_param, mappings, rate_limit_per_minute)
+                                    secret_rotated_at, body_param, mappings, rate_limit_per_minute, tenant, priority)
                                 VALUES (:id, :name, :kind, :workflowName, :workflowVersion, CAST(:params AS jsonb),
                                     :enabled, :description, :cron, :timezone, :policy, :catchUpLimit, :next, :secretEnc,
                                     :secretKeyId, :secretHint, :revision, NULL, :bodyParam, CAST(:mappings AS jsonb),
-                                    :rateLimit)""")
+                                    :rateLimit, :tenant, CAST(:priority AS smallint))""")
                         .param("id", id).param("name", v.name()).param("kind", v.kind())
                         .param("workflowName", v.workflowName()).param("workflowVersion", v.workflowVersion())
                         .param("params", v.paramsJson()).param("enabled", v.enabled())
@@ -217,6 +229,7 @@ public class TriggerService {
                         .param("revision", secret == null ? 0 : 1)
                         .param("bodyParam", v.bodyParam()).param("mappings", v.mappingsJson())
                         .param("rateLimit", v.rateLimit())
+                        .param("tenant", v.tenant()).param("priority", v.priority())
                         .update();
                 return null;
             });
@@ -248,6 +261,8 @@ public class TriggerService {
                         || !row.workflowName().equals(v.workflowName())
                         || !Objects.equals(row.workflowVersion(), v.workflowVersion())
                         || !json.tree(row.params()).equals(json.tree(v.paramsJson()))
+                        || !Objects.equals(row.tenant(), v.tenant())
+                        || !Objects.equals(row.priority(), v.priority())
                         || row.enabled() != v.enabled()
                         || !Objects.equals(row.nextFireAt(), next)
                         || (row.isCron() && (!row.cronExpression().equals(v.schedule().expression())
@@ -266,7 +281,8 @@ public class TriggerService {
                                     params = CAST(:params AS jsonb), enabled = :enabled, cron_expression = :cron,
                                     timezone = :timezone, missed_run_policy = :policy, catch_up_limit = :catchUpLimit,
                                     next_fire_at = :next, body_param = :bodyParam, mappings = CAST(:mappings AS jsonb),
-                                    rate_limit_per_minute = :rateLimit, updated_at = clock_timestamp()
+                                    rate_limit_per_minute = :rateLimit, tenant = :tenant,
+                                    priority = CAST(:priority AS smallint), updated_at = clock_timestamp()
                                 WHERE id = :id""")
                         .param("id", id).param("name", v.name()).param("description", v.description())
                         .param("workflowName", v.workflowName()).param("workflowVersion", v.workflowVersion())
@@ -276,6 +292,7 @@ public class TriggerService {
                         .param("policy", v.policy()).param("catchUpLimit", v.catchUpLimit())
                         .param("next", next).param("bodyParam", v.bodyParam()).param("mappings", v.mappingsJson())
                         .param("rateLimit", v.rateLimit())
+                        .param("tenant", v.tenant()).param("priority", v.priority())
                         .update();
             });
         } catch (DuplicateKeyException e) {
@@ -491,6 +508,12 @@ public class TriggerService {
                     : "workflow.version: workflow '" + in.workflow().name() + "' has no version " + version);
         }
         String paramsJson = paramsJson(in.params());
+        if (in.tenant() != null && !Scheduling.validTenant(in.tenant())) {
+            throw new BadRequestException("tenant: must match " + Scheduling.TENANT_PATTERN.pattern());
+        }
+        if (in.priority() != null && !Scheduling.validPriority(in.priority())) {
+            throw new BadRequestException("priority: must be between 0 and 9");
+        }
         boolean enabled = in.enabled() == null || in.enabled();
         if (in.kind().equals("CRON")) {
             if (in.webhook() != null) {
@@ -510,7 +533,7 @@ public class TriggerService {
                 throw new BadRequestException("cron.catchUpLimit: must be between 1 and 100");
             }
             return new Valid(in.name(), in.kind(), enabled, in.description(), in.workflow().name(), version,
-                    paramsJson, schedule, policy, limit, null, "{}", null);
+                    paramsJson, schedule, policy, limit, null, "{}", null, in.tenant(), in.priority());
         }
         if (in.cron() != null) {
             throw new BadRequestException("cron: must be absent for a WEBHOOK trigger");
@@ -536,7 +559,7 @@ public class TriggerService {
             throw new BadRequestException("webhook.rateLimitPerMinute: must be between 1 and 600");
         }
         return new Valid(in.name(), in.kind(), enabled, in.description(), in.workflow().name(), version, paramsJson,
-                null, null, null, bodyParam, mappings, rate);
+                null, null, null, bodyParam, mappings, rate, in.tenant(), in.priority());
     }
 
     private String paramsJson(JsonNode params) {
@@ -573,6 +596,10 @@ public class TriggerService {
         for (Iterator<Map.Entry<String, JsonNode>> it = mappings.fields(); it.hasNext(); ) {
             Map.Entry<String, JsonNode> entry = it.next();
             String field = "webhook.mappings." + entry.getKey();
+            if (RESERVED_MAPPINGS.contains(entry.getKey())) {
+                throw new BadRequestException("webhook.mappings: '" + entry.getKey() + "' cannot be mapped: a webhook "
+                        + "caller does not choose the run's tenant or priority; set them on the trigger");
+            }
             if (!PARAM.matcher(entry.getKey()).matches()) {
                 throw new BadRequestException("webhook.mappings: param name '"
                         + (entry.getKey().length() > 64 ? entry.getKey().substring(0, 64) + "..." : entry.getKey())
@@ -607,6 +634,8 @@ public class TriggerService {
         workflow.put("version", row.workflowVersion());
         view.put("workflow", workflow);
         view.put("params", json.tree(row.params()));
+        view.put("tenant", row.tenant());
+        view.put("priority", row.priority());
         CronSchedule schedule = null;
         if (row.isCron()) {
             schedule = schedules.get(row.cronExpression(), row.timezone());
