@@ -72,14 +72,15 @@ public class SchedulingService {
         if (tenantFilter != null) {
             checkTenant(tenantFilter);
         }
-        List<SampleRow> rows = repository.latest();
+        SchedulingRepository.Sample sample = repository.latest();
+        List<SampleRow> rows = sample.rows();
         Map<String, TenantRow> current = new HashMap<>();
         repository.tenants().forEach(t -> current.put(t.tenant(), t));
         int cap = properties.readyCountCap();
         int runningTotal = rows.stream().mapToInt(SampleRow::running).sum();
         Map<String, Double> fair = fairSlots(rows, current, runningTotal);
         List<TenantView> views = new ArrayList<>();
-        OffsetDateTime sampledAt = rows.isEmpty() ? null : rows.get(0).ts();
+        OffsetDateTime sampledAt = sample.ts();
         for (SampleRow row : rows) {
             if (tenantFilter != null && !tenantFilter.equals(row.tenant())) {
                 continue;
@@ -171,6 +172,9 @@ public class SchedulingService {
                 ts = row.ts();
                 tenants = new ArrayList<>();
                 running = 0;
+            }
+            if (SchedulingRepository.PASS_MARKER.equals(row.tenant())) {
+                continue; // an idle pass is a point without tenants
             }
             tenants.add(new SeriesTenant(row.tenant(), row.weight(), row.running(), row.available(), row.delayed(),
                     row.oldestWaitMs()));

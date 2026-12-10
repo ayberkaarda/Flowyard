@@ -36,6 +36,8 @@ public class SchedulingSampler implements LeaderTask {
     private final MultiGauge tasks;
     private final MultiGauge oldestWait;
     private final MultiGauge weights;
+    /** Set while this replica leads (between termStarted and termEnded). */
+    private boolean leading;
 
     public SchedulingSampler(SchedulingRepository repository, SchedulingProperties properties,
             MeterRegistry registry) {
@@ -68,14 +70,16 @@ public class SchedulingSampler implements LeaderTask {
         if (!proceed.getAsBoolean()) {
             return;
         }
-        repository.sample(properties.readyCountCap());
-        if (!proceed.getAsBoolean()) {
-            return;
-        }
-        repository.prune(properties.sampleRetention().toMillis());
+        List<SampleRow> sampled = repository.sample(properties.readyCountCap());
+        export(sampled);
         if (proceed.getAsBoolean()) {
-            export(repository.latest());
+            repository.prune(properties.sampleRetention().toMillis());
         }
+    }
+
+    @Override
+    public synchronized void termStarted(Term term) {
+        leading = true;
     }
 
     @Override
@@ -83,15 +87,22 @@ public class SchedulingSampler implements LeaderTask {
         clear();
     }
 
-    /** Removes every per-tenant series (a standby exports none). */
+    /** Removes every per-tenant series (a standby exports none) and exports nothing until the next term. */
     synchronized void clear() {
+        leading = false;
         tasks.register(List.of(), true);
         oldestWait.register(List.of(), true);
         weights.register(List.of(), true);
     }
 
-    /** Sets the gauges from one sample: the busiest tenants by name, the rest under {@value #OTHER}. */
+    /**
+     * Sets the gauges from the sample this pass wrote (none: no series): the busiest tenants by name, the rest under
+     * {@value #OTHER}. Nothing while this replica does not lead (checked under the lock {@link #clear} takes).
+     */
     synchronized void export(List<SampleRow> sample) {
+        if (!leading) {
+            return;
+        }
         List<SampleRow> sorted = new ArrayList<>(sample);
         sorted.sort(Comparator.comparingLong((SampleRow r) -> -(long) (r.running() + r.available()))
                 .thenComparing(SampleRow::tenant));

@@ -22,7 +22,7 @@ public class SchedulingRepository {
 
     /**
      * One sample: a row per tenant with a lane or a running task. The lanes come from a skip scan of
-     * {@code ix_task_instance_ready_fair}; each lane's available and delayed counts stop at {@code :cap} (a
+     * {@code ix_task_instance_ready_fair}, plus the pass marker row; each lane's available and delayed counts stop at {@code :cap} (a
      * {@code LIMIT} inside the count) and so do the tenant's sums, so a sample costs at most {@code cap} index entries
      * per lane and direction, whatever the backlog. The running counts read the RUNNING rows once. Parameters:
      * {@code cap}.
@@ -75,7 +75,21 @@ public class SchedulingRepository {
             FROM all_tenants a
             LEFT JOIN per_tenant p ON p.tenant = a.tenant
             LEFT JOIN running r ON r.tenant = a.tenant
-            LEFT JOIN scheduling_tenant w ON w.tenant = a.tenant""";
+            LEFT JOIN scheduling_tenant w ON w.tenant = a.tenant
+            UNION ALL
+            SELECT now(), '', 0, 0, 0, 0, NULL, '{}'::jsonb
+            RETURNING ts, tenant, weight, running, available, delayed, oldest_wait_ms,
+                      available_by_priority::text AS available_by_priority""";
+
+    /**
+     * Tenant of the row every pass writes besides one row per tenant ({@value}): the pass happened, so an idle system
+     * reads as a recent sample with no tenant rather than as the last busy one.
+     */
+    public static final String PASS_MARKER = "";
+
+    /** One sample: its time ({@code null} when there is none) and its tenant rows (without the pass marker). */
+    public record Sample(OffsetDateTime ts, List<SampleRow> rows) {
+    }
 
     static final String PRUNE =
             "DELETE FROM scheduling_sample WHERE ts < now() - :retentionMillis * interval '1 millisecond'";
@@ -90,9 +104,10 @@ public class SchedulingRepository {
         this.jdbc = jdbc;
     }
 
-    /** Writes one sample; returns the rows written (tenants sampled). */
-    public int sample(int cap) {
-        return jdbc.sql(SAMPLE).param("cap", cap).update();
+    /** Writes one sample (always at least its pass marker); returns the tenant rows written. */
+    public List<SampleRow> sample(int cap) {
+        return jdbc.sql(SAMPLE).param("cap", cap).query(SampleRow.class).list().stream()
+                .filter(r -> !PASS_MARKER.equals(r.tenant())).toList();
     }
 
     /** Deletes the samples older than {@code retentionMillis}. */
@@ -100,15 +115,17 @@ public class SchedulingRepository {
         return jdbc.sql(PRUNE).param("retentionMillis", retentionMillis).update();
     }
 
-    /** The rows of the latest sample (empty when there is none). */
-    public List<SampleRow> latest() {
-        return jdbc.sql("SELECT " + SAMPLE_COLUMNS + " FROM scheduling_sample "
+    /** The latest sample; an idle pass is a sample with no tenant row. */
+    public Sample latest() {
+        List<SampleRow> rows = jdbc.sql("SELECT " + SAMPLE_COLUMNS + " FROM scheduling_sample "
                         + "WHERE ts = (SELECT max(ts) FROM scheduling_sample) ORDER BY tenant")
                 .query(SampleRow.class)
                 .list();
+        OffsetDateTime ts = rows.isEmpty() ? null : rows.get(0).ts();
+        return new Sample(ts, rows.stream().filter(r -> !PASS_MARKER.equals(r.tenant())).toList());
     }
 
-    /** Every sample row of the last {@code minutes}, oldest first. */
+    /** Every sample row of the last {@code minutes}, oldest first, pass markers ({@link #PASS_MARKER}) included. */
     public List<SampleRow> since(int minutes) {
         return jdbc.sql("SELECT " + SAMPLE_COLUMNS + " FROM scheduling_sample "
                         + "WHERE ts >= now() - :minutes * interval '1 minute' ORDER BY ts, tenant")
