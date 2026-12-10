@@ -215,11 +215,16 @@ export function useTenantWeights(enabled = true) {
 
 /** Folds a weight into the cached overview and rows at once; the next poll confirms it. */
 export function applyWeight(client: QueryClient, tenant: string, weight: number, description?: string | null) {
-  client.setQueryData<Overview>(schedulingKeys.overview, (o) =>
-    o && {
-      ...o,
-      tenants: o.tenants.map((t) => (t.tenant === tenant ? { ...t, weight, description: description === undefined ? t.description : description } : t)),
-    },
+  // Keep the time the sample was read: the page derives the sample's age from it.
+  const updatedAt = client.getQueryState(schedulingKeys.overview)?.dataUpdatedAt;
+  client.setQueryData<Overview>(
+    schedulingKeys.overview,
+    (o) =>
+      o && {
+        ...o,
+        tenants: o.tenants.map((t) => (t.tenant === tenant ? { ...t, weight, description: description === undefined ? t.description : description } : t)),
+      },
+    { updatedAt },
   );
 }
 
