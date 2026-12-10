@@ -96,7 +96,7 @@ public class TaskStore {
                 rs.getString("params"), rs.getLong("timeout_millis"), rs.getInt("releases"),
                 rs.getLong("queue_wait_millis"), rs.getString("trace_parent"), rs.getString("fan_out"),
                 rs.getString("fan_in"), fair ? rs.getString("tenant") : null, priority,
-                fair && rs.getBoolean("from_tail"));
+                fair && rs.getBoolean("from_tail"), fair ? rs.getString("walk_end") : null);
     };
 
     /** Extends the lease to {@code now() + lease}; {@code false} when the lease was lost. */

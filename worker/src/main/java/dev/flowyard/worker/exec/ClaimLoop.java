@@ -209,10 +209,10 @@ public class ClaimLoop {
      * Backstop of the fair claim (ADR 0010, "Empty claims"): its ranked list is bounded, so concurrent claims can hold
      * all of it while other rows are available. A short fair claim is followed at once by a plain claim for the
      * remaining slots; what it returns counts as a hit like any claimed task. A failure of the backstop keeps the
-     * fair rows and hands back, before the next claim, whatever the lost reply may have claimed.
+     * fair rows and hands back, before the next claim, whatever the lost reply may have claimed. Only a backstop that
+     * returned tasks is counted ({@code flowyard_claim_fallbacks_total}): on an empty queue it is an idle poll.
      */
     private List<ClaimedTask> withFallback(List<ClaimedTask> fair, int free) {
-        telemetry.claimFallback();
         long started = System.nanoTime();
         List<ClaimedTask> plain;
         try {
@@ -226,6 +226,7 @@ public class ClaimLoop {
         if (plain.isEmpty()) {
             return fair;
         }
+        telemetry.claimFallback();
         List<ClaimedTask> all = new java.util.ArrayList<>(fair.size() + plain.size());
         all.addAll(fair);
         all.addAll(plain);
@@ -235,13 +236,20 @@ public class ClaimLoop {
     /**
      * The tenant the next fair claim starts at: of the tenants this claim served by fair share, the last one in the
      * order of the walk that started at {@code startKey} (keys at or after it, then the wrapped ones before it), so
-     * successive claims rotate over any number of tenants. Unchanged when no row was served by fair share.
+     * successive claims rotate over any number of tenants. When no row was served by fair share (every walked tenant
+     * was held or in retry backoff, so the rows came from the tail), the walk continues right after the last tenant
+     * it visited ({@code walkEnd}), so it does not keep walking the same tenants. Unchanged when the claim returned
+     * nothing.
      */
     static String nextStartKey(String startKey, List<ClaimedTask> claimed) {
         String lastBefore = null;
         String lastAfter = null;
+        String walkEnd = null;
         for (ClaimedTask task : claimed) {
             String tenant = task.tenant();
+            if (task.walkEnd() != null) {
+                walkEnd = task.walkEnd();
+            }
             if (tenant == null || task.fromTail()) {
                 continue;
             }
@@ -257,7 +265,12 @@ public class ClaimLoop {
         if (lastAfter != null) {
             return lastAfter;
         }
-        return lastBefore != null ? lastBefore : startKey;
+        if (lastBefore != null) {
+            return lastBefore;
+        }
+        // The smallest key after walkEnd: tenant keys use [A-Za-z0-9._-], and '-' is the smallest of those, so every
+        // key that sorts after walkEnd sorts at or after walkEnd + "-".
+        return walkEnd != null ? walkEnd + "-" : startKey;
     }
 
     private void releaseExtra(ClaimedTask task) {

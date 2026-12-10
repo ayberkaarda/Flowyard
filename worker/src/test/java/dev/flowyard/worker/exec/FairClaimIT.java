@@ -410,22 +410,28 @@ class FairClaimIT extends ExecutionIT {
 
     @Test
     void theWalkRotatesOverMoreTenantsThanTheCap() {
+        // 300 tenants with 5 rows each: one claim of 64 cannot drain any of them, so the first 64 tenants stay open
+        // and only the rotation of the walk reaches the others (a walk that always started at the first tenant would
+        // serve those 64 forever, the FIFO tail never being reached behind 64 fair candidates).
         UUID runId = run("rot-base", 5);
         jdbc.update("""
                 INSERT INTO task_instance (run_id, task_key, handler, state, tenant, priority, available_at)
-                SELECT ?, 'r-' || g, 'echo', 'READY', 'rot' || lpad(g::text, 3, '0'), 5,
+                SELECT ?, 'r-' || g || '-' || k, 'echo', 'READY', 'rot' || lpad(g::text, 3, '0'), 5,
                        now() - interval '1 second'
-                FROM generate_series(1, 300) g""", runId);
+                FROM generate_series(1, 300) g, generate_series(1, 5) k""", runId);
         Set<String> served = new HashSet<>();
         String startKey = "";
         int claims = 0;
-        while (served.size() < 300 && claims < 10) {
+        while (served.size() < 300 && claims < 6) {
             List<ClaimedTask> claimed = store.claimFair("rot", 64, LEASE_30S, 16, 64, startKey);
+            assertThat(claimed).hasSize(64).noneMatch(ClaimedTask::fromTail);
             claimed.forEach(t -> served.add(t.tenant()));
             startKey = ClaimLoop.nextStartKey(startKey, claimed);
             claims++;
         }
-        assertThat(served).as("tenants served within 10 claims").hasSize(300);
+        assertThat(served).as("tenants served within 6 claims of 64").hasSize(300);
+        assertThat(jdbc.queryForObject("SELECT count(DISTINCT tenant) FROM task_instance WHERE run_id = ? "
+                + "AND state = 'READY'", Integer.class, runId)).as("no tenant drained").isEqualTo(300);
         cleanSlate();
 
         // A cap of one tenant: the tenant at startKey, its priority 9 rows before its priority 5 rows.
@@ -450,12 +456,36 @@ class FairClaimIT extends ExecutionIT {
         assertThat(ClaimLoop.nextStartKey("", List.of(a, b, tail))).isEqualTo("m5");
         assertThat(ClaimLoop.nextStartKey("c", List.of(a, b, tail))).isEqualTo("b1");
         assertThat(ClaimLoop.nextStartKey("c", List.of(wrappedTenant, b))).isEqualTo("a9");
-        assertThat(ClaimLoop.nextStartKey("k", List.of(tail))).isEqualTo("k");
+        // Only tail rows: the walk continues right after the last tenant it visited.
+        assertThat(ClaimLoop.nextStartKey("k", List.of(tail))).isEqualTo("w5-");
+        assertThat(ClaimLoop.nextStartKey("k", List.of())).isEqualTo("k");
+    }
+
+    @Test
+    void aWalkOverTenantsInBackoffMovesOnToTheNextTenants() {
+        // 70 tenants whose only rows are retries in backoff (walked, never open), then 5 tenants with work.
+        UUID runId = run("backoff-base", 5);
+        jdbc.update("""
+                INSERT INTO task_instance (run_id, task_key, handler, state, tenant, priority, available_at)
+                SELECT ?, 'd-' || g, 'echo', 'READY', 'bo-d' || lpad(g::text, 2, '0'), 5, now() + interval '1 hour'
+                FROM generate_series(0, 69) g""", runId);
+        jdbc.update("""
+                INSERT INTO task_instance (run_id, task_key, handler, state, tenant, priority, available_at)
+                SELECT ?, 'z-' || g || '-' || k, 'echo', 'READY', 'bo-z' || g, 5, now() - interval '1 second'
+                FROM generate_series(0, 4) g, generate_series(1, 3) k""", runId);
+        List<ClaimedTask> first = store.claimFair("bo", 4, LEASE_30S, 16, 64, "");
+        assertThat(first).hasSize(4).allMatch(ClaimedTask::fromTail);
+        assertThat(first.get(0).walkEnd()).isEqualTo("bo-d63");
+        String next = ClaimLoop.nextStartKey("", first);
+        assertThat(next).isEqualTo("bo-d63-");
+        List<ClaimedTask> second = store.claimFair("bo", 4, LEASE_30S, 16, 64, next);
+        assertThat(second).as("served by fair share once the walk moved on").hasSize(4)
+                .noneMatch(ClaimedTask::fromTail);
     }
 
     private static ClaimedTask task(String tenant, boolean fromTail) {
         return new ClaimedTask(UUID.randomUUID(), UUID.randomUUID(), "t", "h", 1, 3, UUID.randomUUID(), "k", "{}",
-                null, 1000, 0, 0, null, null, null, tenant, 5, fromTail);
+                null, 1000, 0, 0, null, null, null, tenant, 5, fromTail, "w5");
     }
 
     // ---- 19. Held snapshot ----

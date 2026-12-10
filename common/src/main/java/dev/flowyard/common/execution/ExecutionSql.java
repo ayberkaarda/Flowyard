@@ -188,8 +188,10 @@ public final class ExecutionSql {
 
     /**
      * The fair claim (ADR 0010): {@link #CLAIM}'s update of the rows {@link #CLAIM_FAIR_SELECTION} locked, one
-     * autocommit statement that never waits. Returns {@link #CLAIM}'s columns plus {@code tenant}, {@code priority}
-     * and {@code from_tail} (the row came from the first-in, first-out tail, not from a fair candidate). With one
+     * autocommit statement that never waits. Returns {@link #CLAIM}'s columns plus {@code tenant}, {@code priority},
+     * {@code from_tail} (the row came from the first-in, first-out tail, not from a fair candidate) and
+     * {@code walk_end} (the last tenant the walk visited, where the next walk continues when no row was served by
+     * fair share, e.g. because every walked tenant is in retry backoff). With one
      * tenant and one priority it takes the same rows as {@link #CLAIM}, up to the order of rows with equal
      * {@code available_at}. Parameters: {@code workerId}, {@code leaseMillis}, {@code limit}, {@code slack},
      * {@code maxTenants}, {@code startKey}.
@@ -212,7 +214,9 @@ public final class ExecutionSql {
                           AS queue_wait_millis,
                       t.trace_parent, t.fan_out::text AS fan_out, t.fan_in::text AS fan_in,
                       t.tenant, t.priority,
-                      array_position((SELECT f.ids FROM fair_ranked f), t.id) IS NULL AS from_tail""";
+                      array_position((SELECT f.ids FROM fair_ranked f), t.id) IS NULL AS from_tail,
+                      (SELECT l.tenant FROM lanes l WHERE l.depth <= :maxTenants
+                       ORDER BY l.depth DESC LIMIT 1) AS walk_end""";
 
     /**
      * Tags the rest of the transaction with the cause of its changes, which every run history entry it writes records
