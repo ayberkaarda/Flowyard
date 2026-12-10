@@ -141,8 +141,8 @@ class EventContractIT extends PostgresIT {
                 SELECT count(*) FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
                 WHERE n.nspname = current_schema() AND p.prosrc ILIKE '%INSERT INTO event_outbox%'""", Integer.class);
         // task, run and log events (V9), chaos events (V10), leader.changed (V12), trigger.changed and
-        // trigger.fired (V13).
-        assertThat(outboxWriters).isEqualTo(7);
+        // trigger.fired (V13), tenant.changed (V15).
+        assertThat(outboxWriters).isEqualTo(8);
 
         String name = uniqueName("no-notify");
         postJson("/workflows", """
@@ -313,7 +313,7 @@ class EventContractIT extends PostgresIT {
                     && e.data().path("triggerId").asText().equals(id) && e.data().path("change").asText()
                     .equals("paused"));
             assertThat(fields(paused.data())).containsExactly("triggerId", "name", "kind", "change", "enabled",
-                    "nextFireAt", "ts");
+                    "nextFireAt", "tenant", "priority", "ts");
             assertThat(paused.data().path("enabled").asBoolean()).isFalse();
             List<String> changes = stream.events().stream().filter(e -> e.name().equals("trigger.changed")
                     && e.data().path("triggerId").asText().equals(id)).map(e -> e.data().path("change").asText())
