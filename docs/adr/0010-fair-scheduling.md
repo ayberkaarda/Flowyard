@@ -1,6 +1,6 @@
 # ADR 0010: Fair scheduling between tenants sharing the worker pool
 
-Status: Proposed
+Status: Proposed (revised after one review; see [Review findings](#review-findings))
 
 ## Context
 
@@ -32,7 +32,8 @@ What the existing design gives us, and must keep:
   must not add a commit, and must not add a write that every claim or completion makes to one shared row.
 - ADR 0005: events are outbox rows written by triggers in the changing transaction.
 - ADR 0007: several API replicas, one leader for the housekeeping loops; leadership is an optimisation, never a
-  safety argument. Workers do not depend on the leader to claim.
+  safety argument. Workers do not depend on the leader to claim. API replicas and workers are upgraded one at a
+  time, so old and new code share the database for a while.
 - ADR 0008: triggers start runs with static `params`; webhook callers hold a narrow credential, not the token.
 - ADR 0009: every task state change is recorded in the run history by triggers on `task_instance`; the claim's
   `READY -> RUNNING` is one of them. The history must not change because the claim order changes.
@@ -48,36 +49,44 @@ What the existing design gives us, and must keep:
    claims `L` tasks, it gives them to the tenants with available work by *water-filling* on
    `running(t) / weight(t)`: the next slot goes to the tenant whose share would be lowest after taking it. The
    shared resource is the slot (a running task), so a tenant with long tasks does not get more of the pool than a
-   tenant with short ones. The scheme is work-conserving: a free slot is never left idle while any tenant has an
-   available task.
-3. **Priority orders a tenant's own work, never another tenant's.** `priority` is 0 to 9 (default 5, higher first).
+   tenant with short ones.
+3. **Work-conserving by construction.** The rows a claim may lock are the fair candidates followed by the head of
+   the global first-in, first-out order, in one ranked list. When the fair candidates are all held by concurrent
+   claims, the claim takes the oldest available rows instead of nothing. A claim never comes back empty because
+   of fairness while rows are available and unlocked.
+4. **Priority orders a tenant's own work, never another tenant's.** `priority` is 0 to 9 (default 5, higher first).
    Inside a tenant the claim takes the highest priority first, oldest `available_at` first within a priority. A
    tenant that marks everything 9 gains nothing over other tenants, so priority cannot be used to get around the
-   fair share. Low priority can wait indefinitely behind its own tenant's higher priority work; that is the
-   tenant's choice and documented.
-4. **Fairness is computed by every claim, from the rows, with no shared counter and no dispatcher.** The claim
+   fair share. Since the default tenant is the workflow name, priority does not order runs of *different*
+   workflows unless they share a tenant; the definition, the start panel and the docs say so where priority is set.
+   Low priority can wait indefinitely behind its own tenant's higher priority work.
+5. **Fairness is computed by every claim, from the rows, with no shared counter and no dispatcher.** The claim
    reads the `READY` lanes, the running counts and the weights in its own snapshot and claims with `SKIP LOCKED`
-   as today. It writes nothing it did not write before and takes no lock it did not take before. There is no
-   per-tenant virtual clock, no leader-side queue and no worker registry.
-5. **Fairness is approximate in a bounded way.** Two claims running at the same moment see the same snapshot and
-   may both favour the same tenant. The error is at most the tasks claimed by the claim statements in flight at
-   once, and the next claim corrects it, because it sees the higher running count. There is no preemption: a
-   tenant above its share loses slots only as its tasks finish.
-6. **No per-tenant concurrency caps in M5** (see [Alternatives](#alternatives-considered)). A strict cap needs a
-   serialisation point with a fresh snapshot per tenant; a cap without one gives no guarantee.
-7. **Keys and defaults resolve at run creation, in this order**: the start request, the trigger, the workflow
+   as today. It writes nothing it did not write before and takes no lock it did not take before.
+6. **Fairness is approximate in a stated way.** Claims running at the same moment see the same snapshot. The
+   overshoot of one tenant is at most the sum of `L` over the claim statements in flight at once, and the next
+   claims correct it because they see the higher running count. Ties between equally served tenants are broken by
+   a hash of worker id and tenant, so concurrent workers spread over the tied tenants instead of herding onto one.
+   There is no preemption: a tenant above its share loses slots only as its tasks finish.
+7. **The claim's cost is bounded, and nothing is refused.** A claim walks the lanes of at most
+   `claim-max-tenants` (64) tenants, starting after the tenant this worker served last and wrapping around, so
+   successive claims rotate over any number of tenants. Beyond that number fairness holds among the tenants each
+   claim sees; no run, trigger firing or tenant is ever refused because of scheduling.
+8. **No per-tenant concurrency caps in M5** (see [Alternatives](#alternatives-considered)).
+9. **Keys and defaults resolve at run creation, in this order**: the start request, the trigger, the workflow
    definition's `scheduling` block, then (workflow name, 5). Fan-out children inherit from their source row, a
-   re-run from its source run unless its request overrides. Webhook payload mappings cannot set either.
-8. **One switch to go back.** `flowyard.worker.claim-policy` is `fair` (default) or `fifo` (today's statement,
-   byte for byte). Workers with different policies can share a database; each claim is correct on its own.
-9. **The number of tenants with running runs is bounded** (`flowyard.scheduling.max-active-tenants`, 256), because
-   the claim's cost grows with the number of active lanes. Run creation for a new tenant beyond it is refused.
-10. **Observable.** A leader-only sampler records per-tenant ready and running counts every 5 s into an unlogged
-    table kept for an hour; the dashboard gets a Scheduling page with the fairness chart; per-tenant gauges are
-    exported for the busiest tenants.
+   re-run from its source run unless its request overrides. Webhook payload mappings cannot set either. Rows
+   inserted by code that does not know the columns (an older API replica or worker during an upgrade) get them
+   from their run by a database trigger, never a placeholder.
+10. **One switch to go back.** `flowyard.worker.claim-policy` is `fair` (default) or `fifo` (today's statement,
+    byte for byte). Workers with different policies can share a database; each claim is correct on its own.
+11. **Observable.** A leader-only sampler records per-tenant counts every 5 s into an unlogged table kept for an
+    hour; the dashboard's Scheduling page and its fairness chart read the samples; per-tenant gauges are exported
+    for the busiest tenants.
 
 Terms: a task is **available** when it is `READY` and `available_at <= now()`. A **lane** is a pair (tenant,
-priority) that has at least one `READY` row. A tenant is **backlogged** while it has available tasks.
+priority) that has at least one `READY` row. A tenant is **open** in a claim when one of its lanes has an
+available row, and **backlogged** while it has available rows.
 
 ## Model and configuration surface
 
@@ -89,7 +98,7 @@ What a user sets:
 | Workflow definition | `scheduling.priority` | Default priority, 0 to 9. |
 | `POST /workflows/{name}/runs` | `tenant`, `priority` | Override for this run. |
 | Trigger (`POST`/`PUT /triggers`) | `tenant`, `priority` | Override for every run the trigger starts (cron and webhook). Not mappable from a webhook payload. |
-| `POST /runs/{id}/rerun` | `tenant`, `priority` | Override; otherwise the source run's values. Part of the request hash of ADR 0009's idempotency. |
+| `POST /runs/{id}/rerun` | `tenant`, `priority` | Override; otherwise the source run's values. |
 | `PUT /scheduling/tenants/{tenant}` | `weight`, `description` | Weight 1 to 100. A tenant without a row has weight 1. |
 | `DELETE /scheduling/tenants/{tenant}` | | Back to weight 1. Runs are not touched. |
 
@@ -98,29 +107,32 @@ The key `default` is what rows created before the migration carry. Tenants need 
 any key; a row in `scheduling_tenant` only exists to hold a weight or a description.
 
 Priority is fixed per run at creation. Changing it on a live run (a "bump") is not in M5: it would be a multi-row
-update of open tasks under the run lock with a new history kind, and is left for a later change.
+update of open tasks under the run lock with a new history kind, and is left for a later change. To let priority
+order the runs of several workflows, give them one tenant.
 
 Configuration:
 
 | Setting | Default | Where | Meaning |
 |---|---|---|---|
 | `flowyard.worker.claim-policy` | `fair` | worker | `fair` or `fifo`. |
-| `flowyard.worker.claim-slack` | 16 | worker | Extra rows fetched per lane beyond its quota, so rows locked by concurrent claims can be skipped (see [Claim](#claim)). |
-| `flowyard.scheduling.max-active-tenants` | 256 | api | Distinct tenants with a `RUNNING` run; a run for a new tenant beyond it gets `409` (`tenant-limit`), a trigger firing is recorded `FAILED` with that reason. |
+| `flowyard.worker.claim-slack` | 16 | worker | Rows read per chosen lane beyond its quota, so rows held by concurrent claims can be passed over (see [Claim](#claim)). |
+| `flowyard.worker.claim-max-tenants` | 64 | worker | Tenants whose lanes one claim walks, from a rotating start. |
 | `flowyard.scheduling.sample-interval` | 5 s | api | Sampler interval (leader only). |
 | `flowyard.scheduling.sample-retention` | 1 h | api | Samples older than this are deleted. |
-| `flowyard.scheduling.ready-count-cap` | 10,000 | api | Per-lane cap of the ready counts the overview and the sampler compute ("10,000+"). |
+| `flowyard.scheduling.ready-count-cap` | 10,000 | api | Cap of the available and delayed counts per tenant in a sample ("10,000+"). |
 | `flowyard.scheduling.metrics-max-tenants` | 20 | api | Tenants exported with their own gauge series; the rest are summed as `tenant="_other"`. |
 
 ## Schema (migration `V15__fair_scheduling.sql`)
 
 ```sql
--- Run and task rows: tenant and priority. Constant defaults, so no table rewrite; rows from before carry
--- ('default', 5). The checks are NOT VALID: existing rows hold the constants, and validating would scan
--- task_instance under the ALTER's exclusive lock. New and updated rows are checked.
+-- Run and task rows: tenant and priority. Added with constant defaults (no table rewrite: existing rows read
+-- ('default', 5) from the catalog), then the defaults are dropped, so an insert that omits the columns gets them
+-- from the BEFORE INSERT triggers below and never a placeholder. The checks are NOT VALID: existing rows hold the
+-- constants, and validating would scan task_instance under the ALTER's exclusive lock. New rows are checked.
 ALTER TABLE run
     ADD COLUMN tenant   text COLLATE "C" NOT NULL DEFAULT 'default',
     ADD COLUMN priority smallint         NOT NULL DEFAULT 5;
+ALTER TABLE run ALTER COLUMN tenant DROP DEFAULT, ALTER COLUMN priority DROP DEFAULT;
 ALTER TABLE run
     ADD CONSTRAINT ck_run_tenant   CHECK (tenant ~ '^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$') NOT VALID,
     ADD CONSTRAINT ck_run_priority CHECK (priority BETWEEN 0 AND 9) NOT VALID;
@@ -128,16 +140,45 @@ ALTER TABLE run
 ALTER TABLE task_instance
     ADD COLUMN tenant   text COLLATE "C" NOT NULL DEFAULT 'default',
     ADD COLUMN priority smallint         NOT NULL DEFAULT 5;
-ALTER TABLE task_instance
-    ADD CONSTRAINT ck_task_instance_priority CHECK (priority BETWEEN 0 AND 9) NOT VALID;
+ALTER TABLE task_instance ALTER COLUMN tenant DROP DEFAULT, ALTER COLUMN priority DROP DEFAULT;
+ALTER TABLE task_instance ADD CONSTRAINT ck_task_instance_priority CHECK (priority BETWEEN 0 AND 9) NOT VALID;
 
--- The fair claim: lanes (skip scan), the head of a lane, and a lane's oldest available rows.
+-- Upgrade window: inserts by code that does not set the columns. NOT NULL is checked after BEFORE triggers; the
+-- WHEN clause is false for current code, so it calls no function. To be dropped in a later version.
+CREATE FUNCTION flowyard_run_scheduling() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    SELECT coalesce(NEW.tenant, d.definition #>> '{scheduling,tenant}', d.name),
+           coalesce(NEW.priority, (d.definition #>> '{scheduling,priority}')::smallint, 5)
+      INTO NEW.tenant, NEW.priority
+      FROM workflow_def d WHERE d.id = NEW.workflow_def_id;
+    RETURN NEW;
+END $$;
+CREATE TRIGGER run_scheduling BEFORE INSERT ON run FOR EACH ROW
+    WHEN (NEW.tenant IS NULL OR NEW.priority IS NULL) EXECUTE FUNCTION flowyard_run_scheduling();
+
+CREATE FUNCTION flowyard_task_scheduling() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    SELECT coalesce(NEW.tenant, r.tenant), coalesce(NEW.priority, r.priority)
+      INTO NEW.tenant, NEW.priority FROM run r WHERE r.id = NEW.run_id;
+    RETURN NEW;
+END $$;
+CREATE TRIGGER task_instance_scheduling BEFORE INSERT ON task_instance FOR EACH ROW
+    WHEN (NEW.tenant IS NULL OR NEW.priority IS NULL) EXECUTE FUNCTION flowyard_task_scheduling();
+
+-- The fair claim's index. An operator may have built it CONCURRENTLY beforehand; a failed concurrent build leaves an
+-- invalid index of this name, which IF NOT EXISTS would silently keep, so that case stops the migration.
+DO $$
+BEGIN
+    IF EXISTS (SELECT 1 FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid
+               WHERE c.relname = 'ix_task_instance_ready_fair' AND NOT i.indisvalid) THEN
+        RAISE EXCEPTION 'ix_task_instance_ready_fair exists but is invalid; drop it and migrate again';
+    END IF;
+END $$;
 CREATE INDEX IF NOT EXISTS ix_task_instance_ready_fair
     ON task_instance (tenant, priority, available_at) WHERE state = 'READY';
 
--- Runs by tenant (the runs list filter) and the active-tenant bound (distinct tenants of RUNNING runs).
+-- Runs by tenant (the runs list filter).
 CREATE INDEX ix_run_tenant ON run (tenant, created_at DESC);
-CREATE INDEX ix_run_running_tenant ON run (tenant) WHERE state = 'RUNNING';
 
 -- Weights. A tenant without a row has weight 1.
 CREATE TABLE scheduling_tenant (
@@ -154,100 +195,118 @@ ALTER TABLE trigger_def
     ADD COLUMN tenant   text COLLATE "C" CHECK (tenant ~ '^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$'),
     ADD COLUMN priority smallint CHECK (priority BETWEEN 0 AND 9);
 
--- The fairness chart. UNLOGGED: a crash loses at most an hour of chart, and sampling writes no WAL.
+-- The fairness chart and the overview. UNLOGGED: a crash loses at most an hour of chart; sampling writes no WAL.
 CREATE UNLOGGED TABLE scheduling_sample (
-    ts            timestamptz      NOT NULL,
-    tenant        text COLLATE "C" NOT NULL,
-    weight        int              NOT NULL,
-    running       int              NOT NULL,
-    available     int              NOT NULL,   -- capped at ready-count-cap per lane
-    delayed       int              NOT NULL,   -- READY with available_at in the future, capped likewise
-    oldest_wait_ms bigint,                     -- now() - oldest available_at; null when nothing is available
+    ts             timestamptz      NOT NULL,
+    tenant         text COLLATE "C" NOT NULL,
+    weight         int              NOT NULL,
+    running        int              NOT NULL,
+    available      int              NOT NULL,   -- capped at ready-count-cap per tenant
+    delayed        int              NOT NULL,   -- READY with available_at in the future, capped likewise
+    oldest_wait_ms bigint,                      -- now() - oldest available_at; null when nothing is available
     CONSTRAINT pk_scheduling_sample PRIMARY KEY (ts, tenant)
 );
 ```
 
 Notes:
 
+- The block above was applied on top of V1 to V14 in a PostgreSQL 16 container, and inserts without the columns
+  (the old `RunRepository` and `INSERT_FAN_OUT_TASKS` shapes) got the workflow name, the definition's
+  `scheduling` values and the run's values as intended.
 - `COLLATE "C"` makes the skip scan's row comparison a byte comparison: cheaper, and independent of the
   database's locale.
-- `ix_task_instance_ready (available_at)` stays: the `fifo` policy, the `READY` gauge and the claim plan view of
-  the `fifo` policy use it. It costs one more index entry per transition into `READY`; dropping it is the first
-  lever if the throughput gate is missed (see [Cost gates](#cost-gates)).
-- No index on `(tenant) WHERE state = 'RUNNING'`: the running counts read every `RUNNING` row once per claim
-  (below); a per-tenant index would not avoid the heap visits, which are what costs (those rows are hot, so an
-  index-only scan still visits the heap).
+- `ix_task_instance_ready (available_at)` stays: the claim's first-in, first-out tail, the `fifo` policy and the
+  `READY` gauge use it. It costs one more index entry per transition into `READY`.
+- No index on `(tenant) WHERE state = 'RUNNING'`: the running counts read every `RUNNING` row once per claim with
+  two or more tenants open; a per-tenant index would not avoid the heap visits, which are what costs.
 - `CREATE INDEX` is not concurrent, like V7 and V8. It scans `task_instance` while it blocks writes. An
   installation with a large table can create the index `CONCURRENTLY` under the same name before upgrading; the
-  migration then skips it (`IF NOT EXISTS`).
+  migration then keeps it if it is valid and stops if it is not.
 - No change to the history tables, the outbox, or any trigger function of V9 or V14.
 
 ## Claim
 
 `ExecutionSql.CLAIM_FAIR`, one autocommit statement like `CLAIM`. Parameters: `workerId`, `leaseMillis`,
-`limit` (`L`, the free slots of the worker), `slack`.
+`limit` (`L`, the free slots of the worker), `slack`, `maxTenants`, `startKey` (the tenant of the last row this
+worker claimed; empty at start).
 
 ```sql
-WITH RECURSIVE lanes(tenant, priority) AS (
-        (SELECT tenant, priority FROM task_instance
-         WHERE state = 'READY'
-         ORDER BY tenant, priority
-         LIMIT 1)
+WITH RECURSIVE lanes(tenant, priority, depth, wrapped) AS (
+        SELECT * FROM (                              -- first lane at or after startKey, else the first of all
+            (SELECT t.tenant, t.priority, 1, false FROM task_instance t
+             WHERE t.state = 'READY' AND t.tenant >= :startKey
+             ORDER BY t.tenant, t.priority LIMIT 1)
+            UNION ALL
+            (SELECT t.tenant, t.priority, 1, true FROM task_instance t
+             WHERE t.state = 'READY' AND t.tenant < :startKey
+             ORDER BY t.tenant, t.priority LIMIT 1)
+            LIMIT 1) a
     UNION ALL
-        SELECT n.tenant, n.priority
+        SELECT n.tenant, n.priority, l.depth + (n.tenant <> l.tenant)::int, n.wrapped
         FROM lanes l
-        CROSS JOIN LATERAL (
-            SELECT t.tenant, t.priority FROM task_instance t
-            WHERE t.state = 'READY' AND (t.tenant, t.priority) > (l.tenant, l.priority)
-            ORDER BY t.tenant, t.priority
-            LIMIT 1) n),
-open_lanes AS MATERIALIZED (            -- lanes with an available row, and the oldest one's time
+        CROSS JOIN LATERAL (                         -- next lane; wrap around once, stop before startKey
+            (SELECT t.tenant, t.priority, l.wrapped AS wrapped FROM task_instance t
+             WHERE t.state = 'READY' AND (t.tenant, t.priority) > (l.tenant, l.priority)
+               AND (NOT l.wrapped OR t.tenant < :startKey)
+             ORDER BY t.tenant, t.priority LIMIT 1)
+            UNION ALL
+            (SELECT t.tenant, t.priority, true FROM task_instance t
+             WHERE NOT l.wrapped AND t.state = 'READY' AND t.tenant < :startKey
+             ORDER BY t.tenant, t.priority LIMIT 1)
+            LIMIT 1) n
+        WHERE l.depth <= :maxTenants),
+open_lanes AS MATERIALIZED (                         -- walked lanes with an available row, and its time
     SELECT l.tenant, l.priority, h.available_at AS head_at
     FROM lanes l
     CROSS JOIN LATERAL (
         SELECT t.available_at FROM task_instance t
-        WHERE t.state = 'READY' AND t.tenant = l.tenant AND t.priority = l.priority
-          AND t.available_at <= now()
-        ORDER BY t.available_at
-        LIMIT 1) h),
-running AS MATERIALIZED (               -- skipped by a one-time filter when only one tenant is open
+        WHERE t.state = 'READY'
+          AND (t.tenant, t.priority, t.available_at) >= (l.tenant, l.priority, '-infinity')
+          AND (t.tenant, t.priority, t.available_at) <= (l.tenant, l.priority, now())
+        ORDER BY t.tenant, t.priority, t.available_at LIMIT 1) h
+    WHERE l.depth <= :maxTenants),
+running AS MATERIALIZED (                            -- skipped by a one-time filter with one open tenant
     SELECT tenant, count(*) AS n FROM task_instance
-    WHERE state = 'RUNNING'
-      AND (SELECT count(DISTINCT tenant) FROM open_lanes) > 1
+    WHERE state = 'RUNNING' AND (SELECT count(DISTINCT tenant) FROM open_lanes) > 1
     GROUP BY tenant),
 tenants AS MATERIALIZED (
-    SELECT o.tenant, min(o.head_at) AS head_at,
-           coalesce(max(r.n), 0) AS running, coalesce(max(s.weight), 1) AS weight
+    SELECT o.tenant, min(o.head_at) AS head_at, coalesce(max(r.n), 0) AS running,
+           coalesce(max(s.weight), 1) AS weight, hashtext(:workerId || o.tenant) AS spread
     FROM open_lanes o
     LEFT JOIN running r ON r.tenant = o.tenant
     LEFT JOIN scheduling_tenant s ON s.tenant = o.tenant
     GROUP BY o.tenant),
-quota AS MATERIALIZED (                 -- water-filling of L slots over the open tenants
+quota AS MATERIALIZED (                              -- water-filling of L slots over the open tenants
     SELECT q.tenant, count(*) AS k FROM (
-        SELECT t.tenant FROM tenants t
-        CROSS JOIN generate_series(1, :limit) AS g(n)
-        ORDER BY (t.running + g.n)::float8 / t.weight, t.head_at, t.tenant
+        SELECT t.tenant FROM tenants t CROSS JOIN generate_series(1, :limit) AS g(n)
+        ORDER BY (t.running + g.n)::float8 / t.weight, t.spread, t.head_at
         LIMIT :limit) q
     GROUP BY q.tenant),
-candidates AS MATERIALIZED (            -- the oldest k + slack available rows of each lane of a chosen tenant
+candidates AS MATERIALIZED (                         -- oldest k + slack rows of each lane of a chosen tenant
     SELECT c.id, c.tenant, c.priority, c.available_at,
-           row_number() OVER (PARTITION BY c.tenant
-                              ORDER BY c.priority DESC, c.available_at, c.id) AS n
+           row_number() OVER (PARTITION BY c.tenant ORDER BY c.priority DESC, c.available_at, c.id) AS n
     FROM quota q
     JOIN open_lanes o ON o.tenant = q.tenant
     CROSS JOIN LATERAL (
         SELECT t.id, t.tenant, t.priority, t.available_at FROM task_instance t
-        WHERE t.state = 'READY' AND t.tenant = o.tenant AND t.priority = o.priority
-          AND t.available_at <= now()
-        ORDER BY t.available_at
-        LIMIT q.k + :slack) c),
+        WHERE t.state = 'READY'
+          AND (t.tenant, t.priority, t.available_at) >= (o.tenant, o.priority, '-infinity')
+          AND (t.tenant, t.priority, t.available_at) <= (o.tenant, o.priority, now())
+        ORDER BY t.tenant, t.priority, t.available_at LIMIT q.k + :slack) c),
+fifo_tail AS MATERIALIZED (                          -- today's order, behind every fair candidate
+    SELECT coalesce(array_agg(f.id ORDER BY f.available_at), '{}') AS ids FROM (
+        SELECT t.id, t.available_at FROM task_instance t
+        WHERE t.state = 'READY' AND t.available_at <= now()
+        ORDER BY t.available_at LIMIT :limit + :slack) f),
+ranked AS MATERIALIZED (
+    SELECT coalesce((SELECT array_agg(c.id ORDER BY (s.running + c.n)::float8 / s.weight, s.spread, s.head_at,
+                                                    c.priority DESC, c.available_at, c.id)
+                     FROM candidates c JOIN tenants s ON s.tenant = c.tenant), '{}')
+           || (SELECT ids FROM fifo_tail) AS ids),
 picked AS MATERIALIZED (
-    SELECT t.id
-    FROM candidates c
-    JOIN tenants s ON s.tenant = c.tenant
-    JOIN task_instance t ON t.id = c.id
-    WHERE t.state = 'READY' AND t.available_at <= now()
-    ORDER BY (s.running + c.n)::float8 / s.weight, s.head_at, c.priority DESC, c.available_at, c.id
+    SELECT t.id FROM task_instance t, ranked r
+    WHERE t.id = ANY (r.ids) AND t.state = 'READY' AND t.available_at <= now()
+    ORDER BY array_position(r.ids, t.id)
     LIMIT :limit
     FOR UPDATE OF t SKIP LOCKED)
 UPDATE task_instance t
@@ -258,73 +317,99 @@ WHERE t.id = p.id AND t.state = 'READY'
 RETURNING <the columns of CLAIM>, t.tenant, t.priority
 ```
 
-The `UPDATE`, its `SET` list and its `RETURNING` are `CLAIM`'s, plus two returned columns (a trace attribute
-`flowyard.tenant`, a log field). The final text may differ in form; what is fixed is the order it produces, the
-lock behaviour and the plan shape below, which `ClaimPlanIT` pins.
+The `UPDATE`, its `SET` list and its `RETURNING` are `CLAIM`'s, plus two returned columns (the tenant is the
+worker's next `startKey`, a trace attribute and a log field). The text was run on PostgreSQL 16 against V1 to V15
+(see [Plan shape](#plan-shape-explain-analyze-buffers)); what implementation must keep is the order it produces,
+the lock behaviour and the plan shape, which `ClaimPlanIT` pins.
+
+Two forms are deliberate and must not be "simplified":
+
+- **The lane probes are row ranges, not equalities.** Written as `t.tenant = o.tenant AND t.priority = o.priority
+  AND t.available_at <= now() ORDER BY t.available_at`, the planner reduced the order to `available_at` and chose
+  `ix_task_instance_ready` with the tenant as a filter: 20,050 index rows read for a 3-row probe with a 20,000-row
+  backlog. With the row range the only index that can serve the condition and the order is
+  `ix_task_instance_ready_fair`.
+- **`picked` locks through an id array.** Joining the candidates to `task_instance` let the planner hash the whole
+  `READY` set (about 4.5 ms per claim at 20,000 rows). `t.id = ANY (ids)` is a primary-key bitmap probe of at
+  most `L (L + slack) + L + slack` ids, and `array_position` gives the rank order.
 
 ### What the order is
 
-For a backlogged tenant `t` with running count `r`, weight `w` and its available rows ordered by (priority desc,
-`available_at`, `id`), its `n`-th row has rank `(r + n) / w`. The claim locks the `L` lowest ranks that are not
-locked by someone else; ties go to the tenant whose oldest available row is older, then to the tenant key. This
-is exactly sequential water-filling: each of the `L` slots goes to the tenant with the lowest share after taking
-it.
+For an open tenant `t` with running count `r`, weight `w` and its available rows ordered by (priority desc,
+`available_at`, `id`), its `n`-th row has rank `(r + n) / w`. The claim locks, in rank order, the first `L` rows
+that nobody else holds; equal ranks go by `hashtext(workerId || tenant)`, then the older lane head. This is
+sequential water-filling: each of the `L` slots goes to the tenant with the lowest share after taking it.
 
 `quota` computes how many of the `L` slots each tenant gets if nothing is locked; only those tenants are probed for
-rows. Water-filling only ever serves a prefix of the tenants ordered by `(r + 1) / w`, so at most `L` tenants
-are probed. Each of their lanes is read to `k + slack` rows, and the rows past the quota rank behind every
-quota row, so they are taken only when quota rows are locked by concurrent claims.
+rows. Water-filling only ever serves a prefix of the tenants ordered by `(r + 1) / w`, so at most `L` tenants are
+probed. Each of their lanes is read to `k + slack` rows; rows past the quota rank behind every quota row, so they
+are taken only when quota rows are held. Behind all of them comes `fifo_tail`: the `L + slack` oldest available
+rows of any tenant, so the claim falls back to today's order rather than to nothing (decision 3).
 
 With one tenant and one priority (every benchmark case today, and every installation that sets nothing but has
-one workflow) the rank is `(r + n) / 1` in `available_at` order: the same rows in the same order as `CLAIM`.
-Across tenants with equal shares the oldest head wins, so the order degrades to first-in, first-out between
-tenants that are equally served.
+one workflow) the rank is `(r + n) / 1` in `available_at` order: the same rows as `CLAIM`, up to the order of rows
+with equal `available_at` (a run's roots all share one), which `CLAIM` takes in index order and `CLAIM_FAIR` by id.
+
+### Bounded walk and rotation
+
+`lanes` counts tenants (`depth` grows when the tenant changes) and stops after `maxTenants`, starting at
+`startKey` and wrapping around once. A worker passes the tenant of the last row it claimed, so its next claim
+starts where the last one served, and different workers start at different places. With more open tenants than
+`maxTenants` every tenant is still walked within a few claims, and the FIFO tail serves the oldest rows of any
+tenant meanwhile: beyond the cap fairness is among the tenants a claim sees, starvation is not possible, and
+nothing is refused. The cap also bounds the cost of dead index entries at lane heads (below).
 
 ### Why it stays correct
 
 - **One holder per task.** Rows are locked by `FOR UPDATE OF t SKIP LOCKED` in `picked`, which never waits. A row
   claimed and committed by someone else after this statement's snapshot is re-fetched by the lock step and fails
   the re-checked `t.state = 'READY'`; the `UPDATE` re-checks it again. Same argument as ADR 0001.
-- **The limit holds.** `picked` is `MATERIALIZED` and evaluated once (the reason `CLAIM` uses a materialized CTE
-  applies unchanged). `ClaimLoop` keeps its defensive check of more rows than asked for.
+- **The limit holds.** `picked` is `MATERIALIZED` and evaluated once; `LIMIT :limit` is directly above `LockRows`.
+  Duplicate ids in the array (a fair candidate that is also in the tail) are one row of `task_instance`.
+  `ClaimLoop` keeps its defensive check of more rows than asked for.
 - **Only available rows.** The re-checked predicate includes `available_at <= now()`.
 - **Lock order unchanged.** The claim locks only task rows, without waiting; it reads `scheduling_tenant` without
   a lock. A weight change locks one `scheduling_tenant` row and nothing else. ADR 0004's order and invariants I1 to
   I7, and ADR 0006's I8 to I10, are untouched: no other statement changes what it locks.
 - **READ COMMITTED** as everywhere (`IsolationGuard`). The running counts come from the statement's snapshot;
-  they can be stale by the claims that committed during the statement. That only bends fairness (decision 5),
+  they can be stale by the claims that committed during the statement. That only bends fairness (decision 6),
   never delivery.
 
 ### Plan shape (`EXPLAIN (ANALYZE, BUFFERS)`)
 
-Let `P` be the number of lanes, `A` the open tenants, `R` the running tasks, `L` the limit.
+Let `P` be the lanes walked, `A` the open tenants, `R` the running tasks, `L` the limit, `s` the slack.
 
-| Part | Expected plan | Work |
+| Part | Plan observed on PostgreSQL 16 | Work |
 |---|---|---|
-| `lanes` | Recursive Union; each step `Limit -> Index Only Scan using ix_task_instance_ready_fair`, Index Cond `ROW(tenant, priority) > ROW(l.tenant, l.priority)` | `P + 1` descents; heap visits for visibility of the first entry of each lane (hot pages are rarely all-visible) |
-| `open_lanes` | `Nested Loop -> CTE Scan lanes -> Limit -> Index Only Scan using ix_task_instance_ready_fair`, Index Cond `tenant = ... AND priority = ... AND available_at <= now()` | `P` descents, one row each: the condition is a range on the third column, so a lane whose rows are all delayed costs one descent and no walk |
-| `running` | `Result` with One-Time Filter `(InitPlan) > 1`, then `HashAggregate -> Index Scan using ix_task_instance_lease` (partial on `RUNNING`) | nothing with one open tenant, otherwise `R` heap visits |
+| `lanes` | Recursive Union; each step `Limit -> Append -> Limit -> Index Only Scan using ix_task_instance_ready_fair`, Index Cond `ROW(tenant, priority) > ROW(l.tenant, l.priority)`; the wrap branch runs only when the first is empty | `P + 1` descents, plus heap visits for visibility (hot pages are rarely all-visible) |
+| `open_lanes` | `Nested Loop -> CTE Scan lanes -> Limit -> Index Only Scan using ix_task_instance_ready_fair` with the row-range Index Cond | `P` descents of one row; a lane whose rows are all delayed costs one descent and no walk |
+| `running` | `Result` with One-Time Filter on an InitPlan, then `HashAggregate -> Index Scan using ix_task_instance_active_state` (`state = 'RUNNING'`) | nothing with one open tenant, otherwise `R` heap visits |
 | `quota` | `top-N heapsort` over `A x L` rows of `generate_series` | CPU only |
-| `candidates` | per chosen lane `Limit -> Index Scan using ix_task_instance_ready_fair` | at most `L` tenants, `k + slack` rows per lane |
-| `picked` | `Limit -> LockRows -> Nested Loop (Sort of candidates as the outer side, Index Scan using task_instance_pkey inside)` | the limit stops the loop: about `L` primary-key probes plus the rows skipped |
+| `candidates` | per chosen lane `Limit -> Index Scan using ix_task_instance_ready_fair` | at most `L` tenants, `k + s` rows per lane |
+| `fifo_tail` | `Limit -> Index Scan using ix_task_instance_ready`, Index Cond `available_at <= now()` | `L + s` rows |
+| `picked` | `Limit -> LockRows -> Sort (array_position) -> Nested Loop -> Bitmap Heap Scan on task_instance (Bitmap Index Scan on task_instance_pkey, id = ANY)` | at most `L (L + s) + L + s` primary-key probes |
 | `UPDATE` | `Nested Loop -> CTE Scan picked -> Index Scan using task_instance_pkey` | `L` row updates, as today |
 
-So a claim costs about `2P + 1` index descents, `R` heap visits when two or more tenants are open, and
-`L (L + slack)` candidate rows at most, against one descent and `L` rows today. For the benchmark (one lane, one
-open tenant, `L` mostly 1) that is three descents and 17 candidate rows; for 64 tenants with 64 running tasks,
-about 130 descents and 64 heap visits, well under a millisecond on the benchmark host, a figure the gates check
-rather than assume. The `picked` plan must keep the sort below the nested loop so the primary-key probes stop at
-the limit; if the planner hashes instead, all candidates are probed (`L (L + slack)` rows), which is still bounded.
+Measured in that container (20,000 `READY` rows in one tenant, 2,000 of them priority 9, three more tenants with 5,
+50 and 50 delayed rows, 30 running, 300,000 finished rows, analyzed, generic plan of a prepared statement):
+`L = 8` 1.3 to 1.6 ms and `L = 1` 1.3 ms per claim including the history and outbox triggers, 0.8 ms for the
+statement in `EXPLAIN ANALYZE` (242 buffers for `L = 8`). Holding every row of the two least served tenants in
+another session, `claim(1)` returned a row of the third tenant and `claim(4)` four of them, from the tail. A cap
+of one tenant from `startKey = 'zz'` wrapped to the first tenant. These are single-machine figures to show the
+plan works, not gate results.
 
-The claim plan view (M9) explains the `picked` select of the active policy with `:limit = 1`.
+The claim plan view (M9) explains the `picked` select of the active policy with `:limit = 1` and shows the lanes
+walked; the bench reads the same `EXPLAIN` for its report.
 
-### Slack and empty claims
+### Empty claims
 
-`SKIP LOCKED` passes over rows that concurrent claims hold until they commit. `CLAIM` scans as far as it needs;
-the fair claim reads `k + slack` rows per lane. If every one of them is held, the claim returns fewer rows than
-it could, possibly none, and an empty claim makes the worker back off. Two measures: the slack (16, larger than
-the rows the claims in flight hold at the head of a lane on the benchmark host), and an empty fair claim is
-repeated once at once with `slack x 8` before the loop backs off. The pool utilisation gate checks the result.
+`SKIP LOCKED` passes over rows that concurrent claims hold until they commit. The fair candidates are bounded, so
+they can all be held; the FIFO tail is the structural answer (decision 3), and the per-worker tie hash keeps
+workers off each other's candidates in the first place. A fair claim can still return fewer rows than requested
+when its whole ranked list is held, which `CLAIM` avoids by scanning further. Backstop in `ClaimLoop`: a fair
+claim that returns fewer rows than it asked for is followed at once by a plain `CLAIM` for the remaining free
+slots; rows it returns count as a hit (the idle backoff is reset, never raised), and
+`flowyard_claim_fallbacks_total` counts the calls. An empty result from both is an ordinary empty poll.
 
 ## What fairness means here, and its bounds
 
@@ -332,9 +417,11 @@ repeated once at once with `slack x 8` before the loop backs off. The pool utili
   tenant in `B` with the lowest `(running + 1) / weight`. Run long enough, each `t` in `B` holds about
   `S * w(t) / W(B)` of the `S` slots that `B` holds; tenants that need fewer get what they need and the rest is
   shared by weight (max-min fairness).
-- **Error.** The claims in flight at one moment can each favour the same tenant; the overshoot is at most the
-  rows those claims take, and is corrected by the following claims. Workers that run the `fifo` policy are not
-  fair and take an unfair share of their own slots.
+- **Error.** At most the sum of `L` over the claims in flight at once can go to one tenant beyond its share
+  before a claim sees it, and the following claims correct it. On the benchmark host with workers mostly freeing
+  one slot at a time that is a few slots; at start-up, when every worker claims a full batch, it can be one
+  batch per worker, which the following claims work off as tasks finish. FIFO-tail rows and `fifo` workers are
+  not fair and are counted like any other running task.
 - **Convergence.** A tenant that becomes backlogged gets the next slot that frees (one poll interval later at
   most, 200 ms by default, up to 2 s on idle workers) unless an equally or less served tenant is also waiting.
   It reaches its share as the over-served tenants' tasks finish: with tasks of duration `d`, within about `d`
@@ -345,25 +432,26 @@ repeated once at once with `slack x 8` before the loop backs off. The pool utili
 - **Running counts are the `RUNNING` rows.** A crashed worker's tasks count until the reaper reclaims them; a
   cancelled run's tasks stop counting when cancel commits, while the worker may still be finishing them. Both
   bend the share briefly in a known direction.
+- **Dead index entries.** Claims leave dead entries at the head of each lane. While any snapshot older than them
+  is open (a large run creation, `pg_dump`, an idle transaction), they cannot be marked dead and every probe of
+  that lane walks them. Today's claim pays this once per claim; the fair claim pays it per walked lane, at most
+  `maxTenants` lanes' worth. The held-snapshot gate measures it.
 
 ## Interaction with the rest
 
 ### Run creation
 
-`RunCreator` resolves tenant and priority (decision 7), writes them on the run row and every task row
-(`RunRepository.insertTasks` gains two columns) and checks the active-tenant bound first: when the tenant has no
-`RUNNING` run, it counts the distinct tenants of `RUNNING` runs with a skip scan over `ix_run_running_tenant`,
-stopping at the bound. The check is not locked: two creations at the same time can pass the bound by a few,
-which only costs claim time. `RUN_CREATED` in the run history gains `scheduling: {tenant, priority}` in its data
-(additive; the fold ignores fields it does not know).
+`RunCreator` resolves tenant and priority (decision 9) and writes them on the run row and every task row
+(`RunRepository.insertTasks` gains two columns). It checks nothing else: there is no tenant limit. `RUN_CREATED`
+in the run history gains `scheduling: {tenant, priority}` in its data (written by `CreationHistory` in Java;
+additive, the fold ignores fields it does not know).
 
 ### Fan-out (ADR 0006)
 
 `INSERT_FAN_OUT_TASKS` takes `s.tenant, s.priority` from the source row it already joins. A fan-out of 10,000
 children joins its tenant's lanes and cannot starve other tenants, which is the case M5 exists for. Joins and
-fan-in are unaffected. A worker from before the upgrade inserts children without the columns, so they get
-`('default', 5)`: they are claimed and executed normally, but counted in the wrong tenant until that worker is
-replaced. Deployment notes say to upgrade workers together with the API.
+fan-in are unaffected. A worker from before the upgrade inserts children without the columns; the insert trigger
+gives them the run's values, so they land in the right tenant.
 
 ### Retries, releases, the reaper, dead-letter requeue
 
@@ -380,17 +468,17 @@ held stop counting when the reclaim commits.
 ### Triggers (ADR 0008)
 
 `TriggerFiring` passes the trigger's `tenant` and `priority` (null: definition, then default) to `RunCreator`.
-A `RUN_ALL` catch-up of 100 slots lands in one tenant and is shared fairly against the rest. The active-tenant
-bound refusing a firing is a `FAILED` firing with the reason `tenant limit reached`, like any other run creation
-failure (ADR 0008 decision 2: the firing row commits, the run does not). Webhook mappings may not target
-`tenant` or `priority`: an outside caller does not choose its share. The trigger object and `trigger.changed`
-gain the two fields (additive).
+A `RUN_ALL` catch-up of 100 slots lands in one tenant and is shared fairly against the rest. No new firing
+failure exists: scheduling never refuses a run. Webhook mappings may not target `tenant` or `priority`: an outside
+caller does not choose its share. The trigger object and `trigger.changed` gain the two fields (additive).
 
 ### Re-run (ADR 0009)
 
-The new run takes the source run's tenant and priority unless the request sets them; both are part of the
-request hash, so the same `Idempotency-Key` with a different tenant is a `409` like any other changed body.
-Copied rows get the new run's values (they are never claimed, but the columns must be consistent).
+The new run takes the source run's tenant and priority unless the request sets them. The request hash includes
+the two fields only when the request sets them (the body is hashed after removing absent keys), so a key stored
+before the upgrade still matches its retry; the same `Idempotency-Key` with a different tenant is a `409` like any
+other changed body. Copied rows get the new run's values (they are never claimed, but the columns must be
+consistent).
 
 ### Run history (ADR 0009)
 
@@ -405,13 +493,15 @@ replica at all. Reaper, sweep, outbox cleaner, history sequencer and pruner are 
 job, `scheduling-sampler` (`LeaderTask`, unit = one statement):
 
 1. `INSERT INTO scheduling_sample SELECT ...`: one row per tenant that has a lane or a running task, from the
-   lane skip scan with capped counts per lane, the running counts and the weights.
+   lane skip scan, per-tenant available and delayed counts capped at `ready-count-cap` per tenant (a `LIMIT`
+   inside each count), the running counts and the weights.
 2. `DELETE FROM scheduling_sample WHERE ts < now() - retention`.
 
-Two leaders overlapping write two samples with different `ts` for a few seconds; the chart buckets by time, so
-the overlap is cosmetic. A leaderless gap is a gap in the chart.
+Two leaders overlapping write two samples with different `ts` for a few seconds; the chart buckets by time and the
+overview takes the latest `ts`, so the overlap is cosmetic. A leaderless gap is a gap in the chart and an overview
+that says how old its sample is.
 
-`StateGauges` gains the per-tenant gauges (leader only, as today).
+`StateGauges` gains the per-tenant gauges from the same sample (leader only, as today).
 
 ### Events (ADR 0005)
 
@@ -422,33 +512,37 @@ the overlap is cosmetic. A leaderless gap is a gap in the chart.
 
 | Situation | Behaviour |
 |---|---|
-| Leader dies or freezes | Claims and fairness unaffected. The chart has a gap; per-tenant gauges disappear until the next term. |
+| Leader dies or freezes | Claims and fairness unaffected. The overview ages and the chart has a gap; per-tenant gauges disappear until the next term. |
 | Database stall | Claims fail as today; the loop hands back unknown claims (unchanged). |
 | Worker crash | Its tasks count as running for their tenants until the reaper reclaims them, so those tenants get fewer new slots meanwhile. |
 | Weight changed | Takes effect at the next claim (read in every claim, no cache). |
 | Tenant row deleted while runs exist | Weight 1 from the next claim. |
 | Mixed `fair` and `fifo` workers | Every claim correct; fairness covers the fair workers' slots only. |
-| Mixed old and new workers | Old workers claim FIFO and create fan-out children in `default` (see Fan-out). |
-| Many lanes after a burst | Claim cost grows with `P`; the bound on active tenants and the gates below cap it. Dead entries at lane heads cost heap visits until marked dead, like the FIFO index today. |
-| Unlogged sample table after a crash | Empty; the chart restarts. |
+| Old API replica or worker during an upgrade | Its inserts get tenant and priority from the run or the definition (insert triggers); an old worker claims FIFO. |
+| More open tenants than `claim-max-tenants` | Each claim walks 64 from a rotating start; the FIFO tail serves the oldest rows of all; nothing is refused. |
+| Long-held snapshot | Dead lane heads are walked per lane, at most `claim-max-tenants` lanes' worth; measured by the held-snapshot gate. |
+| Invalid pre-built index | The migration stops with a message instead of running without the index. |
+| Unlogged sample table after a crash | Empty; the chart and overview restart at the next sample. |
 
 ## API
 
-- `GET /scheduling` (operator token): the overview the page polls.
-  `{ ts, runningTotal, tenants: [{ tenant, weight, description, running, available, availableCapped, delayed,
-  oldestWaitMillis, fairShare, actualShare }] }`. `fairShare` is the water-filling of `runningTotal` over the
-  tenants with demand (running plus available), capped by each tenant's demand; `actualShare` is
-  `running / runningTotal`. Counts are capped per lane at `ready-count-cap`.
+- `GET /scheduling` (operator token): the overview the page polls, served from the latest sample plus the current
+  weights, so open dashboards on any replica cost one indexed read, not a scan.
+  `{ sampledAt, runningTotal, tenants: [{ tenant, weight, description, running, available, availableCapped,
+  delayed, oldestWaitMillis, fairShare, actualShare }] }`. `fairShare` is the water-filling of `runningTotal`
+  over the tenants with demand (running plus available), capped by each tenant's demand; `actualShare` is
+  `running / runningTotal`.
 - `GET /scheduling/samples?minutes=60`: the sample series, oldest first.
 - `GET /scheduling/tenants`, `PUT /scheduling/tenants/{tenant}` (`{weight, description}`), `DELETE
   /scheduling/tenants/{tenant}`.
 - `GET /runs?tenant=...`: filter (index `ix_run_tenant`).
-- `400` for a key or priority out of range, `409` `tenant-limit` for the active-tenant bound.
+- `400` for a key or priority out of range. No scheduling error refuses a run.
 
 ## Observability
 
 - Worker: `flowyard_claim_duration_seconds` and `flowyard_claimed_tasks_total` unchanged (no tenant label);
-  new `flowyard_claim_retries_total` (empty fair claims repeated with more slack). Task spans get
+  new `flowyard_claim_fallbacks_total` (fair claims short of their limit, followed by a plain claim) and
+  `flowyard_claim_tail_rows_total` (rows the fair claim took from its FIFO tail). Task spans get
   `flowyard.tenant` and `flowyard.priority`.
 - API (leader): `flowyard_tenant_tasks{tenant,state="running|available|delayed"}`,
   `flowyard_tenant_oldest_wait_seconds{tenant}`, `flowyard_tenant_weight{tenant}`, for the `metrics-max-tenants`
@@ -465,63 +559,80 @@ A design artboard follows; this section fixes what the UI must show, not how.
   - The tenant table: tenant, weight (editable in place, `PUT`), running, available (`10,000+` when capped),
     delayed, oldest wait, actual against fair share as a bar. A tenant whose oldest wait exceeds 10 s while it
     holds less than its fair share is flagged as waiting; this is the starvation signal M5 exists to remove.
-  - Live: polls `GET /scheduling` every 5 s while visible; `tenant.changed` refreshes weights at once.
+  - The age of the sample it shows; live by polling `GET /scheduling` every 5 s while visible; `tenant.changed`
+    refreshes weights at once.
 - **Runs list**: tenant chip and priority on each row, a tenant filter.
 - **Run detail and replay header**: tenant and priority badges; the tenant links to the Scheduling page filtered
   to it.
-- **Start run panel, trigger form**: optional tenant and priority fields, showing the value that would apply.
+- **Start run panel, trigger form**: optional tenant and priority fields, showing the values that would apply,
+  with the tenant next to the priority and a note that priority orders runs within that tenant only.
 - **Internals (M9)**: the claim plan of the active policy, with the number of lanes it walked.
 
 ## Tests that must exist
 
 Integration tests run against PostgreSQL 16 in Testcontainers, sweep off unless stated, at READ COMMITTED.
 
-1. **FIFO equivalence.** One tenant, one priority, random fixtures (delayed rows, many runs): `CLAIM_FAIR` and
-   `CLAIM` claim the same ids in the same order, for limits 1 to 16.
+1. **FIFO equivalence.** One tenant, one priority, random fixtures (delayed rows, many runs, rows sharing an
+   `available_at`): over successive claims of limits 1 to 16, `CLAIM_FAIR` and `CLAIM` take the same multiset of
+   `available_at` values in the same order, and the same set of ids within each `available_at` group.
 2. **Water-filling.** Deterministic fixtures of running counts, weights and backlogs; the claimed distribution of
-   one batch equals sequential water-filling computed in Java, including ties (oldest head first) and tenants
-   with fewer available rows than their quota.
+   one batch equals sequential water-filling computed in Java, including ties (worker hash, then oldest head) and
+   tenants with fewer available rows than their quota.
 3. **Priority.** Inside a tenant, priority 9 rows are claimed before priority 5 rows regardless of age; across
    tenants with equal weights, a tenant of priority 9 rows and a tenant of priority 0 rows split the slots
    evenly.
 4. **Availability.** A lane with only delayed rows is never claimed from and does not block other lanes; its rows
-   are claimed once due; a tenant with only delayed rows does not count as open.
+   are claimed once due; a tenant with only delayed rows is not open.
 5. **Exactly once.** The P2 test (`ClaimAndExecutionIT`, 1,000 tasks, 8 workers) with tasks spread over 10
    tenants and random weights: every task claimed once, none lost; also with half the workers on `fifo`.
 6. **Limit.** The claim returns at most `limit` rows under every plan the planner can choose
-   (`enable_hashjoin`, `enable_nestloop`, `enable_sort` toggled), as
+   (`enable_hashjoin`, `enable_nestloop`, `enable_sort`, `enable_bitmapscan` toggled), as
    `AttemptAccountingIT.claimTakesAtMostTheLimitEvenUnderAForcedSemiJoinPlan` does for `CLAIM`.
-7. **Concurrency.** 16 claimer threads, 20 tenants, weights changed concurrently every few milliseconds, cancels
+7. **Work conservation.** Another session holds every available row of the least served tenants (and, in a second
+   case, every fair candidate of every quota tenant) while a large backlog of a third tenant is available:
+   `claim(1)` returns one row and `claim(8)` eight. With the whole ranked list held, the `ClaimLoop` fallback
+   claims and the idle backoff is not raised.
+8. **Concurrency.** 16 claimer threads, 20 tenants, weights changed concurrently every few milliseconds, cancels
    and requeues mixed in (the randomized mix of `CompletionLockingIT` with the fair policy): no `40P01`,
    `pg_stat_database.deadlocks` unchanged, no claim ever in `pg_locks` waiting, invariants I1 to I6 at rest.
-8. **Starvation.** Tenant A has 5,000 `sleep` tasks of 50 ms on 2 workers x 4 slots; tenant B's run of 50 tasks
+9. **Starvation.** Tenant A has 5,000 `sleep` tasks of 50 ms on 2 workers x 4 slots; tenant B's run of 50 tasks
    starts after A's first claim. B's first task starts within 1 s, and B finishes while A still has more than
    4,000 tasks left. The same test with `fifo` shows B waiting behind A, so the test tells the policies apart.
-9. **Weighted share.** A (weight 3) and B (weight 1), both backlogged with 50 ms tasks on 8 slots: over the
-   window where both are backlogged, A's slot-seconds share is within 0.75 +/- 0.07.
-10. **Slack.** 8 workers claiming one lane with limit 1: claims that return nothing while at least 16 rows are
-    available are at most 1 % (counted through `flowyard_claim_retries_total` and a statement counter).
-11. **Inheritance.** Fan-out children carry the source's tenant and priority; a children insert without the
-    columns (the old statement) lands in `default`; retry, release, reaper reclaim and requeue keep the values;
-    a re-run inherits or overrides; copied rows carry the new run's values.
-12. **Resolution order.** Request over trigger over definition over default, for API runs, cron, webhook and
+10. **Weighted share.** A (weight 3) and B (weight 1), both backlogged with 50 ms tasks on 8 slots: over the
+    window where both are backlogged, A's slot-seconds share is within 0.75 +/- 0.07.
+11. **Herding.** 8 claimers with limit 1 over 8 equally served tenants with equal heads: the first round spreads
+    over at least 5 tenants (the worker hash), where a tenant-key tie-break would put all 8 on one.
+12. **Rotation and cap.** 300 tenants with one available row each and `claim-max-tenants` 64: every tenant is
+    claimed within 10 claims of one worker; a cap of one tenant claims priority 9 rows before priority 5 rows of
+    the tenant at `startKey`; a `startKey` after every key wraps to the first.
+13. **Inheritance and upgrade.** Fan-out children carry the source's tenant and priority; a run insert and a
+    children insert without the columns (the old statements) get the definition's or the run's values; retry,
+    release, reaper reclaim and requeue keep the values; a re-run inherits or overrides; copied rows carry the
+    new run's values.
+14. **Resolution order.** Request over trigger over definition over default, for API runs, cron, webhook and
     re-run; webhook mappings naming `tenant` or `priority` are refused at trigger creation.
-13. **Active-tenant bound.** The 257th tenant with a running run gets `409`; a trigger firing over the bound is a
-    `FAILED` firing; a tenant that already has a running run is never refused.
-14. **History unchanged.** The same workload under `fair` and `fifo` records the same entry kinds and counts;
+15. **Re-run idempotency across the upgrade.** A re-run request stored with the old hash, retried with the same
+    body by the new code, gets the original run, not `409`.
+16. **History unchanged.** The same workload under `fair` and `fifo` records the same entry kinds and counts;
     `RUN_CREATED` carries `scheduling`.
-15. **Migration.** A database at V14 with live runs (`READY`, `RUNNING`, `DEAD`, delayed retries) migrates; old
-    rows are claimed under `default`; a requeue of an old dead task works; `NOT VALID` checks reject bad new
-    rows.
-16. **Plan.** `ClaimPlanIT` for the fair query with 1 and 64 tenants, analyzed statistics: the plan shape of the
-    table above (index names, no sequential scan of `task_instance`, the one-time filter skipping `running`
-    with one tenant), and a buffer bound per claim.
-17. **HA.** With two API replicas, killing the leader does not change claim behaviour (fairness test 9 keeps its
-    bound across the handover); two overlapping samplers leave a readable series.
-18. **Sampler.** Counts capped per lane; retention deletes; a tenant with only running tasks is sampled.
-19. **Web.** Unit tests for the fair-share computation of the overview; Playwright: the Scheduling page shows two
+17. **Migration.** A database at V14 with live runs (`READY`, `RUNNING`, `DEAD`, delayed retries) migrates; old
+    rows are claimed under `default`; a requeue of an old dead task works; `NOT VALID` checks reject bad new rows;
+    with an invalid `ix_task_instance_ready_fair` present the migration fails with its message, with a valid one
+    it keeps it.
+18. **Plan.** `ClaimPlanIT` for the fair query with 1 and 64 tenants, and with a 100,000-row `READY` backlog plus
+    300,000 finished rows, analyzed statistics, generic plan: the shape of the table above (the row-range probes
+    on `ix_task_instance_ready_fair`, no Hash or Seq Scan over `task_instance`, `id = ANY` in `picked`, the
+    one-time filter skipping `running` with one tenant), and a buffer bound per claim that does not grow with the
+    backlog.
+19. **Held snapshot.** With a `REPEATABLE READ` session holding a snapshot across 2,000 claims of 16 tenants,
+    buffers per claim stay below a bound proportional to `claim-max-tenants` times the rows claimed meanwhile.
+20. **HA.** With two API replicas, killing the leader does not change claim behaviour (test 10 keeps its bound
+    across the handover); two overlapping samplers leave a readable series.
+21. **Sampler and overview.** Counts capped per tenant; retention deletes; a tenant with only running tasks is
+    sampled; `GET /scheduling` reads the latest sample and reports its age.
+22. **Web.** Unit tests for the fair-share computation of the overview; Playwright: the Scheduling page shows two
     tenants under load, a weight edit takes effect in the table, the runs list filters by tenant, the start run
-    panel sends tenant and priority.
+    panel sends tenant and priority and shows the within-tenant note.
 
 ## Cost gates
 
@@ -531,19 +642,30 @@ repetitions for the throughput cases after a 2,000-task warm-up per worker count
 200 ms for both, medians. Every existing case runs in one tenant (one workflow per case), so it measures the
 added cost of the fair claim where it buys nothing.
 
+`gate.sh` needs, besides the new cases: a scraper for the worker's claim histogram (`flowyard_claim_duration_seconds`,
+summed over worker containers like the completion buckets); claim percentiles taken over the busy window of a
+case only, since the timer also times empty idle polls; the fallback and tail counters scraped the same way; and
+lanes walked per claim read from `EXPLAIN (ANALYZE)` of the claim plan endpoint at the end of a case, since the
+worker cannot see it.
+
 Throughput and waiting (relative to `main`):
 
 - **Throughput**: 2,000 and 8,000 `echo` tasks and 16 concurrent runs, 1 and 8 workers: every median at least
   90 % of `main`.
+- **Large backlog**: one run of 100,000 `echo` tasks, 8 workers: tasks/s at least 90 % of `main`, claim p99 at most
+  twice `main`'s. This is the case where a claim that grows with the backlog would show.
 - **Waiting** (probe run, 8 workers, 8,000 tasks): `Lock` share at most +2 percentage points, `LWLock` share at
   most +5 percentage points.
 - **Rare paths** (wide promotion of 2,000 children, cancel and requeue of a 10,000-task run): at most 125 % of
   `main` (the new index takes an entry for every row promoted or requeued into `READY`).
-- **Spread**: 2,000 `echo` tasks as 64 runs of 64 workflows, 8 workers (64 tenants on the branch, 64 workflows
-  in one FIFO on `main`): at least 85 % of `main`. This case pays for the lanes by design; its threshold is lower
-  than the others' and stated here, not adjusted afterwards.
-- **Claim cost** (report the worker histogram `flowyard_claim_duration_seconds`, scraped like the completion
-  timer): p99 at most 5 ms in the spread case; p50 and p99 of the single-tenant probe run reported against `main`.
+- **Spread**: 2,000 `echo` tasks as 64 runs of 64 workflows, 8 workers (64 tenants on the branch, 64 workflows in
+  one FIFO on `main`): at least 85 % of `main`, claim p99 at most 5 ms. This case pays for the lanes by design;
+  its threshold is lower than the others' and stated here, not adjusted afterwards.
+- **Many tenants**: the same with 300 runs of 300 workflows (more than `claim-max-tenants`): at least 80 % of
+  `main`, and every run's first claim at most 2 s after its creation.
+- **Held snapshot**: the spread case with a `REPEATABLE READ` session holding one snapshot for its whole duration,
+  on both sides: tasks/s at least 80 % of `main` under the same condition, claim p99 at most 20 ms; buffers per
+  claim reported.
 
 Fairness (absolute, on the branch; the same scenarios run on `main` as two or more workflows and are reported
 for contrast, where they show the starvation). Tasks are `sleep` of 100 ms on 8 workers (64 slots, about
@@ -566,19 +688,22 @@ clock.
 - **F5 priority**: one tenant with a backlog of 5,000 priority 5 tasks; a run of 100 priority 9 tasks created 3 s
   later: its queue wait p99 at most 1 s.
 - **F6 pool utilisation**: in F2, busy slot-seconds divided by (64 x window) at most 3 percentage points below
-  `main`'s same scenario. This is the gate on the slack (empty claims while work is available).
+  `main`'s same scenario.
+- **F7 small tenant at the head**: A has 20,000 tasks, and 50 tenants with 3 tasks each are created during A's
+  backlog, one every 200 ms. Pool utilisation as in F6, at most 3 points below `main`; fair claims followed by the
+  fallback at most 1 % of claims; every small tenant's first claim at most 0.5 s after creation.
 
 Report only: WAL bytes per task (the new index entries), the size of `ix_task_instance_ready_fair` at the end of
-the probe run, `flowyard_claim_retries_total`, lanes walked per claim in the spread case.
+the probe run, the fallback and tail counters per case, lanes walked per claim in the spread and many-tenants
+cases.
 
-`gate.sh` gains the spread case and the fairness scenarios (run when `scheduling_tenant` exists, otherwise
-`n/a`); `compare.sh` gains absolute gate kinds (`max`, `min`, `band`) for them. The rare-path SQL in `gate.sh` is
+`compare.sh` gains absolute gate kinds (`max`, `min`, `band`) for the fairness gates. The fairness and new
+throughput cases run when `scheduling_tenant` exists, otherwise `n/a`. The rare-path SQL in `gate.sh` is
 unchanged, since none of those statements changes.
 
-If a gate is missed: record the figures. The levers, in order: drop `ix_task_instance_ready` (the `fifo` policy
-then reads the fair index in a slower plan, acceptable for a fallback); count running rows only for the tenants
-`quota` could choose; cache weights in the worker for a second; walk lanes from a rotating start with a cap
-(bounded cost, fairness only among the lanes walked). A lock or a shared counter in the claim is not a lever.
+If a gate is missed: record the figures. The levers, in order: count running rows only for the tenants `quota`
+could choose; a smaller `claim-max-tenants`; cache weights in the worker for a second; a smaller slack (the tail
+and the fallback keep work conservation). A lock or a shared counter in the claim is not a lever.
 
 ## Invariants kept
 
@@ -587,9 +712,9 @@ then reads the fair index in a slower plan, acceptable for a fallback); count ru
   of rows the same way.
 - ADR 0005: no event changes; one new event type.
 - ADR 0007: the claim needs no leader; the new loop is leader-only and safe when two leaders overlap.
-- ADR 0008: at most one run per slot or delivery, unchanged; the new failure reason is an ordinary `FAILED`
-  firing.
-- ADR 0009: same entries, same order guarantees; `RUN_CREATED` gains a field.
+- ADR 0008: at most one run per slot or delivery, unchanged; no new firing outcome.
+- ADR 0009: same entries, same order guarantees; `RUN_CREATED` gains a field; re-run keys from before the upgrade
+  keep matching.
 
 ## Decisions on open questions
 
@@ -598,41 +723,59 @@ then reads the fair index in a slower plan, acceptable for a fallback); count ru
 | D1 | What is the fairness key? | A free tenant label on the run, default the workflow name; copies on task rows for the index. |
 | D2 | What is shared fairly? | Slots (running tasks), not tasks per second: duration-neutral and what the pool actually is. |
 | D3 | Where is fairness computed? | In every claim, from the rows. No dispatcher, no counters, no leader. |
-| D4 | Priority across tenants? | No. Priority orders a tenant's own work only. |
+| D4 | Priority across tenants? | No. Priority orders a tenant's own work only; documented where priority is set. |
 | D5 | Priority scale | 0 to 9, default 5, strict within a tenant, no aging. |
 | D6 | Concurrency caps | Not in M5; see Alternatives. |
 | D7 | Can priority change on a live run? | Not in M5. |
 | D8 | Rows from before the migration | Tenant `default`, priority 5, no backfill. |
-| D9 | Old index | Kept for `fifo`; first lever if throughput misses. |
-| D10 | Unbounded tenants | Bounded by tenants with running runs (256), soft, checked at run creation. |
+| D9 | Old index | Kept: the FIFO tail, the `fifo` policy and the gauge use it. |
+| D10 | Many tenants | Never refused; each claim walks at most 64 tenants from a rotating start, plus the FIFO tail. |
 | D11 | Can a webhook caller choose its tenant? | No; only the trigger's configuration. |
-| D12 | Chart data | Leader sampler into an unlogged table, one hour; no Prometheus dependency for the dashboard. |
+| D12 | Chart and overview data | Leader sampler into an unlogged table, one hour; the overview reads the latest sample. |
 | D13 | Rollback | `claim-policy: fifo` on the workers; the schema is additive and stays. |
-| D14 | Empty claims from `SKIP LOCKED` | Slack 16 per lane and one immediate repeat with eight times the slack; gated by F6. |
+| D14 | Empty claims from `SKIP LOCKED` | FIFO tail inside the statement, worker hash against herding, plain `CLAIM` as the loop's backstop; gated by F6 and F7. |
+| D15 | Old code writing rows during an upgrade | Columns without defaults plus `BEFORE INSERT` triggers filling them from the run or the definition. |
+| D16 | One statement or two | One statement; see the two-step alternative below. |
+| D17 | Default tenant | The workflow name (fair between workflows out of the box), not one shared `default` (which would make priority global but fairness opt-in). |
 
 ## Consequences
 
 - One tenant can no longer hold back every other: a new backlogged tenant gets slots within a poll interval and
   its share within about a task duration. Weights let an operator say how the pool is split.
-- Within one tenant nothing changes: same order as today, now with optional priority.
-- Every claim does more work: about two index descents per lane and, with several tenants open, one visit per
-  running task. The commit-bound throughput should not notice; the gates decide.
-- Each transition into `READY` writes one more index entry; task rows grow by a short text and a smallint.
+- Within one tenant nothing changes: the same order as today, now with optional priority.
+- Every claim does more work: about two index descents per walked lane, the FIFO tail's `L + slack` rows, and with
+  several tenants open one visit per running task; about 1.5 ms against a few tenths of a millisecond in the
+  container measurement above. The commit-bound throughput should not notice; the gates decide.
+- Each transition into `READY` writes one more index entry; task rows grow by a short text and a smallint; inserts
+  evaluate one `WHEN` clause per row on two tables.
 - No preemption, no caps: a tenant that already holds the pool with long tasks keeps it until those finish, and
   downstream rate limits are still the handler's job.
-- The claim statement is far longer than today's, and its plan matters; `ClaimPlanIT` and the M9 view guard it.
+- The claim statement is far longer than today's, and two of its forms exist only to steer the planner;
+  `ClaimPlanIT` and the M9 view guard them.
 
 ## Alternatives considered
 
+- **Two-step claim** (from the review): a read-only autocommit select picks the target tenants (lanes, running
+  counts, weights), then today's `CLAIM` with `AND tenant = ANY (:tenants)` locks rows, then a plain `CLAIM` if it
+  came back short. The locking statement keeps ADR 0001's proven shape and work conservation is structural.
+  Rejected: (a) the filtered `CLAIM` orders by `available_at` across the chosen tenants, so it loses the
+  per-tenant quotas and the priority order unless it becomes one statement per tenant; (b) the extra round trip
+  widens the window in which other claims commit after the pick, which is the fairness error of decision 6,
+  multiplied by every worker doing the same; (c) with the FIFO tail and the id-array lock the single statement
+  already has a short `LockRows` step over a bounded id list. The loop's plain `CLAIM` backstop is kept from it.
 - **Per-tenant virtual time (stride scheduling, start-time fair queuing)** with a pass counter per tenant advanced
   by each claim: exact and cheap to read, but every claim writes the tenant row and holds it to commit, so the
   claims of one tenant serialise through a WAL flush each. That is the shared-row write ADR 0004 removed from
   completions, moved to the claim.
-- **A dispatcher on the leader** that assigns tasks to workers or feeds per-tenant queues: one more hop, a
-  single point whose handover stops all work, and a leader whose correctness would matter, against ADR 0007.
+- **A dispatcher on the leader** that assigns tasks to workers or feeds per-tenant queues: one more hop, a single
+  point whose handover stops all work, and a leader whose correctness would matter, against ADR 0007.
 - **Per-tenant worker pools** (workers configured with the tenants they serve): isolation, but idle capacity of
   one pool cannot help another, and every new tenant is a deployment change. Worker affinity may come later as a
   routing feature; it is not the fairness mechanism.
+- **A limit on active tenants** (the first version of this ADR: refuse runs of a 257th tenant): it bounds the
+  wrong thing (runs, not lanes), is bypassed by requeues and failed runs with live branches, and turns a cost
+  problem into lost runs and failed cron firings for installations with many workflows. Replaced by the bounded,
+  rotating walk.
 - **Strict per-tenant concurrency caps.** A claim sees running counts as of its snapshot, so concurrent claims
   can each take the last slot of a cap. Making it strict needs either a running counter that every completion,
   retry, release and reap decrements (a hot shared row again), or a separate claim transaction per capped tenant
@@ -644,8 +787,8 @@ then reads the fair index in a slower plan, acceptable for a fallback); count ru
 - **Aging priority as a rank column** (`available_at` minus a head start per priority): avoids strict priority
   but needs a stored column kept in step by every statement or trigger that sets `available_at`, or an index on
   a function declared immutable over `timestamptz` arithmetic. Lanes need neither.
-- **Weighted random choice** (lottery scheduling, `ORDER BY` a random draw scaled by weight): probabilistic
-  shares, no index order, cost that grows with the backlog.
+- **Weighted random choice** (lottery scheduling): probabilistic shares, no index order, cost that grows with the
+  backlog.
 - **Round-robin over tenants** ignoring running counts: unfair as soon as task durations differ.
 - **Deficit round-robin inside each worker**: each worker sees only its own claims, so with several workers the
   pool as a whole is not fair.
@@ -653,14 +796,32 @@ then reads the fair index in a slower plan, acceptable for a fallback); count ru
 - **Preemption** (stop an over-served tenant's running task): side effects already happened, the attempt would be
   wasted, and the at-least-once contract gets worse.
 
+## Review findings
+
+One independent review (the claim text and V15 run on PostgreSQL 16 with a 20,000-row backlog):
+
+| # | Finding | Answer |
+|---|---|---|
+| 1 | `picked` hash-joined the whole `READY` set (about 4.5 ms per claim at 20,000 rows) | Resolved: lock through the ranked id array (`id = ANY`, `array_position`). Also found while checking it: the lane probes used `ix_task_instance_ready` with a filter (20,050 rows read); now row ranges. Test 18 with a 100,000-row backlog, gate "Large backlog". |
+| 2 | Empty claims while work is available (least served tenant held; slack and its repeat also empty) | Resolved: FIFO tail in the statement (decision 3), worker hash against herding, plain `CLAIM` as the loop's backstop replacing the slack repeat. Tests 7 and 11, gates F6 and F7. |
+| 3 | The 256-tenant limit refuses runs and firings | Resolved: no limit; bounded rotating walk (decision 7), `ix_run_running_tenant` dropped. Test 12, gate "Many tenants". |
+| 4 | Upgrade window leaves rows in `default` | Resolved: columns without defaults plus insert triggers (D15). Test 13. |
+| 5 | An invalid pre-built concurrent index would be kept | Resolved: the migration checks `indisvalid`. Test 17. |
+| 6 | The fairness error is per round workers x `L`, and claims herd | Resolved: bound stated as the sum of `L` in flight (decision 6), worker hash tie-break. Test 11. |
+| 7 | Dead lane heads under a held snapshot are paid per lane | Accepted and bounded by the walk cap; test 19, gate "Held snapshot". |
+| 8 | FIFO equivalence by id cannot hold for equal `available_at` | Resolved: test 1 compares per `available_at` group. |
+| 9 | Sampler counts per lane, and the overview scanned per request | Resolved: cap per tenant; overview from the latest sample. Test 21. |
+| 10 | Re-run hash changes for keys stored before the upgrade | Resolved: fields hashed only when set. Test 15. |
+| 11 | Priority does nothing across workflows by default | Kept the default (D17), documented in the definition docs and shown in the start panel and trigger form. |
+| Gates | Missing large-backlog, empty-claim and held-snapshot cases; no claim-histogram scraper | Added, with the scraper, busy-window percentiles and lanes walked from `EXPLAIN`. |
+
 ## Open points to check at implementation
 
-- That PostgreSQL 16 accepts the outer reference in `LIMIT q.k + :slack` inside the lateral subquery as written
-  (otherwise `LIMIT :limit + :slack` with the `row_number` filter applying the quota).
-- The plan of `picked`: sort of the candidates on the outer side of the nested loop, so the primary-key probes
-  stop at the limit.
-- The planner's row estimates for the recursive `lanes` CTE with 1 and 256 lanes; whether a fixed estimate
-  (a `LIMIT` on the recursion) is needed to keep the rest of the plan stable.
-- The one-time filter on `running`: that it is planned as an InitPlan evaluated once, not per row.
-- Whether the slack of 16 suffices for 16 workers on the benchmark host (test 10 and F6).
-- Whether the bench's spread case needs a longer warm-up for 64 workflows.
+- The planner's row estimates for the recursive `lanes` CTE with 1, 64 and 300 tenants, and whether the rest of
+  the plan stays as in the table (a custom plan for the first executions of a prepared statement, then the
+  generic plan; both must keep the row-range probes).
+- The slack of 16 and `claim-max-tenants` 64 against F7 and the many-tenants case on the benchmark host.
+- Whether the bench's spread and many-tenants cases need a longer warm-up for their workflows.
+- That the insert triggers' `WHEN` clause costs nothing measurable for run creation of 10,000 tasks (the rare-path
+  fixtures insert with SQL that omits the columns, so the fixtures exercise the trigger; report the creation
+  time).
