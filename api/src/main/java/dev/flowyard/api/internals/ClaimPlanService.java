@@ -30,12 +30,27 @@ class ClaimPlanService {
     /** The text that is explained: the worker's candidate selection with a fixed limit of 1. */
     static final String QUERY = ExecutionSql.CLAIM_CANDIDATES.replace(":limit", "1");
 
-    private static final String EXPLAIN = "EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) " + QUERY;
+    /**
+     * The fair claim's selection (ADR 0010) with a limit of 1, the default slack and walk, from the first tenant;
+     * the worker id only seeds the tie hash.
+     */
+    static final String FAIR_QUERY = ExecutionSql.CLAIM_FAIR_CANDIDATES
+            .replace(":workerId", "'claim-plan'")
+            .replace(":startKey", "''")
+            .replace(":maxTenants", "64")
+            .replace(":slack", "16")
+            .replace(":limit", "1");
+
+    private static final String EXPLAIN = "EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) ";
     private static final Set<String> INDEX_NODES = Set.of("Index Scan", "Index Only Scan", "Bitmap Index Scan");
 
+    /**
+     * {@code policy}: {@code fifo} or {@code fair}; {@code lanesWalked}: the lanes the fair claim's walk visited
+     * (null for {@code fifo}).
+     */
     record ClaimPlan(String query, JsonNode plan, boolean usesPartialIndex, List<String> partialIndexes,
             List<String> indexesUsed, long readyCount, double planningTimeMs, double executionTimeMs,
-            Instant capturedAt) {
+            Instant capturedAt, String policy, Long lanesWalked) {
     }
 
     private final JdbcTemplate jdbc;
@@ -51,6 +66,13 @@ class ClaimPlanService {
     }
 
     ClaimPlan capture() {
+        return capture("fifo");
+    }
+
+    /** Explains the selection of {@code policy} ({@code fifo} or {@code fair}). */
+    ClaimPlan capture(String policy) {
+        boolean fair = "fair".equals(policy);
+        String query = fair ? FAIR_QUERY : QUERY;
         if (!permit.tryAcquire()) {
             throw new ResponseStatusException(HttpStatus.TOO_MANY_REQUESTS, "a claim plan is already being captured");
         }
@@ -62,13 +84,13 @@ class ClaimPlanService {
                 List<String> partial = readyPartialIndexes();
                 long ready = jdbc.queryForObject("SELECT count(*) FROM task_instance WHERE state = 'READY'",
                         Long.class);
-                String json = jdbc.queryForObject(EXPLAIN, String.class);
+                String json = jdbc.queryForObject(EXPLAIN + query, String.class);
                 JsonNode root = parse(json).path(0);
                 List<String> used = new ArrayList<>(indexesUsed(root.path("Plan")));
                 boolean usesPartial = used.stream().anyMatch(partial::contains);
-                return new ClaimPlan(QUERY, root, usesPartial, partial, used, ready,
+                return new ClaimPlan(query, root, usesPartial, partial, used, ready,
                         root.path("Planning Time").asDouble(), root.path("Execution Time").asDouble(),
-                        Instant.now());
+                        Instant.now(), fair ? "fair" : "fifo", fair ? lanesWalked(root.path("Plan")) : null);
             });
         } catch (DataAccessException e) {
             // A held table lock (for example a chaos stall) or a slow database: try again later.
@@ -102,6 +124,23 @@ class ClaimPlanService {
         }
         String normalized = predicate.replaceAll("[()\\s]", "").replaceAll("::[a-z]+(varying)?", "");
         return normalized.equals("state='READY'");
+    }
+
+    /** Rows of the walk's {@code Recursive Union} node: the lanes the fair claim visited. */
+    static Long lanesWalked(JsonNode plan) {
+        if (plan == null || !plan.isObject()) {
+            return null;
+        }
+        if ("Recursive Union".equals(plan.path("Node Type").asText())) {
+            return plan.path("Actual Rows").asLong();
+        }
+        for (JsonNode child : plan.path("Plans")) {
+            Long found = lanesWalked(child);
+            if (found != null) {
+                return found;
+            }
+        }
+        return null;
     }
 
     /** Index names of every index scan node in the plan tree, in plan order. */

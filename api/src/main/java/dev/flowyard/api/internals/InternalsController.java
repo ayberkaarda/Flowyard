@@ -13,8 +13,13 @@ class InternalsController {
         this.claimPlan = claimPlan;
     }
 
+    /** {@code policy}: {@code fifo} (default, the plain claim) or {@code fair} (ADR 0010). */
     @GetMapping("/internals/claim-plan")
-    ClaimPlanService.ClaimPlan claimPlan() {
-        return claimPlan.capture();
+    ClaimPlanService.ClaimPlan claimPlan(
+            @org.springframework.web.bind.annotation.RequestParam(defaultValue = "fifo") String policy) {
+        if (!policy.equals("fifo") && !policy.equals("fair")) {
+            throw new dev.flowyard.api.web.BadRequestException("policy must be fifo or fair");
+        }
+        return claimPlan.capture(policy);
     }
 }
