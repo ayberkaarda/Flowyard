@@ -2,6 +2,7 @@ import type { QueryClient } from '@tanstack/react-query';
 import { chaosKeys } from '../api/chaos';
 import { clusterKeys } from '../api/cluster';
 import { keys } from '../api/queries';
+import { dispatchTenantChanged, schedulingKeys } from '../api/scheduling';
 import type { LogLine, Page, RunDetail, RunSummary } from '../api/types';
 import { recordRunEvent, recordStreamInjection } from '../features/chaos/journal';
 import { cachedRuns, updateJournal } from '../features/chaos/journalStore';
@@ -123,6 +124,11 @@ export function createDispatcher(client: QueryClient) {
       void client.invalidateQueries({ queryKey: clusterKeys.snapshot });
       return;
     }
+    // A weight applies at once in the scheduling caches; the next poll brings the shares.
+    if (event.type === 'tenant.changed') {
+      dispatchTenantChanged(client, event);
+      return;
+    }
     if (event.type === 'trigger.fired' || event.type === 'trigger.changed') {
       dispatchTriggerEvent(client, event);
       return;
@@ -205,6 +211,7 @@ export function createDispatcher(client: QueryClient) {
     // The stream may now be on another replica, and the leader may have changed meanwhile.
     void client.invalidateQueries({ queryKey: clusterKeys.snapshot });
     resyncTriggers(client);
+    void client.invalidateQueries({ queryKey: schedulingKeys.all });
   };
 
   const dispose = () => {
