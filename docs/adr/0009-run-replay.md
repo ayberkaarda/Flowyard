@@ -1208,7 +1208,7 @@ Backend:
   (PostgreSQL itself uses about two cores), and the branch writes 1.8 times the WAL per task (5.7 against 3.2 KB:
   about 1.5 KB from the sequencer's move, 0.3 KB from staging, 0.7 KB from the two inbox rows). Open, for an
   amendment: the WAL levers (shrinking the entry and the staging rows); no gate threshold is changed. Decided in
-  the next item.
+  the next item, and passed with it (see its last point).
 - **Amendment: WAL per task (the levers of "Hot-path cost and acceptance").** Deriving `PENDING -> READY` in the fold
   does nothing for the failing case (its tasks are roots, two entries each), and the entries themselves cannot be
   dropped. The sequencer's share was the large one, so the amendment cuts what the move and staging write, and leaves
@@ -1228,8 +1228,14 @@ Backend:
     until the history is complete, after `VACUUM ANALYZE` and a `CHECKPOINT`, per-relation split with
     `pg_walinspect`): 6,129 bytes per task before, 5,349 after. History relations 2.2 KB to 1.4 KB per task:
     `run_history` 918 to 464 bytes, `run_history_pending` and its key 352 to 0; the inbox (710) and the
-    `run_history` key (236) are unchanged. The gate is not re-run here; whether 8 workers and 8,000 tasks now
-    reach 90 % is for the next bench round.
+    `run_history` key (236) are unchanged.
+  - Gate after the amendment (same method, fresh `main` baseline, `build/bench/gate-baseline6.md` against
+    `gate-branch10.md`, five repetitions, medians): every gate passes. Throughput 1 worker: 2,000 tasks 92.2 %,
+    8,000 tasks 101.8 %, 16 runs 93.0 %; 8 workers: 2,000 tasks 96.2 %, 8,000 tasks 100.2 % (952.8 against 950.5
+    tasks/s; 79.7 % before), 16 runs 90.3 %. Lock share -2.26 pp, LWLock share +3.40 pp; settle 0.045 s, lag p99
+    0.653 s; rare paths 115.9 % (wide promotion), 117.9 % (cancel), 110.4 % (requeue). WAL per task in the probe
+    run 4,982 bytes against 3,363 on `main` (148 %; 181 % before). The 16-run case on 8 workers is the closest to
+    its gate.
 - Bench: the lag p99 and the settle time are computed from the run's `run_history` rows (`sequenced_at - ts`, and
   `max(sequenced_at) - run.finished_at`), the exact per-entry values the histogram would hold; the rare paths run the
   statements of `RunCancellation`, `DeadLetters` and the completion in one psql transaction timed with `\timing`, on
