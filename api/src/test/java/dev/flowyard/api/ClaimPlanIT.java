@@ -125,7 +125,10 @@ class ClaimPlanIT extends PostgresIT {
         try (Connection c = ds.getConnection()) {
             c.setAutoCommit(false);
             try (Statement s = c.createStatement()) {
+                // The settings of the function the worker calls (V16): a generic plan without sorts.
                 s.execute("SET LOCAL plan_cache_mode = force_generic_plan");
+                s.execute("SET LOCAL enable_sort = off");
+                s.execute("SET LOCAL jit = off");
                 s.execute("PREPARE fair_sel(text, int, int, int, text) AS " + FAIR_PREPARED);
                 try (ResultSet rs = s.executeQuery("EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) EXECUTE fair_sel("
                         + "'plan-worker', " + limit + ", 16, 32, '')")) {
