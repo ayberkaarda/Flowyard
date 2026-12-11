@@ -166,11 +166,15 @@ class FairClaimIT extends ExecutionIT {
 
         String fair = explain(settings, "fs(text, int, int, int, text, bigint)", selection,
                 "'w', 2, 16, 32, 'stale', 30000");
-        assertThat(fair).doesNotContain("ix_task_instance_active_state").contains("ix_task_instance_ready_fair");
+        // ix_task_instance_active_state may serve the running counts (state = 'RUNNING', a one-time filter skips them
+        // with one tenant) depending on cost ties with ix_task_instance_lease; it must never read the READY set.
+        assertThat(readyScansOfActiveState(fair)).as("READY rows read through ix_task_instance_active_state").isZero();
+        assertThat(fair).contains("ix_task_instance_ready_fair");
         assertThat(sharedHits(fair)).as("buffers of one fair claim over 3,000 READY rows").isLessThan(300);
         String lane = explain(settings, "ln(text, bigint, int, text, smallint)", laneClaim,
                 "'w', 30000, 2, 'stale', 5");
-        assertThat(lane).doesNotContain("ix_task_instance_active_state").contains("ix_task_instance_ready_fair");
+        assertThat(readyScansOfActiveState(lane)).as("READY rows read through ix_task_instance_active_state").isZero();
+        assertThat(lane).contains("ix_task_instance_ready_fair");
         assertThat(sharedHits(lane)).as("buffers of one lane claim over 3,000 READY rows").isLessThan(300);
     }
 
@@ -196,6 +200,19 @@ class FairClaimIT extends ExecutionIT {
             } finally {
                 c.rollback();
             }
+        }
+    }
+
+    /** Nodes reading ix_task_instance_active_state for anything but the RUNNING rows. */
+    private static int readyScansOfActiveState(String planJson) {
+        try {
+            return (int) new com.fasterxml.jackson.databind.ObjectMapper().readTree(planJson).findParents("Index Name")
+                    .stream()
+                    .filter(n -> "ix_task_instance_active_state".equals(n.path("Index Name").asText()))
+                    .filter(n -> !n.path("Index Cond").asText().contains("'RUNNING'"))
+                    .count();
+        } catch (com.fasterxml.jackson.core.JsonProcessingException e) {
+            throw new IllegalStateException(e);
         }
     }
 
