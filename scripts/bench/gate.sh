@@ -16,9 +16,14 @@ declare -A GVALS=()   # metric -> space separated values, one per repetition
 declare -A GKIND=()   # metric -> gate kind (see compare.sh)
 GORDER=()
 
-# Median of a metric's repetitions; "timeout" when any repetition timed out (a gate that must fail).
+# Median of a metric's repetitions; "timeout" when any repetition timed out and "empty" when any had no window to
+# measure (gates that must fail, not repetitions to drop).
 gmedian() { # metric
-  case " ${GVALS[$1]} " in *" timeout "*) echo timeout ;; *) printf '%s' "${GVALS[$1]}" | median ;; esac
+  case " ${GVALS[$1]} " in
+    *" timeout "*) echo timeout ;;
+    *" empty "*) echo empty ;;
+    *) printf '%s' "${GVALS[$1]}" | median ;;
+  esac
 }
 
 gadd() { # metric kind value
@@ -661,6 +666,18 @@ gate_f1() { # rep
   wait_rest "'$a','$b'"
 }
 
+# A fairness window shorter than this (or negative: the tenants never were backlogged together, as on the baseline
+# or with a small --fair-scale) gives no share to judge. Its metrics read "empty", which fails a gate like "timeout".
+MIN_WINDOW_S=3
+window_ok() { # seconds
+  awk -v w="$1" -v m="$MIN_WINDOW_S" 'BEGIN { print (w ~ /^-?[0-9.]+$/ && w + 0 >= m) ? 1 : 0 }'
+}
+
+# Busy slot-seconds of the runs over the window [lo, hi] as a percentage of all slots (window length in seconds).
+utilisation() { # in-list lo hi seconds
+  slot_seconds "$1" "$2" "$3" | awk -F'|' -v w="$4" -v s="$WORKER_SLOTS" '{ b += $2 } END { printf "%.2f\n", 100 * b / (s * w) }'
+}
+
 # F2 weights and F6 utilisation; F3 four tenants. $2: weights, space separated.
 gate_weights() { # case rep weights...
   local case="$1" rep="$2"; shift 2
@@ -682,39 +699,58 @@ gate_weights() { # case rep weights...
            quote_literal(min(l) - interval '1 s') || '::timestamptz'
     FROM (SELECT min(started_at) AS f, max(started_at) AS l FROM task_instance
           WHERE run_id IN ($in_list) GROUP BY run_id) x")"
-  local secs total window util
+  local secs total window util wok
   secs="$(slot_seconds "$in_list" "$lo" "$hi")"
   total="$(printf '%s\n' "$secs" | awk -F'|' '{ s += $2 } END { print s + 0 }')"
   window="$(sql "SELECT extract(epoch FROM $hi - $lo)")"
-  # Utilisation (F6) over a window that exists under any policy: 2 s after the first claim to 1 s before the last
-  # claim of all the runs (on the baseline the tenants run one after the other, never both backlogged).
-  local ulo uhi usecs ubusy uwin
+  wok="$(window_ok "$window")"
+  # F6 utilisation has its own window: from 2 s after the first claim to 1 s before the first tenant stops being
+  # backlogged (its last claim), the formula of the original gate. Every slot has work in it under either policy:
+  # on the branch both tenants share it, on the baseline (one FIFO) it is A's drain alone. It leaves out the lone
+  # tail of the tenant that finishes last, which costs what the plain claim costs and would dilute the difference.
+  local ulo uhi uwin
   IFS='|' read -r ulo uhi <<<"$(sql "
+    SELECT quote_literal(min(f) + interval '2 s') || '::timestamptz',
+           quote_literal(min(l) - interval '1 s') || '::timestamptz'
+    FROM (SELECT min(started_at) AS f, max(started_at) AS l FROM task_instance
+          WHERE run_id IN ($in_list) GROUP BY run_id) x")"
+  uwin="$(sql "SELECT extract(epoch FROM $uhi - $ulo)")"
+  if [ "$(window_ok "$uwin")" = 1 ]; then util="$(utilisation "$in_list" "$ulo" "$uhi" "$uwin")"; else util=empty; fi
+  # Report only: the whole drain, 2 s after the first claim to 1 s before the last claim of all the runs.
+  local dlo dhi dwin drain=empty
+  IFS='|' read -r dlo dhi <<<"$(sql "
     SELECT quote_literal(min(started_at) + interval '2 s') || '::timestamptz',
            quote_literal(max(started_at) - interval '1 s') || '::timestamptz'
     FROM task_instance WHERE run_id IN ($in_list)")"
-  usecs="$(slot_seconds "$in_list" "$ulo" "$uhi")"
-  ubusy="$(printf '%s\n' "$usecs" | awk -F'|' '{ s += $2 } END { print s + 0 }')"
-  uwin="$(sql "SELECT extract(epoch FROM $uhi - $ulo)")"
-  util="$(awk -v b="$ubusy" -v w="$uwin" -v s="$WORKER_SLOTS" 'BEGIN { if (w <= 0) print "n/a"; else printf "%.2f", 100 * b / (s * w) }')"
+  dwin="$(sql "SELECT extract(epoch FROM $dhi - $dlo)")"
+  if [ "$(window_ok "$dwin")" = 1 ]; then drain="$(utilisation "$in_list" "$dlo" "$dhi" "$dwin")"; fi
   if [ "$case" = f2 ]; then
     local share
-    share="$(printf '%s\n' "$secs" | awk -F'|' -v a="${ids[0]}" -v t="$total" '$1 == a { if (t > 0) printf "%.3f", $2 / t }')"
-    gadd "f2.a_share" "band:0.70:0.80" "${share:-n/a}"
+    if [ "$wok" = 1 ]; then
+      share="$(printf '%s\n' "$secs" | awk -F'|' -v a="${ids[0]}" -v t="$total" '
+        $1 == a { s = $2 } END { if (t > 0) printf "%.3f\n", s / t; else print "empty" }')"
+    else
+      share=empty
+    fi
+    gadd "f2.a_share" "band:0.70:0.80" "$share"
     gadd "f6.utilisation_pct" pp3 "$util"
-    log "F2 rep $rep: A's share ${share:-n/a} (weight 3 of 4), utilisation ${util}%"
+    gadd "f6.drain_utilisation_pct" info "$drain"
+    log "F2 rep $rep: A's share $share (weight 3 of 4) over ${window}s, utilisation ${util}% over ${uwin}s" \
+      "(whole drain ${drain}%)"
   else
-    local jain worst
-    IFS='|' read -r jain worst <<<"$(printf '%s\n' "$secs" | awk -F'|' -v t="$total" -v list="${ids[*]}" -v ws="$*" '
-      BEGIN { n = split(list, id, " "); split(ws, wt, " "); for (i = 1; i <= n; i++) { W += wt[i]; idx[id[i]] = i } }
-      { got[idx[$1]] = $2 }
-      END {
-        if (t <= 0) { print "n/a|n/a"; exit }
-        for (i = 1; i <= n; i++) { x = (got[i] / t) / (wt[i] / W); s += x; q += x * x; d = (x > 1 ? x - 1 : 1 - x); if (d > worst) worst = d }
-        printf "%.4f|%.3f\n", (s * s) / (n * q), worst }')"
+    local jain=empty worst=empty
+    if [ "$wok" = 1 ]; then
+      IFS='|' read -r jain worst <<<"$(printf '%s\n' "$secs" | awk -F'|' -v t="$total" -v list="${ids[*]}" -v ws="$*" '
+        BEGIN { n = split(list, id, " "); split(ws, wt, " "); for (i = 1; i <= n; i++) { W += wt[i]; idx[id[i]] = i } }
+        { got[idx[$1]] = $2 }
+        END {
+          if (t <= 0) { print "empty|empty"; exit }
+          for (i = 1; i <= n; i++) { x = (got[i] / t) / (wt[i] / W); s += x; q += x * x; d = (x > 1 ? x - 1 : 1 - x); if (d > worst) worst = d }
+          printf "%.4f|%.3f\n", (s * s) / (n * q), worst }')"
+    fi
     gadd "f3.jain" "min:0.98" "$jain"
     gadd "f3.worst_deviation" "max:0.15" "$worst"
-    log "F3 rep $rep: Jain $jain, worst deviation from fair share $worst, utilisation ${util}%"
+    log "F3 rep $rep: Jain $jain, worst deviation from fair share $worst over ${window}s, utilisation ${util}%"
   fi
 }
 
@@ -762,7 +798,7 @@ gate_f7() { # rep
   secs="$(slot_seconds "$in_list,'$a'" "$lo" "$hi")"
   total="$(printf '%s\n' "$secs" | awk -F'|' '{ s += $2 } END { print s + 0 }')"
   window="$(sql "SELECT extract(epoch FROM $hi - $lo)")"
-  util="$(awk -v b="$total" -v w="$window" -v s="$WORKER_SLOTS" 'BEGIN { if (w <= 0) print "n/a"; else printf "%.2f", 100 * b / (s * w) }')"
+  util="$(awk -v b="$total" -v w="$window" -v s="$WORKER_SLOTS" 'BEGIN { if (w <= 0) print "empty"; else printf "%.2f", 100 * b / (s * w) }')"
   first="$(sql "SELECT round(max(fc)::numeric, 3) FROM (SELECT extract(epoch FROM min(t.started_at) - r.created_at) AS fc
                 FROM run r JOIN task_instance t ON t.run_id = r.id WHERE r.id IN ($in_list) GROUP BY r.id) x")"
   fb=$(( $(cat "$after/fallbacks") - $(cat "$before/fallbacks") ))
@@ -807,7 +843,7 @@ absolute_gates() {
     v="$(gmedian "$m")"
     verdict="$(awk -v v="$v" -v k="$k" 'BEGIN {
       n = split(k, p, ":")
-      if (v !~ /^-?[0-9]+(\.[0-9]+)?$/) { print (v == "timeout" ? "FAIL (incomplete)" : "n/a"); exit }
+      if (v !~ /^-?[0-9]+(\.[0-9]+)?$/) { print (v == "timeout" ? "FAIL (incomplete)" : v == "empty" ? "FAIL (empty window)" : "FAIL (n/a)"); exit }
       if (p[1] == "max") ok = (v + 0 <= p[2] + 0)
       else if (p[1] == "min") ok = (v + 0 >= p[2] + 0)
       else ok = (v + 0 >= p[2] + 0 && v + 0 <= p[3] + 0)
