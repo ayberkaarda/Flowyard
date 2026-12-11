@@ -99,6 +99,6 @@ class WorkerConfig {
         return new ClaimLoop(store, runner, identity.id(), new ClaimLoop.Settings(properties.concurrency(),
                 properties.pollInterval(), properties.maxPollInterval(), properties.leaseDuration(),
                 properties.shutdownGrace(), properties.claimPolicy(), properties.claimSlack(),
-                properties.claimMaxTenants()));
+                properties.claimMaxTenants(), properties.claimRecheck()));
     }
 }

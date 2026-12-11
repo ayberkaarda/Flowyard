@@ -34,29 +34,32 @@ public class ClaimLoop {
 
     private static final Logger log = LoggerFactory.getLogger(ClaimLoop.class);
 
-    /** Default rows read per chosen lane beyond its quota ({@code flowyard.worker.claim-slack}). */
+    /** Default fair candidates and tail rows beyond the limit ({@code flowyard.worker.claim-slack}). */
     public static final int DEFAULT_CLAIM_SLACK = 16;
     /** Default tenants one fair claim walks ({@code flowyard.worker.claim-max-tenants}). */
     public static final int DEFAULT_CLAIM_MAX_TENANTS = 64;
+    /** Default time a worker claims with the plain statement after a fair claim saw one open lane. */
+    public static final Duration DEFAULT_CLAIM_RECHECK = Duration.ofMillis(100);
 
     /**
-     * Loop settings. {@code claimPolicy}, {@code claimSlack} and {@code claimMaxTenants} select and tune the claim
-     * (ADR 0010).
+     * Loop settings. {@code claimPolicy}, {@code claimSlack}, {@code claimMaxTenants} and {@code claimRecheck}
+     * select and tune the claim (ADR 0010).
      */
     public record Settings(int concurrency, Duration pollInterval, Duration maxPollInterval, Duration leaseDuration,
-            Duration shutdownGrace, ClaimPolicy claimPolicy, int claimSlack, int claimMaxTenants) {
+            Duration shutdownGrace, ClaimPolicy claimPolicy, int claimSlack, int claimMaxTenants,
+            Duration claimRecheck) {
 
-        /** The fair policy with its default slack and walk. */
+        /** The fair policy with its default slack, walk and recheck. */
         public Settings(int concurrency, Duration pollInterval, Duration maxPollInterval, Duration leaseDuration,
                 Duration shutdownGrace) {
             this(concurrency, pollInterval, maxPollInterval, leaseDuration, shutdownGrace, ClaimPolicy.FAIR,
-                    DEFAULT_CLAIM_SLACK, DEFAULT_CLAIM_MAX_TENANTS);
+                    DEFAULT_CLAIM_SLACK, DEFAULT_CLAIM_MAX_TENANTS, DEFAULT_CLAIM_RECHECK);
         }
 
         /** The same settings with another claim policy. */
         public Settings withPolicy(ClaimPolicy policy) {
             return new Settings(concurrency, pollInterval, maxPollInterval, leaseDuration, shutdownGrace, policy,
-                    claimSlack, claimMaxTenants);
+                    claimSlack, claimMaxTenants, claimRecheck);
         }
     }
 
@@ -75,6 +78,12 @@ public class ClaimLoop {
     private final WorkerTelemetry telemetry;
     /** Where the next fair claim starts its walk over the tenants: the last one it served (ADR 0010). */
     private String startKey = "";
+    /**
+     * Until when ({@link System#nanoTime}) this worker claims with the plain statement: its last fair claim saw a
+     * single open lane (one tenant, one priority) and a complete walk, where both statements take the same rows.
+     */
+    private long plainUntil;
+    private boolean plainMode;
 
     public ClaimLoop(TaskStore store, TaskRunner runner, String workerId, Settings settings) {
         this.store = store;
@@ -159,10 +168,12 @@ public class ClaimLoop {
             List<ClaimedTask> claimed;
             // The lease runs from the moment the claim is sent: the database may set lease_until any time after.
             long claimedAt = System.nanoTime();
+            TaskStore.FairClaim fair = null;
             try {
-                if (settings.claimPolicy() == ClaimPolicy.FAIR) {
-                    claimed = store.claimFair(workerId, free, settings.leaseDuration(), settings.claimSlack(),
+                if (settings.claimPolicy() == ClaimPolicy.FAIR && !(plainMode && claimedAt - plainUntil < 0)) {
+                    fair = store.claimFair(workerId, free, settings.leaseDuration(), settings.claimSlack(),
                             settings.claimMaxTenants(), startKey);
+                    claimed = fair.tasks();
                 } else {
                     claimed = store.claim(workerId, free, settings.leaseDuration());
                 }
@@ -176,10 +187,17 @@ public class ClaimLoop {
             }
             long claimNanos = System.nanoTime() - claimedAt;
             telemetry.claimed(claimNanos, claimed.size());
-            if (settings.claimPolicy() == ClaimPolicy.FAIR) {
+            if (fair != null) {
                 telemetry.claimTailRows((int) claimed.stream().filter(ClaimedTask::fromTail).count());
-                startKey = nextStartKey(startKey, claimed);
-                if (claimed.size() < free) {
+                startKey = nextStartKey(startKey, claimed, fair.walkEnd());
+                // One open lane and nothing beyond the walk: the fair order is the plain order, so the cheaper plain
+                // statement takes the same rows until the next fair claim looks again (a new tenant waits at most
+                // claim-recheck longer for its first slot).
+                plainMode = fair.openLanes() == 1 && !fair.walkCapped();
+                plainUntil = claimedAt + settings.claimRecheck().toNanos();
+                // Rows were left over only when the tail was full: otherwise every available row was ranked, and
+                // whatever was not claimed is held by concurrent claims, which a plain claim would skip as well.
+                if (claimed.size() < free && fair.tailFull()) {
                     claimed = withFallback(claimed, free);
                 }
             }
@@ -238,18 +256,14 @@ public class ClaimLoop {
      * order of the walk that started at {@code startKey} (keys at or after it, then the wrapped ones before it), so
      * successive claims rotate over any number of tenants. When no row was served by fair share (every walked tenant
      * was held or in retry backoff, so the rows came from the tail), the walk continues right after the last tenant
-     * it visited ({@code walkEnd}), so it does not keep walking the same tenants. Unchanged when the claim returned
-     * nothing.
+     * it visited ({@code walkEnd}), so it does not keep walking the same tenants. Unchanged when nothing is READY
+     * ({@code walkEnd} null and no row).
      */
-    static String nextStartKey(String startKey, List<ClaimedTask> claimed) {
+    static String nextStartKey(String startKey, List<ClaimedTask> claimed, String walkEnd) {
         String lastBefore = null;
         String lastAfter = null;
-        String walkEnd = null;
         for (ClaimedTask task : claimed) {
             String tenant = task.tenant();
-            if (task.walkEnd() != null) {
-                walkEnd = task.walkEnd();
-            }
             if (tenant == null || task.fromTail()) {
                 continue;
             }

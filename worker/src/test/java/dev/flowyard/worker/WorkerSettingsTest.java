@@ -14,7 +14,7 @@ class WorkerSettingsTest {
 
     private static WorkerProperties props(int concurrency, Duration lease, Duration heartbeat) {
         return new WorkerProperties("w", true, concurrency, Duration.ofMillis(200), Duration.ofSeconds(2), lease,
-                heartbeat, Duration.ofSeconds(20), null, ClaimPolicy.FAIR, 16, 64);
+                heartbeat, Duration.ofSeconds(20), null, ClaimPolicy.FAIR, 16, 64, Duration.ofMillis(100));
     }
 
     @Test

@@ -21,6 +21,7 @@ import org.springframework.boot.context.properties.bind.DefaultValue;
  * @param claimPolicy {@code fair} (weighted fair share between tenants, ADR 0010) or {@code fifo} (oldest first)
  * @param claimSlack rows a fair claim reads per chosen lane beyond its quota
  * @param claimMaxTenants tenants whose lanes one fair claim walks, from a rotating start
+ * @param claimRecheck how long a worker claims with the plain statement after a fair claim saw a single open lane
  */
 @ConfigurationProperties(prefix = "flowyard.worker")
 public record WorkerProperties(
@@ -35,11 +36,18 @@ public record WorkerProperties(
         Long randomSeed,
         @DefaultValue("fair") ClaimPolicy claimPolicy,
         @DefaultValue("16") int claimSlack,
-        @DefaultValue("64") int claimMaxTenants) {
+        @DefaultValue("64") int claimMaxTenants,
+        @DefaultValue("100ms") Duration claimRecheck) {
 
     public WorkerProperties {
         if (claimPolicy == null) {
             claimPolicy = ClaimPolicy.FAIR;
+        }
+        if (claimRecheck == null) {
+            claimRecheck = ClaimLoop.DEFAULT_CLAIM_RECHECK;
+        }
+        if (claimRecheck.isNegative()) {
+            throw new IllegalArgumentException("flowyard.worker.claim-recheck must not be negative");
         }
         if (claimSlack < 0 || claimSlack > 1000) {
             throw new IllegalArgumentException("flowyard.worker.claim-slack must be between 0 and 1000");
@@ -69,6 +77,6 @@ public record WorkerProperties(
     public static WorkerProperties withId(String id) {
         return new WorkerProperties(id, true, 8, Duration.ofMillis(200), Duration.ofSeconds(2),
                 Duration.ofSeconds(30), Duration.ofSeconds(10), Duration.ofSeconds(20), null, ClaimPolicy.FAIR,
-                ClaimLoop.DEFAULT_CLAIM_SLACK, ClaimLoop.DEFAULT_CLAIM_MAX_TENANTS);
+                ClaimLoop.DEFAULT_CLAIM_SLACK, ClaimLoop.DEFAULT_CLAIM_MAX_TENANTS, ClaimLoop.DEFAULT_CLAIM_RECHECK);
     }
 }
