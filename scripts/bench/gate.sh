@@ -686,7 +686,17 @@ gate_weights() { # case rep weights...
   secs="$(slot_seconds "$in_list" "$lo" "$hi")"
   total="$(printf '%s\n' "$secs" | awk -F'|' '{ s += $2 } END { print s + 0 }')"
   window="$(sql "SELECT extract(epoch FROM $hi - $lo)")"
-  util="$(awk -v b="$total" -v w="$window" -v s="$WORKER_SLOTS" 'BEGIN { if (w <= 0) print "n/a"; else printf "%.2f", 100 * b / (s * w) }')"
+  # Utilisation (F6) over a window that exists under any policy: 2 s after the first claim to 1 s before the last
+  # claim of all the runs (on the baseline the tenants run one after the other, never both backlogged).
+  local ulo uhi usecs ubusy uwin
+  IFS='|' read -r ulo uhi <<<"$(sql "
+    SELECT quote_literal(min(started_at) + interval '2 s') || '::timestamptz',
+           quote_literal(max(started_at) - interval '1 s') || '::timestamptz'
+    FROM task_instance WHERE run_id IN ($in_list)")"
+  usecs="$(slot_seconds "$in_list" "$ulo" "$uhi")"
+  ubusy="$(printf '%s\n' "$usecs" | awk -F'|' '{ s += $2 } END { print s + 0 }')"
+  uwin="$(sql "SELECT extract(epoch FROM $uhi - $ulo)")"
+  util="$(awk -v b="$ubusy" -v w="$uwin" -v s="$WORKER_SLOTS" 'BEGIN { if (w <= 0) print "n/a"; else printf "%.2f", 100 * b / (s * w) }')"
   if [ "$case" = f2 ]; then
     local share
     share="$(printf '%s\n' "$secs" | awk -F'|' -v a="${ids[0]}" -v t="$total" '$1 == a { if (t > 0) printf "%.3f", $2 / t }')"
