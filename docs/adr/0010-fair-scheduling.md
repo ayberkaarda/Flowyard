@@ -416,12 +416,19 @@ workers off each other's candidates in the first place. A fair claim can still r
 when its whole ranked list is held, which `CLAIM` avoids by scanning further. Backstop in `ClaimLoop`: a fair
 claim that returns fewer rows than it asked for while `tail_full` (the fair candidates or the tail reached
 `L + slack` rows, so available rows may exist beyond everything ranked; the tail itself is read only when the
-candidates fall short) is followed at once by a plain `CLAIM` for
-the remaining free slots; rows it returns count as a hit (the idle backoff is reset, never raised), and
+candidates fall short) is followed at once by a second fair claim for the remaining free slots and, only if
+that one is short as well while `tail_full`, by a plain `CLAIM` for the rest; rows either returns count as a hit (the idle backoff is reset, never raised), and
 `flowyard_claim_fallbacks_total` counts the backstops that returned rows. When the tail was not full every
 available row was ranked, so whatever was not claimed is held and a plain claim would skip it too: no backstop
 (this is the empty queue of every idle poll). The statement returns its walk statistics on every row, and as a
 single row with a null `id` when it claims nothing: `open_lanes`, `walk_capped`, `tail_full`, `walk_end`.
+
+Why a second fair claim first: concurrent workers rank the same oldest rows of each tenant, so when many slots free
+at once (all 64 after a pause of the whole pool) most fair claims of that burst come back short. A plain `CLAIM`
+then takes the global first-in, first-out head, which is the tenant with the oldest rows, whatever its weight. Gate
+F3 caught it (deviation 28). By the time a short claim returns, the claims that held its candidates have committed,
+so a second fair claim sees their rows as running and ranks the next ones in fair order; the plain claim is left for
+rows that stay held.
 
 ### Planning
 
@@ -1019,6 +1026,7 @@ Where the implementation differs from the text above, and why.
 | 25 | Bench | `compare.sh` fails unmeasured and non-numeric gates and partial runs; reports carry `# claim_policy` and `# scope`; F2, F3 and F6 read `empty` on a window under 3 s. | Review of the gate round: a subset run compared as "all measured gates PASS" against a full baseline, and a negative window gave a share. |
 | 26 | Schema | V16 pins the function's `search_path` to the schema the migration runs in, then `pg_temp` (an `ALTER FUNCTION` after the body, so the body stays `CLAIM_FAIR`). `EXECUTE` keeps PostgreSQL's default grant to `PUBLIC`, like the trigger functions (`scripts/db/init-roles.sh`); the function runs as the caller. A later change of its `RETURNS TABLE` needs `DROP FUNCTION` first. | Its unqualified tables would otherwise resolve through the caller's `search_path`. |
 | 27 | Upgrade | Migrate (start the API) before upgrading workers: a worker of this version calls `flowyard_claim_fair` (V16) and cannot claim on a database without it; it backs off and retries until the migration ran. | Only the API runs Flyway; this branch's workers need V15 (the scheduling columns) anyway. |
+| 28 | Claim loop | A short fair claim with `tail_full` is followed by a second fair claim before the plain backstop. | Gate F3 failed on the full run (worst deviation 0.179; repetitions 0.283 / 0.179 / 0.005). The deviating tenant was always the first-created one (weight 1, oldest rows), over-served by 18 to 30 %, in the repetitions with low utilisation. There the whole pool paused for about 200 ms (no worker claimed), the slots freed together, the burst of fair claims came back short and the plain backstop gave their slots to that tenant: in F3-only runs of the old loop, the three failing repetitions of six had 39 to 83 claims of 3 or more rows of that tenant alone inside the window (none in the passing ones) and 1,186 backstop hits in all. With the second fair claim: six repetitions, worst deviation 0.005 to 0.017 (also at 86.8 % utilisation), no such claim inside the window, 8 backstop hits. Reproduced by `FairClaimIT.aClaimShortBecauseConcurrentClaimsHeldItsCandidatesIsRefilledInFairOrder` (all 8 slots to the weight-1 tenant before, to the weight-4 tenant after). The pauses themselves hit both policies and are not addressed here. |
 
 Open points from the review of the gate round (low, not blocking):
 
