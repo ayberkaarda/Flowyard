@@ -92,22 +92,17 @@ public class TaskStore {
             String startKey) {
         List<ClaimedTask> tasks = new java.util.ArrayList<>();
         Object[] stats = new Object[4];
-        // One transaction around the statement, only to plan it once per connection: with the default plan cache
-        // mode PostgreSQL keeps choosing custom plans for it, and planning the walk costs more than running it
-        // (about 1.4 of 2.5 ms per claim on a small backlog). The generic plan is the one ClaimPlanIT pins.
-        tx.executeWithoutResult(status -> {
-            jdbc.sql(GENERIC_PLAN).query().listOfRows();
-            claimFairStatement(workerId, limit, lease, slack, maxTenants, startKey, tasks, stats);
-        });
-        return new FairClaim(tasks, stats[0] == null ? 0 : (Integer) stats[0], Boolean.TRUE.equals(stats[1]),
-                Boolean.TRUE.equals(stats[2]), (String) stats[3]);
+        // One call of the function that holds the statement with a generic plan (V16): with the default plan cache
+        // mode PostgreSQL kept choosing a custom plan for every execution, and planning the walk cost more than
+        // running it.
+        claimFairStatement(workerId, limit, lease, slack, maxTenants, startKey, tasks, stats);
+        return new FairClaim(tasks, stats[0] == null ? 0 : ((Number) stats[0]).intValue(),
+                Boolean.TRUE.equals(stats[1]), Boolean.TRUE.equals(stats[2]), (String) stats[3]);
     }
-
-    private static final String GENERIC_PLAN = "SELECT set_config('plan_cache_mode', 'force_generic_plan', true)";
 
     private void claimFairStatement(String workerId, int limit, Duration lease, int slack, int maxTenants,
             String startKey, List<ClaimedTask> tasks, Object[] stats) {
-        jdbc.sql(ExecutionSql.CLAIM_FAIR)
+        jdbc.sql(ExecutionSql.CLAIM_FAIR_CALL)
                 .param("workerId", workerId)
                 .param("leaseMillis", lease.toMillis())
                 .param("limit", limit)
@@ -115,7 +110,7 @@ public class TaskStore {
                 .param("maxTenants", maxTenants)
                 .param("startKey", startKey == null ? "" : startKey)
                 .query((org.springframework.jdbc.core.RowCallbackHandler) rs -> {
-                    stats[0] = rs.getInt("open_lanes");
+                    stats[0] = rs.getLong("open_lanes");
                     stats[1] = rs.getBoolean("walk_capped");
                     stats[2] = rs.getBoolean("tail_full");
                     stats[3] = rs.getString("walk_end");

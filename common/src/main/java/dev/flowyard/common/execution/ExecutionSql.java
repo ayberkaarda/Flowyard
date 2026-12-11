@@ -230,6 +230,14 @@ public final class ExecutionSql {
             FROM stats s LEFT JOIN claimed c ON true""";
 
     /**
+     * {@link #CLAIM_FAIR} as one call of the function {@code flowyard_claim_fair} (migration V16), whose body is that
+     * statement and which is planned generically ({@code SET plan_cache_mode = force_generic_plan}): one round trip,
+     * planned once per connection. The worker sends this; the same parameters as {@link #CLAIM_FAIR}.
+     */
+    public static final String CLAIM_FAIR_CALL = """
+            SELECT * FROM flowyard_claim_fair(:workerId, :leaseMillis, :limit, :slack, :maxTenants, :startKey)""";
+
+    /**
      * Tags the rest of the transaction with the cause of its changes, which every run history entry it writes records
      * (ADR 0009): {@code CANCEL}, {@code REQUEUE}, {@code REAPER}, {@code SWEEP}. The first statement of those rare
      * multi-row paths; transaction-local, so it ends with the transaction. Parameter: {@code cause}.

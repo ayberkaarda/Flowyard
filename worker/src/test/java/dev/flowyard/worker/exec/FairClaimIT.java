@@ -103,6 +103,22 @@ class FairClaimIT extends ExecutionIT {
                 Collectors.counting()));
     }
 
+    /** The function the worker calls (V16) holds exactly ExecutionSql.CLAIM_FAIR, with a generic plan. */
+    @Test
+    void theClaimFunctionIsTheFairClaimStatement() {
+        String body = jdbc.queryForObject("SELECT prosrc FROM pg_proc WHERE proname = 'flowyard_claim_fair'",
+                String.class);
+        String expected = ExecutionSql.CLAIM_FAIR;
+        for (String[] p : new String[][] {{":workerId", "p_worker_id"}, {":leaseMillis", "p_lease_millis"},
+                {":limit", "p_limit"}, {":slack", "p_slack"}, {":maxTenants", "p_max_tenants"},
+                {":startKey", "p_start_key"}}) {
+            expected = expected.replace(p[0], p[1]);
+        }
+        assertThat(body.replaceAll("\\s+", " ")).contains(expected.replaceAll("\\s+", " "));
+        assertThat(jdbc.queryForObject("SELECT array_to_string(proconfig, ',') FROM pg_proc "
+                + "WHERE proname = 'flowyard_claim_fair'", String.class)).isEqualTo("plan_cache_mode=force_generic_plan");
+    }
+
     // ---- 1. FIFO equivalence ----
 
     @Test
