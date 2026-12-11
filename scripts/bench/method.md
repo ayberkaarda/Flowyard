@@ -66,8 +66,14 @@ more each) complete fewer times per second per slot and can use more workers bef
 
 `bash scripts/bench.sh --gate --label NAME --out build/bench/gate-NAME.md` measures the cost gates of ADR 0009
 ("Hot-path cost and acceptance"). It writes the report and, next to it, `gate-NAME.tsv` with the median and the
-per-repetition values of every metric; `bash scripts/bench/compare.sh BASELINE.tsv BRANCH.tsv` prints the ratio
-(or difference) of the medians with PASS / FAIL per gate and exits 1 when one fails.
+per-repetition values of every metric, headed by the label, the claim policy the workers ran with and the scope
+of the measurement (`full`, or `partial: ...` naming the options that left cases out);
+`bash scripts/bench/compare.sh BASELINE.tsv BRANCH.tsv` prints the ratio (or difference) of the medians with PASS /
+FAIL per gate and exits 1 when one fails. A gate verdict comes from a full measurement on both sides only:
+compare.sh fails a gate that the baseline or its list of known gates has and the branch did not measure, a gated
+value that is not a number (`n/a`, `timeout`, `empty`) on the branch, or on the baseline for a relative kind, a
+branch measured with another claim policy than `fair`, and a partial measurement. `--partial` reads a partial one
+(gates not run are listed as "not run") and then exits 3, never 0.
 `bash scripts/bench/baseline.sh <git-ref> <out.md>` exports `<git-ref>` with `git archive` into
 `build/bench/baseline-src`, copies the current bench files and `scripts/bench/completion-timer.patch` over it and
 runs gate mode there with `--label baseline`. Both runs use compose project `fybench`; run them one after the other
@@ -124,20 +130,30 @@ on an otherwise idle machine.
 ### Fair scheduling cases (ADR 0010)
 
 Added after the throughput cases, with the largest worker count; everything above is unchanged. `--no-fair` skips
-them. Every existing case runs in one workflow, so on the branch it runs in one tenant and measures the cost of the
+them; `--fair-only` runs only them and `--fair-cases "LIST"` (of `backlog spread many held f1 f2 f3 f5 f7`) only
+some of them, for probing. Those runs are partial (see above) and give no gate verdict. Every existing case runs in one workflow, so on the branch it runs in one tenant and measures the cost of the
 fair claim where it buys nothing. The new cases run on both sides; on the baseline (no `scheduling_tenant`) the
 fairness scenarios run as several workflows in one first-in, first-out order and are reported for contrast.
+
+The workers run the claim policy of `FYBENCH_WORKER_CLAIM_POLICY` (`FLOWYARD_WORKER_CLAIM_POLICY`, default `fair`;
+code without ADR 0010 ignores it). Gate mode refuses any other value unless `--ab` is given, for an A/B of the
+policy on one build, and writes the policy into the report (`fifo (no scheduling_tenant)` on the baseline).
 
 - *Claim latency*: the worker's `flowyard_claim_duration_seconds` histogram, scraped from every worker container
   and summed like the completion timer, snapshotted when a case starts and when its last run finishes, so the
   percentiles cover the busy window of the case (the timer also times empty idle polls). The
   `flowyard_claim_fallbacks_total` and `flowyard_claim_tail_rows_total` counters are scraped the same way (0 on the
-  baseline). *Lanes walked* comes from `GET /internals/claim-plan?policy=fair` (the `Recursive Union` rows of
-  `EXPLAIN ANALYZE`) taken while the case's backlog exists, since the worker cannot see it; `n/a` on the baseline.
-- **Large backlog** (`tps`, and claim p99 at most twice the baseline's, read from the two reports): one run of
+  baseline). The histogram counts every claim the loop sends: fair claims, plain-mode lane claims and backstop
+  claims alike (the baseline has only the plain claim). *Lanes walked* comes from
+  `GET /internals/claim-plan?policy=fair` (the `Recursive Union` rows of `EXPLAIN ANALYZE`), the largest of samples
+  taken every 8 run creations, since the worker cannot see it; `n/a` on the baseline. The spread cases are paced by
+  run creation, so it often reads 0 there (report only).
+- **Large backlog** (`tps`, claim p99 `x2`: at most twice the baseline's): one run of
   100,000 `echo` tasks (`--backlog-tasks`) inserted directly with SQL (no API request carries 100,000 tasks); tasks/s
   is the count over `max(finished_at) - min(available_at)`.
-- **Spread** (`tps85`, claim p99 `max:5` ms): 2,000 `echo` tasks as 64 runs of 64 workflows (`--spread-runs`).
+- **Spread** (`tps85`, claim p99 `x2`: at most twice the baseline's on the same host; it was `max:5` ms before the
+  first gate run, see ADR 0010, deviation 20 and "Gate changes after a failed run"): 2,000 `echo` tasks as 64 runs
+  of 64 workflows (`--spread-runs`). Claim p50 is reported only.
 - **Many tenants** (`tps80`, slowest first claim `max:2` s): the same with 300 workflows (`--many-runs`).
 - **Held snapshot** (`tps80`, claim p99 `max:20` ms): the spread case while one psql session holds a
   `REPEATABLE READ` snapshot for its whole duration (both sides); buffers of one claim reported.
@@ -147,21 +163,31 @@ fairness scenarios run as several workflows in one first-in, first-out order and
     B's first claim after its creation, B's queue wait p99, B finished after its creation. A is then cancelled.
   - F4 (`max:1.5` s): in F1, the first 100 ms tick after B's creation at which B runs at least 90 % of half the
     slots.
-  - F2 (`band:0.70:0.80`) and F6 (`pp3`): A (weight 3) and B (weight 1), 6,000 tasks each. A's share of the
-    slot-seconds in the window from 2 s after the first claim to 1 s before the first of them stops being
-    backlogged (its last claim); utilisation is the busy slot-seconds over slots x window.
+  - F2 (`band:0.70:0.80`): A (weight 3) and B (weight 1), 6,000 tasks each, inserted one after the other. A's share
+    of the slot-seconds in the window from 2 s after the last tenant's first claim to 1 s before the first of them
+    stops being backlogged (its last claim), i.e. while both are backlogged. On the baseline (one FIFO) the tenants
+    never are, so the window is negative there.
+  - F6 (`pp3`): in F2, busy slot-seconds over slots x window, in its own window: from 2 s after the first claim to
+    1 s before the first tenant stops being backlogged. On the branch that is the period the tenants share the
+    pool (plus the moment before B's first claim, inside the first 2 s); on the baseline it is A's drain alone. Both
+    are periods with a backlogged pool, so the comparison is the fair claim with two tenants against the plain
+    claim. The lone tail of the tenant that finishes last is left out: it is single-lane work that costs what the
+    plain claim costs and would dilute the difference. The whole drain (2 s after the first claim to 1 s before the
+    last) is reported as `f6.drain_utilisation_pct` (report only).
   - F3 (`min:0.98`, `max:0.15`): weights 1, 1, 2 and 4, 4,000 tasks each; Jain's index of measured over fair share
-    and the largest relative deviation from the fair share, over the same kind of window.
+    and the largest relative deviation from the fair share, over F2's kind of window.
+  - A fairness window shorter than 3 s (or negative) has no share to judge: F2, F3 and F6 then read `empty`, which,
+    like `timeout`, fails the gate (a median over the repetitions is `empty` if any repetition is). Small
+    `--fair-scale` values give empty windows.
   - F5 (`max:1` s): one workflow with 5,000 priority 5 tasks; 100 priority 9 tasks of the same workflow 3 s later;
     their queue wait p99.
   - F7 (`pp3`, `max:0.5` s, `max:1` %): A has 20,000 tasks; 50 workflows with 3 tasks each are created one every
     200 ms. Utilisation over the window of their creation, the slowest first claim of a small workflow, and fair
     claims followed by the fallback as a share of all claims.
 - `compare.sh` gives a verdict for every new kind: `tps85` / `tps80` (branch median at least 85 % / 80 % of the
-  baseline), `pp3` (at most 3 percentage points below the baseline) and the absolute kinds (`max:L`, `min:L`,
-  `band:LO:HI`, on the branch value alone; a baseline report has them as "n/a"). `gate.sh` also lists the absolute
-  ones in the report's "Absolute gates" table. The large-backlog claim p99 ("at most twice the baseline's") is
-  reported as `info` and read from the two reports.
+  baseline), `x2` (at most twice the baseline), `pp3` (at most 3 percentage points below the baseline) and the
+  absolute kinds (`max:L`, `min:L`, `band:LO:HI`, on the branch value alone; the baseline's value is for contrast
+  and may be `n/a` or `empty`). `gate.sh` also lists the absolute ones in the report's "Absolute gates" table.
 - F7's fallback share counts only fallback claims that returned tasks (an idle poll is not a fallback).
 - A quick smoke run of these cases: `--repeat 1 --fair-repeat 1 --fair-scale 0.05 --backlog-tasks 2000
   --many-runs 70 --no-rare`.
