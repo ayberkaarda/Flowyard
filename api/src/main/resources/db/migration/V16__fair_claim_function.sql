@@ -110,8 +110,7 @@ BEGIN
                 lease_until = now() + p_lease_millis * interval '1 millisecond',
                 attempt = t.attempt + 1,
                 updated_at = now()
-            FROM picked p
-            WHERE t.id = p.id AND (t.state = 'READY') IS TRUE
+            WHERE t.id = ANY (ARRAY(SELECT p.id FROM picked p)) AND (t.state = 'READY') IS TRUE
             RETURNING t.id, t.run_id, t.task_key, t.handler, t.attempt, t.max_attempts, t.lease_token,
                       t.idempotency_key, t.input::text AS input, t.timeout_ms AS timeout_millis,
                       (SELECT r.params::text FROM run r WHERE r.id = t.run_id) AS params,
@@ -166,8 +165,7 @@ BEGIN
             lease_until = now() + p_lease_millis * interval '1 millisecond',
             attempt = t.attempt + 1,
             updated_at = now()
-        FROM candidates c
-        WHERE t.id = c.id AND (t.state = 'READY') IS TRUE
+        WHERE t.id = ANY (ARRAY(SELECT c.id FROM candidates c)) AND (t.state = 'READY') IS TRUE
         RETURNING t.id, t.run_id, t.task_key, t.handler, t.attempt, t.max_attempts, t.lease_token,
                   t.idempotency_key, t.input::text AS input, t.timeout_ms AS timeout_millis,
                   (SELECT r.params::text FROM run r WHERE r.id = t.run_id) AS params,

@@ -133,10 +133,12 @@ class FairClaimIT extends ExecutionIT {
 
     /**
      * Statistics taken while nothing was READY (every row SUCCEEDED) make the planner estimate the READY set at one
-     * row; with a plain generic plan the fair claim and the lane claim then read every READY row through
-     * {@code ix_task_instance_active_state} and sort them, on every claim (gate "Throughput", single tenant). The
-     * functions plan without sorts and lock the ranked ids by primary key; checked here with the functions' own
-     * settings, read from {@code pg_proc}, against the same statements with the default settings.
+     * row; with a plain generic plan the lane probes then read every READY row through
+     * {@code ix_task_instance_active_state} and sort them, and a state equality next to the ranked ids read them the
+     * same way, on every claim (gate "Throughput", single tenant). The functions plan without sorts and lock and
+     * update the ranked ids through the primary key; checked here with the functions' own settings, read from
+     * {@code pg_proc}. (With the earlier forms, a state equality and a join to the ranked ids, both statements read
+     * the READY set through that index here.)
      */
     @Test
     void theClaimPlansDoNotReadTheReadySetUnderStaleStatistics() throws Exception {
@@ -158,11 +160,9 @@ class FairClaimIT extends ExecutionIT {
         assertThat(jdbc.queryForList("SELECT unnest(proconfig) FROM pg_proc WHERE proname = 'flowyard_claim_lane'",
                 String.class)).containsExactlyInAnyOrderElementsOf(settings);
 
-        // The condition is real: with the default settings both plans read the READY set through that index.
-        assertThat(explain(List.of("plan_cache_mode=force_generic_plan"), "fs(text, int, int, int, text, bigint)",
-                selection, "'w', 2, 16, 32, 'stale', 30000")).contains("ix_task_instance_active_state");
-        assertThat(explain(List.of("plan_cache_mode=force_generic_plan"), "ln(text, bigint, int, text, smallint)",
-                laneClaim, "'w', 30000, 2, 'stale', 5")).contains("ix_task_instance_active_state");
+        // The statistics are stale: they know no READY row.
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM pg_stats WHERE tablename = 'task_instance' "
+                + "AND attname = 'state' AND 'READY' = ANY (most_common_vals::text::text[])", Integer.class)).isZero();
 
         String fair = explain(settings, "fs(text, int, int, int, text, bigint)", selection,
                 "'w', 2, 16, 32, 'stale', 30000");
