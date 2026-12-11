@@ -448,6 +448,73 @@ class FairClaimIT extends ExecutionIT {
     }
 
     @Test
+    void aClaimShortBecauseConcurrentClaimsHeldItsCandidatesIsRefilledInFairOrder() throws Exception {
+        // Gate F3 (ADR 0010): when many slots free at once, concurrent workers rank the same oldest rows of each
+        // tenant, most claims come back short, and a first-in, first-out backstop handed their slots to the tenant
+        // with the oldest rows (here "b0", weight 1). Simulated: while this worker's first fair claim runs, another
+        // transaction holds every row that claim ranks and then commits them as RUNNING, as a concurrent claim would.
+        String[] tenants = {"b0", "b1", "b2", "b3"};
+        int[] weights = {1, 1, 2, 4};
+        for (int i = 0; i < tenants.length; i++) {
+            ready(run(tenants[i], 5), tenants[i], 5, 200, 120_000 - 20_000L * i);   // b0 has the oldest rows
+            weight(tenants[i], weights[i]);
+        }
+        List<Integer> firstClaimSizes = new CopyOnWriteArrayList<>();
+        TaskStore racing = new TaskStore(JdbcClient.create(DATA_SOURCE),
+                new TransactionTemplate(new DataSourceTransactionManager(DATA_SOURCE))) {
+            @Override
+            public FairClaim claimFair(String workerId, int limit, Duration lease, int slack, int maxTenants,
+                    String startKey) {
+                if (!firstClaimSizes.isEmpty()) {
+                    return super.claimFair(workerId, limit, lease, slack, maxTenants, startKey);
+                }
+                try (Connection other = DATA_SOURCE.getConnection()) {
+                    other.setAutoCommit(false);
+                    // The 30 oldest rows of every tenant: more than any of them gets in one ranked list of 24.
+                    String held = "SELECT id FROM (SELECT id, row_number() OVER (PARTITION BY tenant "
+                            + "ORDER BY available_at) AS n FROM task_instance WHERE state = 'READY' "
+                            + "AND tenant LIKE 'b_') x WHERE n <= 30";
+                    lock(other, "SELECT id FROM task_instance WHERE id IN (" + held + ") FOR UPDATE");
+                    FairClaim first = super.claimFair(workerId, limit, lease, slack, maxTenants, startKey);
+                    firstClaimSizes.add(first.tasks().size());
+                    try (Statement s = other.createStatement()) {
+                        s.executeUpdate("UPDATE task_instance SET state = 'RUNNING', worker_id = 'other', "
+                                + "lease_token = gen_random_uuid(), lease_until = now() + interval '1 hour', "
+                                + "attempt = 1 WHERE id IN (" + held + ")");
+                    }
+                    other.commit();
+                    return first;
+                } catch (Exception e) {
+                    throw new IllegalStateException(e);
+                }
+            }
+        };
+        List<String> ran = new CopyOnWriteArrayList<>();
+        java.util.concurrent.CountDownLatch release = new java.util.concurrent.CountDownLatch(1);
+        HandlerRegistry handlers = HandlerRegistry.of(Map.of("echo", context -> {
+            ran.add(jdbc.queryForObject("SELECT tenant FROM task_instance WHERE id = ?", String.class,
+                    context.taskId()));
+            release.await();   // keep the slots busy: only the first round of claims is measured
+            return null;
+        }));
+        ClaimLoop loop = startWorker("burst", new ClaimLoop.Settings(8, Duration.ofMillis(50),
+                Duration.ofMillis(200), LEASE, Duration.ofSeconds(5)), HEARTBEAT, handlers, racing,
+                WorkerTelemetry.noop());
+        try {
+            long deadline = System.nanoTime() + Duration.ofSeconds(10).toNanos();
+            while (ran.size() < 8 && System.nanoTime() < deadline) {
+                Thread.sleep(20);
+            }
+        } finally {
+            release.countDown();
+            loop.stop();
+        }
+        assertThat(firstClaimSizes).as("the first fair claim found every candidate held").containsExactly(0);
+        // Every tenant runs 30; water-filling (30 + n) / weight gives all 8 slots to the weight-4 tenant.
+        assertThat(ran).hasSize(8).containsOnly("b3");
+    }
+
+    @Test
     void theBackstopIsTheOnlyRescueWhenEveryFairCandidateIsHeld() throws Exception {
         // One big lane: the fair candidates are its limit + slack oldest rows, all held, so the tail is skipped and
         // only the loop's plain backstop reaches the rows behind them.
