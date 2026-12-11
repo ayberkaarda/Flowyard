@@ -3,10 +3,13 @@
 #   bash scripts/bench/compare.sh [--partial] build/bench/gate-baseline.tsv build/bench/gate-branch.tsv
 # A and B may also name the .md reports; the .tsv next to them is read. Prints one line per metric with the ratio
 # (or difference) of the medians and PASS / FAIL for the gated ones. Gates: Tasks/s medians >= 90 % of the
-# baseline, rare-path elapsed medians <= 125 %, worker Lock share <= +2 pp and LWLock share <= +5 pp (8 workers,
-# 8,000 tasks, median of the repetitions), history settle <= 3 s, lag p99 < 1 s. Fair scheduling (ADR 0010): tps85 /
+# baseline, rare-path elapsed medians <= 125 %, worker Lock share <= +2 pp and Lock + LWLock share <= +5 pp
+# (8 workers, 8,000 tasks, median of the repetitions; the LWLock share alone is report only since ADR 0010, "Gate
+# changes after a failed run"), history settle <= 3 s, lag p99 < 1 s. Fair scheduling (ADR 0010): tps85 /
 # tps80 (>= 85 % / 80 % of the baseline), x2 (at most twice it), pp3 (at most 3 points below it) and the absolute
 # kinds max:L, min:L and band:LO:HI on the branch value; the baseline's value of an absolute kind is for contrast.
+# A report written before wait.lock_lwlock_pct existed gets it derived from its per-repetition Lock and LWLock
+# shares (their sum per repetition, then the median as gate.sh takes it), marked "derived".
 #
 # A gate verdict needs every gate measured: a gate of the baseline or of the known list below that the branch did
 # not measure fails ("not measured"), and so does a gated value that is not a number on the branch ("n/a",
@@ -27,7 +30,7 @@ for f in "$A" "$B"; do [ -f "$f" ] || { echo "no such file: $f" >&2; exit 2; }; 
 
 # The gates every full measurement has, whatever its worker counts and task counts (those name the throughput
 # metrics, which the baseline's report lists): metric:kind.
-KNOWN="wait.lock_pct:share2 wait.lwlock_pct:share5 history.settle_s:max3 history.lag_p99_s:max1
+KNOWN="wait.lock_pct:share2 wait.lock_lwlock_pct:share5 history.settle_s:max3 history.lag_p99_s:max1
 rare.wide_promotion_ms:rare rare.cancel_ms:rare rare.requeue_ms:rare
 backlog.throughput:tps backlog.claim_p99_ms:x2 spread.throughput:tps85 spread.claim_p99_ms:x2
 many.throughput:tps80 many.first_claim_max_s:max:2 held.throughput:tps80 held.claim_p99_ms:max:20
@@ -43,19 +46,48 @@ awk -F'\t' -v la="$(hdr "$A" label)" -v lb="$(hdr "$B" label)" -v partial="$PART
   function relative(k) { return k ~ /^(tps|tps85|tps80|rare|share2|share5|x2|pp3)$/ }
   function absolute(k) { return k ~ /^(max|min|band):/ || k == "max3" || k == "max1" }
   function gated(k) { return relative(k) || absolute(k) }
-  # The decided gates, by metric (older reports used other kind names): Lock +2 pp, LWLock +5 pp, settle <= 3 s.
+  # The decided gates, by metric (older reports used other kind names): Lock +2 pp, Lock + LWLock +5 pp, settle
+  # <= 3 s. The LWLock share alone was a gate (share5) until gate run 5 of ADR 0010; report only now.
   function fixkind(m, k) {
     if (m == "wait.lock_pct") return "share2"
-    if (m == "wait.lwlock_pct") return "share5"
+    if (m == "wait.lwlock_pct") return "info"
+    if (m == "wait.lock_lwlock_pct") return "share5"
     if (m == "history.settle_s") return "max3"
     if (m == "history.lag_p99_s") return "max1"
     return k
   }
   function add(m) { if (!(m in seen)) { seen[m] = 1; order[++n] = m } }
+  # Median of comma-separated repetitions as gate.sh takes it: numeric values only, the middle one, or the mean of
+  # the two middle ones; "n/a" when none is numeric.
+  function median(s,   v, x, c, i, j, t) {
+    c = 0; split(s, v, ",")
+    for (i in v) if (num(v[i])) x[++c] = v[i] + 0
+    if (c == 0) return "n/a"
+    for (i = 2; i <= c; i++) { t = x[i]; for (j = i - 1; j >= 1 && x[j] > t; j--) x[j + 1] = x[j]; x[j + 1] = t }
+    return (c % 2) ? sprintf("%.2f", x[(c + 1) / 2]) : sprintf("%.3f", (x[c / 2] + x[c / 2 + 1]) / 2)
+  }
+  # Lock + LWLock share of a report that predates the metric, from the per-repetition values of the two shares.
+  function derived(lk, lw,   p, q, i, np, s) {
+    np = split(lk, p, ","); if (split(lw, q, ",") != np) return "n/a"
+    s = ""
+    for (i = 1; i <= np; i++) s = s (i > 1 ? "," : "") ((num(p[i]) && num(q[i])) ? sprintf("%.2f", p[i] + q[i]) : "n/a")
+    return median(s)
+  }
   /^#/ || $1 == "metric" { next }
-  NR == FNR { a[$1] = $3; ka[$1] = fixkind($1, $2); next }
-  { add($1); kind[$1] = fixkind($1, $2); b[$1] = $3; inb[$1] = 1 }
+  NR == FNR { a[$1] = $3; ka[$1] = fixkind($1, $2); va_[$1] = $4; next }
+  {
+    add($1); kind[$1] = fixkind($1, $2); b[$1] = $3; inb[$1] = 1; vb_[$1] = $4
+    if ($1 == "wait.lwlock_pct") add("wait.lock_lwlock_pct")
+  }
   END {
+    # Lock + LWLock share derived for a report written before gate.sh measured it.
+    W = "wait.lock_lwlock_pct"
+    if (!(W in a) && ("wait.lock_pct" in va_) && ("wait.lwlock_pct" in va_)) {
+      a[W] = derived(va_["wait.lock_pct"], va_["wait.lwlock_pct"]); ka[W] = "share5"; dera = 1
+    }
+    if (!(W in inb) && ("wait.lock_pct" in vb_) && ("wait.lwlock_pct" in vb_)) {
+      b[W] = derived(vb_["wait.lock_pct"], vb_["wait.lwlock_pct"]); inb[W] = 1; kind[W] = "share5"; derb = 1
+    }
     # Gates of the baseline and of the known list that the branch does not have, after the branch metrics.
     for (m in ka) if (gated(ka[m]) && !(m in inb)) { add(m); kind[m] = ka[m] }
     nk = split(known, kl, /[ \n]+/)
@@ -106,6 +138,8 @@ awk -F'\t' -v la="$(hdr "$A" label)" -v lb="$(hdr "$B" label)" -v partial="$PART
       printf "%-34s %-10s %12s %12s %12s  %s\n", m, k, va, vb, cmp, verdict
     }
     printf "\n"
+    if (dera || derb) printf "%s derived from the per-repetition Lock and LWLock shares of the %s\n", W,
+      (dera && derb) ? "baseline and the branch" : dera ? "baseline" : "branch"
     if (policy_b != "" && policy_b != "fair") {
       printf "branch measured with claim policy \"%s\", not fair: not a gate verdict\n", policy_b; fails++
     }

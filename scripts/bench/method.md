@@ -91,11 +91,16 @@ on an otherwise idle machine.
   - The warm-up is 2,000 tasks (it was 200): with 200, the first repetition after scaling to 8 workers ran 15 to
     25 % slower than the next ones (JIT), which a median over three repetitions did not always absorb.
 - **Probe run**: the largest task count with the largest worker count (8 workers, 8,000 tasks), every repetition.
-  - *Waiting* (`share2` / `share5`, gates: Lock share at most +2, LWLock share at most +5 percentage points): one psql session in the postgres container samples
+  - *Waiting* (`share2` / `share5`, gates: Lock share at most +2, Lock + LWLock share at most +5 percentage
+    points): one psql session in the postgres container samples
     `pg_stat_activity` every 100 ms (a `DO` loop that commits every tick, so it holds no snapshot) for the
     backends with `application_name = 'flowyard-worker'` and `state = 'active'`, from the moment the run is
-    visible until it has finished. Reported: the share of those samples with `wait_event_type = 'Lock'` and with
-    `'LWLock'`, and the sample count.
+    visible until it has finished. Reported: the share of those samples with `wait_event_type = 'Lock'`
+    (`wait.lock_pct`), with `'LWLock'` (`wait.lwlock_pct`, report only), with either (`wait.lock_lwlock_pct`), and
+    the sample count. The LWLock share alone was a gate (+5 points) until ADR 0010's gate run 5: the probe run is
+    commit-bound (`LWLock:WALWrite`), so waits removed elsewhere reappear there, and `main` against `main` failed
+    it (Lock -6.08, LWLock +5.85, both together -0.44 points). `compare.sh` derives `wait.lock_lwlock_pct` for
+    older reports from their per-repetition Lock and LWLock shares.
   - *Completion latency* (report only): the worker's `flowyard.task.completion` timer (Prometheus
     `flowyard_task_completion_seconds`), which times the store call that records a success: the completion
     transaction with its retries and the run finish check after it. The bench scrapes every worker container
