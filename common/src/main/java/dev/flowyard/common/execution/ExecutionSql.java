@@ -92,7 +92,10 @@ public final class ExecutionSql {
      *       claim is replaced by the next row in fair order, not by more rows of the same tenant;</li>
      *   <li>{@code candidates}: the oldest {@code k} rows of each lane of a chosen tenant;</li>
      *   <li>{@code fifo_tail}: the {@code :limit + :slack} oldest available rows of any tenant, ranked behind every
-     *       fair candidate, so the claim falls back to the first-in, first-out order rather than to nothing;</li>
+     *       fair candidate, so the claim falls back to the first-in, first-out order rather than to nothing; read
+     *       only when the fair candidates are fewer than {@code :limit + :slack} (a one-time filter): otherwise the
+     *       loop's backstop covers held candidates, and the global head the tail scans is where every claim leaves
+     *       its dead index entries;</li>
      *   <li>{@code picked}: the first {@code :limit} rows of the ranked id list that nobody else holds.</li>
      * </ol>
      * Two forms steer the planner and must not be "simplified": the lane probes are row ranges (an equality on
@@ -168,6 +171,7 @@ public final class ExecutionSql {
                 SELECT coalesce(array_agg(f.id ORDER BY f.available_at), '{}') AS ids FROM (
                     SELECT t.id, t.available_at FROM task_instance t
                     WHERE t.state = 'READY' AND t.available_at <= now()
+                      AND (SELECT count(*) FROM candidates) < :limit + :slack
                     ORDER BY t.available_at LIMIT :limit + :slack) f),
             fair_ranked AS MATERIALIZED (
                 SELECT coalesce((SELECT array_agg(c.id ORDER BY (s.running + c.n)::float8 / s.weight, s.spread,
@@ -223,7 +227,8 @@ public final class ExecutionSql {
             stats AS (
                 SELECT (SELECT count(*) FROM open_lanes) AS open_lanes,
                        (SELECT count(*) FROM lanes WHERE depth > :maxTenants) > 0 AS walk_capped,
-                       (SELECT cardinality(ids) FROM fifo_tail) >= :limit + :slack AS tail_full,
+                       (SELECT count(*) FROM candidates) >= :limit + :slack
+                           OR (SELECT cardinality(ids) FROM fifo_tail) >= :limit + :slack AS tail_full,
                        (SELECT l.tenant FROM lanes l WHERE l.depth <= :maxTenants
                         ORDER BY l.depth DESC LIMIT 1) AS walk_end)
             SELECT c.*, s.open_lanes, s.walk_capped, s.tail_full, s.walk_end

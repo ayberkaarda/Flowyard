@@ -81,6 +81,7 @@ BEGIN
             SELECT coalesce(array_agg(f.id ORDER BY f.available_at), '{}') AS ids FROM (
                 SELECT t.id, t.available_at FROM task_instance t
                 WHERE t.state = 'READY' AND t.available_at <= now()
+                  AND (SELECT count(*) FROM candidates) < p_limit + p_slack
                 ORDER BY t.available_at LIMIT p_limit + p_slack) f),
         fair_ranked AS MATERIALIZED (
             SELECT coalesce((SELECT array_agg(c.id ORDER BY (s.running + c.n)::float8 / s.weight, s.spread,
@@ -116,7 +117,8 @@ BEGIN
         stats AS (
             SELECT (SELECT count(*) FROM open_lanes) AS open_lanes,
                    (SELECT count(*) FROM lanes WHERE depth > p_max_tenants) > 0 AS walk_capped,
-                   (SELECT cardinality(ids) FROM fifo_tail) >= p_limit + p_slack AS tail_full,
+                   (SELECT count(*) FROM candidates) >= p_limit + p_slack
+                       OR (SELECT cardinality(ids) FROM fifo_tail) >= p_limit + p_slack AS tail_full,
                    (SELECT l.tenant FROM lanes l WHERE l.depth <= p_max_tenants
                     ORDER BY l.depth DESC LIMIT 1) AS walk_end)
         SELECT c.*, s.open_lanes, s.walk_capped, s.tail_full, s.walk_end
