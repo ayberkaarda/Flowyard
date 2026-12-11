@@ -36,7 +36,7 @@ public record WorkerProperties(
         Long randomSeed,
         @DefaultValue("fair") ClaimPolicy claimPolicy,
         @DefaultValue("16") int claimSlack,
-        @DefaultValue("64") int claimMaxTenants,
+        @DefaultValue("32") int claimMaxTenants,
         @DefaultValue("100ms") Duration claimRecheck) {
 
     public WorkerProperties {

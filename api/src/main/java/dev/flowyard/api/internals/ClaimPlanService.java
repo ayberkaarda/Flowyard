@@ -37,7 +37,7 @@ class ClaimPlanService {
     static final String FAIR_QUERY = ExecutionSql.CLAIM_FAIR_CANDIDATES
             .replace(":workerId", "'claim-plan'")
             .replace(":startKey", "''")
-            .replace(":maxTenants", "64")
+            .replace(":maxTenants", "32")
             .replace(":slack", "16")
             .replace(":limit", "1");
 

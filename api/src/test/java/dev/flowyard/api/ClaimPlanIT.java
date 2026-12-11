@@ -258,8 +258,8 @@ class ClaimPlanIT extends PostgresIT {
                     FROM generate_series(1, 70) g""", runId);
             JsonNode endpoint = json(get("/internals/claim-plan?policy=fair"));
             assertThat(endpoint.path("policy").asText()).isEqualTo("fair");
-            // The walk stops after 64 tenants (one lane of the 65th is read to see it; a tenant may have several lanes).
-            assertThat(endpoint.path("lanesWalked").asLong()).isBetween(64L, 200L);
+            // The walk stops after 32 tenants, the default cap (one lane of the 33rd is read to see it).
+            assertThat(endpoint.path("lanesWalked").asLong()).isBetween(32L, 200L);
             assertThat(endpoint.path("indexesUsed")).extracting(JsonNode::asText)
                     .contains("ix_task_instance_ready_fair");
             assertThat(endpoint.path("query").asText()).contains("FOR UPDATE OF t SKIP LOCKED");

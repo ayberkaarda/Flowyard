@@ -37,7 +37,7 @@ public class ClaimLoop {
     /** Default fair candidates and tail rows beyond the limit ({@code flowyard.worker.claim-slack}). */
     public static final int DEFAULT_CLAIM_SLACK = 16;
     /** Default tenants one fair claim walks ({@code flowyard.worker.claim-max-tenants}). */
-    public static final int DEFAULT_CLAIM_MAX_TENANTS = 64;
+    public static final int DEFAULT_CLAIM_MAX_TENANTS = 32;
     /** Default time a worker claims with the plain statement after a fair claim saw one open lane. */
     public static final Duration DEFAULT_CLAIM_RECHECK = Duration.ofMillis(100);
 

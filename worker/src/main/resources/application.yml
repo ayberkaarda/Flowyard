@@ -41,7 +41,7 @@ flowyard:
     # back). Slack: fair candidates and tail rows beyond the limit; max-tenants: tenants one fair claim walks.
     claim-policy: ${FLOWYARD_WORKER_CLAIM_POLICY:fair}
     claim-slack: ${FLOWYARD_WORKER_CLAIM_SLACK:16}
-    claim-max-tenants: ${FLOWYARD_WORKER_CLAIM_MAX_TENANTS:64}
+    claim-max-tenants: ${FLOWYARD_WORKER_CLAIM_MAX_TENANTS:32}
     # After a fair claim that saw one open lane (one tenant, one priority) the plain statement takes the same rows;
     # it is used until the next fair claim this long after, which is how late a newly arrived tenant can be seen.
     claim-recheck: ${FLOWYARD_WORKER_CLAIM_RECHECK:100ms}
