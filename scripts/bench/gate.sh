@@ -966,8 +966,9 @@ gate_main() {
     echo "Gate kinds: \`tps\` (branch median >= 90 % of baseline), \`rare\` (<= 125 %), \`share2\` / \`share5\` (Lock /"
     echo "LWLock share at most +2 / +5 percentage points), \`max3\` / \`max1\` (branch value <= 3 s / < 1 s), \`info\` (report only)."
     if [ "$FAIR" = 1 ]; then
-      echo "Fair scheduling (ADR 0010): \`tps85\` / \`tps80\` (>= 85 % / 80 % of baseline), \`pp3\` (at most 3 percentage"
-      echo "points below baseline), and the absolute kinds below, evaluated on this measurement alone."
+      echo "Fair scheduling (ADR 0010): \`tps85\` / \`tps80\` (>= 85 % / 80 % of baseline), \`x2\` (at most twice the"
+      echo "baseline), \`pp3\` (at most 3 percentage points below baseline), and the absolute kinds below, evaluated on"
+      echo "this measurement alone. \`empty\`: a fairness window under 3 s (fails like \`timeout\`)."
       echo
       echo "## Absolute gates"
       echo
