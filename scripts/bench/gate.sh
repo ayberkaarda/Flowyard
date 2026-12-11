@@ -853,6 +853,19 @@ absolute_gates() {
   printf '%s\n' "$out"
 }
 
+# "full", or "partial: ..." naming the options that left cases out or scaled them down. compare.sh does not give an
+# overall PASS to a partial measurement.
+run_scope() {
+  local parts=()
+  [ "${RARE_ONLY:-0}" = 1 ] && parts+=("--rare-only")
+  [ "${FAIR_ONLY:-0}" = 1 ] && parts+=("--fair-only")
+  [ "$FAIR" = 1 ] || parts+=("--no-fair")
+  [ "$RARE" = 1 ] || [ "${FAIR_ONLY:-0}" = 1 ] || parts+=("--no-rare")
+  [ "${FAIR_CASES:-all}" = all ] || parts+=("--fair-cases $FAIR_CASES")
+  [ "$FAIR_SCALE" = 1 ] || parts+=("--fair-scale $FAIR_SCALE")
+  if [ "${#parts[@]}" -eq 0 ]; then echo full; else local IFS=,; echo "partial: ${parts[*]}"; fi
+}
+
 gate_main() {
   local w n rep probe_w probe_n max_n=0 started_workers
   for n in $GATE_TASKS; do
@@ -902,10 +915,15 @@ gate_main() {
   fi
 
   # ---- report
-  local tsv="${OUT%.*}.tsv" m med table
+  local tsv="${OUT%.*}.tsv" m med table policy scope
+  # The claim policy the workers ran with: the fair claim needs scheduling_tenant (a baseline without it claims FIFO).
+  if has_fair; then policy="${FYBENCH_WORKER_CLAIM_POLICY:-fair}"; else policy="fifo (no scheduling_tenant)"; fi
+  scope="$(run_scope)"
   mkdir -p "$(dirname "$OUT")"
   {
     printf '# label\t%s\n' "$LABEL"
+    printf '# claim_policy\t%s\n' "$policy"
+    printf '# scope\t%s\n' "$scope"
     printf 'metric\tkind\tmedian\tvalues\n'
     for m in "${GORDER[@]}"; do
       med="$(gmedian "$m")"
@@ -935,6 +953,7 @@ gate_main() {
     echo "- Workers [$WORKERS] x concurrency $CONCURRENCY; throughput runs of [$GATE_TASKS] independent \`echo\` tasks;"
     echo "  $PARALLEL_RUNS concurrent runs splitting $PARALLEL_TASKS tasks; warm-up $WARMUP tasks per worker count."
     echo "- Worker idle poll backoff bounded at $MAX_POLL (FLOWYARD_WORKER_MAX_POLL_INTERVAL)."
+    echo "- Claim policy: $policy. Scope: $scope."
     echo "- $REPEAT repetition(s); every value is the median over them."
     echo "- Probe run ($probe_w workers, $probe_n tasks): wait sampler, completion timer, WAL, history check."
     echo "- Rare paths: wide promotion of $RARE_CHILDREN children, cancel and requeue of $RARE_TASKS-task runs;"
