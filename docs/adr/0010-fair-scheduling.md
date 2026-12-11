@@ -757,8 +757,9 @@ Throughput and waiting (relative to `main`):
   90 % of `main`.
 - **Large backlog**: one run of 100,000 `echo` tasks, 8 workers: tasks/s at least 90 % of `main`, claim p99 at most
   twice `main`'s. This is the case where a claim that grows with the backlog would show.
-- **Waiting** (probe run, 8 workers, 8,000 tasks): `Lock` share at most +2 percentage points, `LWLock` share at
-  most +5 percentage points.
+- **Waiting** (probe run, 8 workers, 8,000 tasks): `Lock` share at most +2 percentage points, `Lock` + `LWLock`
+  share at most +5 percentage points. The second bound was the `LWLock` share alone until gate run 5, and was
+  changed after that run failed it; see [Gate changes after a failed run](#gate-changes-after-a-failed-run).
 - **Rare paths** (wide promotion of 2,000 children, cancel and requeue of a 10,000-task run): at most 125 % of
   `main` (the new index takes an entry for every row promoted or requeued into `READY`).
 - **Spread**: 2,000 `echo` tasks as 64 runs of 64 workflows, 8 workers (64 tenants on the branch, 64 workflows in
@@ -837,7 +838,8 @@ cases, claim p50 per case, and F2's utilisation over the whole drain.
 
 The first full gate run (`compare2`: `main` against the branch at the time, same host) failed ten gates. Two of
 the changes made afterwards touch how a gate is judged rather than the code, so they are recorded here with the
-failing numbers. No threshold was loosened otherwise.
+failing numbers. No threshold was loosened otherwise. A third change, to the waiting gate after gate run 5, is
+recorded the same way below.
 
 **Spread claim p99: from `max:5` ms to at most twice `main`'s (`x2`).** The failed run measured 12.30 ms on the
 branch against 7.18 ms on `main` (171 %); its p50 was 3.04 ms against 0.89 ms (342 %). The new bound passes that
@@ -879,6 +881,52 @@ original window is restored (above), and the whole drain is reported only.
 **F2 and F3 windows** start 2 s after the last tenant's first claim instead of the first; see the note above. This
 measures the defined quantity ("while all are backlogged") more exactly, keeps the bounds and is applied
 identically on both sides; on `main` the window is negative and the values are `empty` (contrast only).
+
+**Waiting: the `Lock` + `LWLock` share instead of the `LWLock` share alone (gate run 5).** Gate run 5
+(`gate-baseline5` against `gate-m5-branch5`, after deviation 29) passed every gate but this one: `LWLock` share
+57.25 % on the branch against 48.19 % on `main` (+9.06 points, bound +5), while the `Lock` share fell from 9.91 to
+3.83 % (-6.08) and `w8.n8000` ran at 100.5 % of `main`. The new rule passes that run, so it is suspect by default.
+It stands for these reasons:
+
+- The `LWLock` share alone does not measure added waiting on this host. The probe run is commit-bound (the ceiling
+  is `LWLock:WALWrite`, about half of the active samples; ADR 0004, ADR 0009), and the metric is a share of the
+  active samples: a backend that no longer waits on a row lock reaches its commit sooner and waits there. `main`
+  against `main` fails the old gate: `main` in its fast mode (a w8-only sequence) against `gate-baseline5` read
+  `Lock` 3.83 against 9.91 % (-6.08) and `LWLock` 54.04 against 48.19 % (+5.85, FAIL), together -0.44 points.
+- The branch's shift is that redistribution, measured by event. A sampler that also recorded `wait_event` and the
+  statement, in four interleaved rounds of the probe run (about 16,500 samples per side), counted `Lock` +
+  `LWLock` samples of 8,817 and 9,051 on `main` and 8,853 and 9,025 on the branch, CPU 6,114 and 6,161 against
+  6,003 and 6,902. `main` waits about 1,250 samples per round on `Lock:transactionid` in the `task_log` insert,
+  whose foreign-key check waits on task rows its `CLAIM ... FOR UPDATE` holds (it locks rows a concurrent claim
+  has just taken, then rechecks them); on the branch that wait falls to about 440. The time moves to
+  `LWLock:WALWrite` (commit flushing, the same statements on both sides) and `LWLock:BufferContent` (mostly the
+  unchanged completion lock statement, which reads the whole run, and the `task_log` insert). The claims' own
+  `LWLock` samples are their commit and their pages, as on `main`: 1,291 for the two claim functions against 1,073
+  for `CLAIM` in the first round.
+- The two shares move against each other from run to run: gate run 4 (the branch in its slow mode) `Lock` +1.68,
+  `LWLock` -9.46; gate run 5 `Lock` -6.08, `LWLock` +9.06. Their sum moved -9.20 and +3.71 points.
+- The bound is not fitted: +5 points is the bound stated for the `LWLock` share before any measurement, now
+  applied to the sum. The two old gates together let the sum rise by up to 7 points; this one allows 5. The
+  `Lock` gate is unchanged, so a new row-lock wait still fails at +2 points. The bound is not tightened below 5
+  either: run 5 reads +3.71, and a bound chosen from it would be fitted in the other direction.
+- It changes no other verdict on record: gate runs 1 to 4 pass the combined gate as they passed the separate ones
+  (-4.10, -7.09, +0.65 and -9.20 points), and every other line of their comparison is unchanged.
+
+What the combined gate cannot see is an `LWLock` rise offset by an equal `Lock` fall in the same change, which is
+the redistribution above, not added waiting. An `LWLock` rise without such a fall still fails at +5 points, and a
+cost in CPU or WAL still fails the throughput gates. The `LWLock` share stays in every report (`wait.lwlock_pct`,
+report only). Run 5's margin is not wide: +3.71 points, with one branch repetition at 70.78 % (the others 55.8
+to 64.7 %); the interleaved rounds put the branch 0.4 to 3.1 points above `main`.
+
+Rejected: rewriting the completion lock statement to reach the task by primary key and the children through
+`(run_id, task_key)` (it changes an ADR 0004/0005 lock-order statement every completion runs, to move a share
+back, and the shift would likely go to `WALWrite` instead; its scan per completion is an open point below); an
+absolute gate on waiting time per task (at a commit ceiling it grows with the number of sessions queued there, it
+varies 20.4 to 23.2 ms per task between `main` runs alone, and its bound would be chosen now); committing claims
+asynchronously (a durability change, not a gate question).
+
+`gate.sh` measures `wait.lock_lwlock_pct` per repetition from the same samples; `compare.sh` derives it for
+reports written before, from their per-repetition `Lock` and `LWLock` shares, and says so in its output.
 
 `compare.sh` gains absolute gate kinds (`max`, `min`, `band`) for the fairness gates. The fairness and new
 throughput cases run when `scheduling_tenant` exists, otherwise `n/a`. The rare-path SQL in `gate.sh` is
@@ -1044,9 +1092,14 @@ Where the implementation differs from the text above, and why.
 | 27 | Upgrade | Migrate (start the API) before upgrading workers: a worker of this version calls `flowyard_claim_fair` (V16) and cannot claim on a database without it; it backs off and retries until the migration ran. | Only the API runs Flyway; this branch's workers need V15 (the scheduling columns) anyway. |
 | 28 | Claim loop | A short fair claim with `tail_full` is followed by a second fair claim before the plain backstop. | Gate F3 failed on the full run (worst deviation 0.179; repetitions 0.283 / 0.179 / 0.005). The deviating tenant was always the first-created one (weight 1, oldest rows), over-served by 18 to 30 %, in the repetitions with low utilisation. There the whole pool paused for about 200 ms (no worker claimed), the slots freed together, the burst of fair claims came back short and the plain backstop gave their slots to that tenant: in F3-only runs of the old loop, the three failing repetitions of six had 39 to 83 claims of 3 or more rows of that tenant alone inside the window (none in the passing ones) and 1,186 backstop hits in all. With the second fair claim: six repetitions, worst deviation 0.005 to 0.017 (also at 86.8 % utilisation), no such claim inside the window, 8 backstop hits. Reproduced by `FairClaimIT.aClaimShortBecauseConcurrentClaimsHeldItsCandidatesIsRefilledInFairOrder` (all 8 slots to the weight-1 tenant before, to the weight-4 tenant after). The pauses themselves hit both policies and are not addressed here. |
 | 29 | Claim | `flowyard_claim_fair` and the new `flowyard_claim_lane` (V16) plan without sorts and without JIT; `picked` and the updates test the state as `(state = 'READY') IS TRUE` and the updates take the ids as an array; plain mode calls `flowyard_claim_lane`. | Root cause of the single-tenant throughput "slow mode" (gate run 4: `w1.n8000` 81.8 %, `w8.n8000` 77.4 %): with statistics taken while nothing was READY, every fair claim and lane claim read the whole READY set (see [Planning](#planning)); `main`'s plain `CLAIM` has the same exposure once per claim, the branch had it two to three times per fair claim and once per lane claim. Interleaved A/B on one host (medians of 5, two rounds; `main` / before / after): `w1.n8000` 600, 595 / 468, 475 / 666, 644 tasks/s (repetitions below 550: 2, 6, 3 of 10); `w8.n8000` 900, 845 / 759, 762 / 923, 916; large backlog p99 50, 48 / 60, 126 / 51, 49 ms (first repetition; second 47, 46 / 51, 250 / 52, 51). F1 to F7 unchanged (F3 worst deviation 0.002 to 0.003, F7 fallbacks 0). |
+| 30 | Gates | The second waiting gate is the `Lock` + `LWLock` share (`wait.lock_lwlock_pct`, at most +5 points), not the `LWLock` share alone, which is report only; the `Lock` share gate (+2 points) is unchanged. | Changed after gate run 5 failed it (`LWLock` +9.06 points with `Lock` -6.08, sum +3.71): at the commit ceiling the `LWLock` share rises when `Lock` waits fall, and `main` against `main` failed it. See [Gate changes after a failed run](#gate-changes-after-a-failed-run). |
 
 Open points from the review of the gate round (low, not blocking):
 
+- The completion lock statement (`id = $2 OR task_key IN (...)`, ADR 0004/0005) reads every row of the run, about
+  4,000 buffers per completion in the 8,000-task probe run, on `main` as on the branch; it is the largest part of
+  the `LWLock:BufferContent` waits of that run. Reaching the task by primary key and the children through
+  `(run_id, task_key)` is a change of its own, outside fair scheduling.
 - `GET /internals/claim-plan?policy=fair` explains the selection with literals (a custom plan), and `ClaimPlanIT`
   pins the generic plan of the selection only; the worker runs the generic plan of the whole function body. A
   planner change that affects only the generic plan of the parameterised `LIMIT p_limit + p_slack` would not show in
