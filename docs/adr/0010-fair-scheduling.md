@@ -741,9 +741,8 @@ Throughput and waiting (relative to `main`):
 - **Spread**: 2,000 `echo` tasks as 64 runs of 64 workflows, 8 workers (64 tenants on the branch, 64 workflows in
   one FIFO on `main`): at least 85 % of `main`, claim p99 at most twice `main`'s claim p99 in the same case on the
   same host. This case pays for the lanes by design; its threshold is lower than the others' and stated here.
-  (Amended after the first gate run: the bound was an absolute 5 ms, taken from the container measurement of about
-  1.5 ms per claim; on the benchmark host `main`'s plain claim alone has a p99 of 7.2 ms in this case, so an
-  absolute bound measured the host, not the claim. The relative bound is the one the large-backlog case uses.)
+  The p99 bound was an absolute 5 ms before the first gate run and was changed after that run failed it; see
+  [Gate changes after a failed run](#gate-changes-after-a-failed-run).
 - **Many tenants**: the same with 300 runs of 300 workflows (more than `claim-max-tenants`): at least 80 % of
   `main`, and every run's first claim at most 2 s after its creation.
 - **Held snapshot**: the spread case with a `REPEATABLE READ` session holding one snapshot for its whole duration,
@@ -772,8 +771,8 @@ clock.
 - **F5 priority**: one tenant with a backlog of 5,000 priority 5 tasks; a run of 100 priority 9 tasks created 3 s
   later: its queue wait p99 at most 1 s.
 - **F6 pool utilisation**: in F2, busy slot-seconds divided by (64 x window) at most 3 percentage points below
-  `main`'s same scenario. The window is the same on both sides: from 2 s after the first claim of F2's runs to 1 s
-  before the last one (see the note on windows below).
+  `main`'s same scenario. The window is F6's own, the same rule on both sides: from 2 s after the first claim to 1 s
+  before the first of F2's tenants stops being backlogged (see the notes below).
 - **F7 small tenant at the head**: A has 20,000 tasks, and 50 tenants with 3 tasks each are created during A's
   backlog, one every 200 ms. Pool utilisation as in F6, at most 3 points below `main`; fair claims followed by the
   fallback at most 1 % of claims; every small tenant's first claim at most 0.5 s after creation.
@@ -788,18 +787,75 @@ Notes on the windows and bounds (changed after the first gate run; the threshold
   without this window question: `FairSchedulingLoadIT.fourTenantsShareTheSlotsByWeight` creates all tenants before
   the workers start, so its window has no lone-tenant start, and it failed before the fix (Jain 0.92 to 0.98) and
   passes after (0.9996).
-- *F6 uses a window that exists under both policies.* F6 compares with `main`, where F2's tenants never run at the
-  same time (first-in, first-out drains A before B starts), so "both backlogged" is empty there and the comparison
-  was `n/a` or compared different periods. The window is now the drain of both runs, the same rule on both sides,
-  and utilisation keeps its definition (busy slot-seconds over 64 x window). On the branch it covers the shared
-  period and B's tail; on `main` A's drain and then B's.
-- *Claim p99 bounds are relative to `main` on the same host* (spread and large backlog), as explained in the spread
-  bullet above. The bench also gained an A/B switch (`FYBENCH_WORKER_CLAIM_POLICY=fifo`) to compare both policies on
-  one build; it is not used by the gate and has no effect on a baseline.
+- *F6 keeps the window of the original gate*: from 2 s after the first claim to 1 s before the first tenant stops
+  being backlogged. It is not F2's window: on `main` F2's tenants never are backlogged together (first-in,
+  first-out drains A before B starts), so F2's window is negative there, while F6's is A's drain (94.99 % in the
+  failed run). On the branch F6's window is the period the two tenants share the pool (B's first claim falls inside
+  the first 2 s). Both are periods in which the whole pool has work, so F6 compares the fair claim under two
+  tenants with the plain claim, the quantity it exists for. The whole drain of both runs is reported as
+  `f6.drain_utilisation_pct` (report only); see [Gate changes after a failed run](#gate-changes-after-a-failed-run)
+  for why it is not the gate.
+- *An empty window fails.* A fairness window (F2, F3, F6) shorter than 3 s, or negative, has no share to judge; its
+  metric reads `empty`, which fails the gate like `timeout`, and a median over repetitions is `empty` when any
+  repetition is.
+- *Claim p99 bounds are relative to `main` on the same host* (spread and large backlog, kind `x2`). The bench also
+  gained an A/B switch (`FYBENCH_WORKER_CLAIM_POLICY=fifo`) to compare both policies on one build; gate mode refuses
+  it without `--ab`, and every report records the claim policy it ran with.
+- *A verdict needs a full run.* `compare.sh` fails a gate that the baseline (or its list of the known gates) has and
+  the branch did not measure, and a gated value that is not a number (`n/a`, `timeout`, `empty`). Reports record
+  their scope; a partial one (`--fair-only`, `--fair-cases`, `--rare-only`, `--no-fair`, `--no-rare`,
+  `--fair-scale`) never compares as PASS (`--partial` reads it and exits 3).
 
 Report only: WAL bytes per task (the new index entries), the size of `ix_task_instance_ready_fair` at the end of
 the probe run, the fallback and tail counters per case, lanes walked per claim in the spread and many-tenants
-cases.
+cases, claim p50 per case, and F2's utilisation over the whole drain.
+
+### Gate changes after a failed run
+
+The first full gate run (`compare2`: `main` against the branch at the time, same host) failed ten gates. Two of
+the changes made afterwards touch how a gate is judged rather than the code, so they are recorded here with the
+failing numbers. No threshold was loosened otherwise.
+
+**Spread claim p99: from `max:5` ms to at most twice `main`'s (`x2`).** The failed run measured 12.30 ms on the
+branch against 7.18 ms on `main` (171 %); its p50 was 3.04 ms against 0.89 ms (342 %). The new bound passes that
+value, so the change is treated as suspect by default. It stands, with factor 2, for these reasons:
+
+- The absolute bound measured the host. On the benchmark host `main`'s plain claim alone has a p99 of 7.18 ms in
+  this case, and the branch's own FIFO policy on the same build 7.6 to 16 ms per repetition (interleaved A/B runs);
+  no claim could meet 5 ms there. Every other cost gate is relative to `main` on the same host.
+- The factor is not new: 2 is the factor this ADR stated before any measurement for the claim p99 of the large
+  backlog, the other case gated on claim latency. It was taken over, not fitted to the failing value.
+- It is tighter than the original bound's intent: 5 ms was set against about 1.5 ms per fair claim in the
+  container, where the plain claim took a few tenths of a millisecond ([Consequences](#consequences)), i.e. it
+  allowed several times the plain claim. Twice the plain claim allows less.
+- It is not slack for the code that goes to the gate. Interleaved A/B runs of the final claim (fair against `fifo`
+  on one build, same host, three repetitions each, two pairs) gave spread p99 medians of 15.67 against 8.23 ms
+  (1.90x) and 18.17 against 9.29 ms (1.96x). A claim whose tail is about 5 % more expensive fails it.
+- The p99 gate is kept rather than dropped because the spread case is paced by run creation (about 170 tasks/s):
+  its throughput gate cannot see the claim's cost, only the latency can.
+- It is not tightened below 2: no figure stated before the run supports a lower factor, and choosing one from the
+  A/B ratios now would fit the bound to the data in the other direction.
+- Claim p50 stays report only. Before any run this ADR accepted that every fair claim costs several times the
+  plain one and left that cost to the throughput gates; the measured p50 ratio (about 2x in the A/B runs, 3.4x in
+  the failed run, before the one-call function) is within that stated expectation. A p50 bound chosen now would be
+  another threshold set after a failure.
+- The held-snapshot p99 keeps its absolute 20 ms, as stated before the run. It passed (13.70 ms against `main`'s
+  7.70 ms, which twice `main` would also have passed); changing it now would be a second change after a run, with
+  no failure asking for it.
+- The claim histogram counts every claim the loop sends: fair claims, plain-mode lane claims and backstop claims.
+  In the spread case 64 tenants are open, so plain mode is rare there; in the large backlog most claims are lane
+  claims. Splitting the histogram by kind is an open point below.
+
+**F6 window: a widening reverted.** Between the failed run (F6 −4.14 points: 90.85 % against 94.99 %) and the
+review, F6's window was widened to the whole drain of both runs, on the claim that the original window was empty
+on `main`. It was not: the original window is A's drain on `main` and gave 94.99 %. The wider window added B's lone
+tail after A finished, single-lane work that costs what `main` costs; with F2's sizes that is about a third of the
+window, which dilutes a loss in the shared period by about a third (a 4.5-point loss reads as about 3). The
+original window is restored (above), and the whole drain is reported only.
+
+**F2 and F3 windows** start 2 s after the last tenant's first claim instead of the first; see the note above. This
+measures the defined quantity ("while all are backlogged") more exactly, keeps the bounds and is applied
+identically on both sides; on `main` the window is negative and the values are `empty` (contrast only).
 
 `compare.sh` gains absolute gate kinds (`max`, `min`, `band`) for the fairness gates. The fairness and new
 throughput cases run when `scheduling_tenant` exists, otherwise `n/a`. The rare-path SQL in `gate.sh` is
@@ -943,7 +999,7 @@ Where the implementation differs from the text above, and why.
 | 5 | Sample and overview | `scheduling_sample` has `available_by_priority jsonb` (available rows per lane, each capped); the overview adds `lanes`, `delayedCapped`, `fairSlots`, `sampleAgeMillis`, `sampleIntervalMillis`, `readyCountCap` and `?tenant=`. | Requested for the dashboard's per-tenant priority view and staleness hint. One sample still costs at most `cap` index entries per lane and direction. |
 | 6 | Weights | `DELETE /scheduling/tenants/{tenant}` is idempotent (`204` also without a row). | "Back to weight 1" holds either way. |
 | 7 | Triggers | A webhook mapping named `tenant` or `priority` is refused on create and update; triggers stored before keep firing (their mapped values only ever were params). | Test 14 asks for the refusal; refusing at firing time would turn an old trigger into failed firings. |
-| 8 | Bench | The new gate kinds are `tps85`, `tps80`, `pp3` (relative) and `max:L`, `min:L`, `band:LO:HI` (absolute, on the branch value); `compare.sh` gives each a verdict and `gate.sh` also tables the absolute ones in its report. The large-backlog claim p99 bound ("at most twice main's") is reported, not judged by a script. | One kind per threshold keeps the TSV self-describing. |
+| 8 | Bench | The new gate kinds are `tps85`, `tps80`, `pp3` (relative) and `max:L`, `min:L`, `band:LO:HI` (absolute, on the branch value); `compare.sh` gives each a verdict and `gate.sh` also tables the absolute ones in its report. The claim p99 bounds relative to `main` are the kind `x2` (large backlog, and spread since deviation 20). | One kind per threshold keeps the TSV self-describing. |
 | 9 | Bench | The large-backlog and fairness cases insert their runs with SQL (one workflow registered with one task, then the run and its rows), without the scheduling columns, so the V15 insert triggers give them their tenant. | No API request carries 100,000 or 20,000 tasks within the definition limits; the same SQL runs on the baseline. |
 | 10 | Tests | Test 11 (herding) asserts at least 3 tenants per round for each of four worker-id sets and a mean of at least 4.5, not 5 for one set. | The tie hash spreads like independent draws (8 over 8 tenants: about 5.3 distinct on average); one fixed set of ids can land on 4. A tenant-key tie-break gives 1. |
 | 11 | Tests | Test 8 is the mixed exactly-once test (8 workers, half `fifo`, 10 tenants, weights changed every 3 ms, `pg_stat_database.deadlocks` unchanged); cancels, requeues and `pg_locks` sampling are covered by the existing `CompletionLockingIT`, which runs with the fair policy now (the default of `ClaimLoop.Settings`). Test 16 is covered by the history suites running under the fair policy plus the `RUN_CREATED.scheduling` check; test 20 (HA) by the existing failover suites, the claim needing no leader. Test 22 (web) belongs to the dashboard step. | Scope of this step; every existing worker test now runs the fair claim. |
@@ -955,8 +1011,22 @@ Where the implementation differs from the text above, and why.
 | 17 | Claim | `quota` water-fills `L + slack` slots and reads `k` rows per lane (was `L` slots and `k + slack` rows per lane). | Gate F3 root cause, see [What the order is](#what-the-order-is): held rows were replaced by more rows of the same tenant. Reproduced by `FairSchedulingLoadIT.fourTenantsShareTheSlotsByWeight` (weights 1/1/2/4: Jain 0.92 to 0.98 and the weight-4 tenant at 0.73 to 0.89 of its share before, 0.9996 and every tenant within 3 % after). |
 | 18 | Claim loop | One open lane: plain `CLAIM` for `claim-recheck` (100 ms); backstop only when `tail_full`; the statement returns its walk statistics, also when it claims nothing. | See [Empty claims](#empty-claims) and [One open lane](#one-open-lane): the backstop ran after every idle poll and every claim at the end of a run (1.8 to 2 times the claim statements), and single-tenant claims paid for the walk. |
 | 19 | Claim | The fair claim runs with a generic plan, as one call of the function `flowyard_claim_fair` (V16) whose body is `CLAIM_FAIR` (see [Planning](#planning)). | Planning dominated its cost; the function makes setting the plan mode and claiming one round trip. |
-| 20 | Gates | Spread claim p99: at most twice `main`'s in the same case (`x2`), not 5 ms; the large-backlog p99 bound is judged the same way. F2, F3 and F6 windows start 2 s after the last tenant's first claim. | The 5 ms bound measured the host (`main`'s plain claim alone: 7.2 ms p99 there). The fixtures are created one after the other, so the old window started while one tenant ran alone; F3's 0.67 "worst deviation" in the confirmation run was partly that. |
+| 20 | Gates | Spread claim p99: at most twice `main`'s in the same case (`x2`), not 5 ms; the large-backlog p99 bound is judged the same way. F2 and F3 windows start 2 s after the last tenant's first claim; F6 keeps the original window. | Changed after a failed run: see [Gate changes after a failed run](#gate-changes-after-a-failed-run) for the numbers and the reasons. The fixtures are created one after the other, so the old F2/F3 window started while one tenant ran alone; F3's 0.67 "worst deviation" in the confirmation run was partly that. |
 | 21 | Claim | `claim-max-tenants` defaults to 32 (was 64). | A lever of [Cost gates](#cost-gates): with 64 open tenants the walk of 64 cost about 0.6 ms of a 1.8 ms claim in the container (1.2 ms at 32 and at 16); one claim takes at most `L + slack` rows anyway, and rotation still reaches every tenant within a few claims (test 12, gate "Many tenants"). Fairness holds among the 32 tenants a claim sees. |
 | 22 | Bench | `lanes_walked` in the spread cases is the largest of samples taken every 8 run creations; it reads 0 on the benchmark host because those cases are paced by run creation (about 170 tasks/s), so no backlog exists when it samples. | The endpoint itself reports the walk (1 lane for the 100,000-task backlog, 32 for 70 tenants in `ClaimPlanIT`). |
 | 23 | Claim | `fifo_tail` is read only when the fair candidates are fewer than `L + slack` (a one-time filter); `tail_full` is true when either the candidates or the tail reached `L + slack`. Work conservation when every candidate is held is then the loop's backstop's (it runs because `tail_full` is true), not the tail's. | Measured during F2 on the benchmark host: the tail's index scan over the global head of `ix_task_instance_ready`, where every claim leaves dead entries, was 250 to 300 of about 700 buffers and up to 12 ms of a fair claim, and it is not needed when `L + slack` fair candidates exist. |
 | 24 | Claim loop | Plain mode claims with `CLAIM_LANE` through the fair index instead of `CLAIM`. | See [One open lane](#one-open-lane): `CLAIM` left the fair index's lane head full of dead entries for the next fair claims. |
+| 25 | Bench | `compare.sh` fails unmeasured and non-numeric gates and partial runs; reports carry `# claim_policy` and `# scope`; F2, F3 and F6 read `empty` on a window under 3 s. | Review of the gate round: a subset run compared as "all measured gates PASS" against a full baseline, and a negative window gave a share. |
+| 26 | Schema | V16 pins the function's `search_path` to the schema the migration runs in, then `pg_temp` (an `ALTER FUNCTION` after the body, so the body stays `CLAIM_FAIR`). `EXECUTE` keeps PostgreSQL's default grant to `PUBLIC`, like the trigger functions (`scripts/db/init-roles.sh`); the function runs as the caller. A later change of its `RETURNS TABLE` needs `DROP FUNCTION` first. | Its unqualified tables would otherwise resolve through the caller's `search_path`. |
+| 27 | Upgrade | Migrate (start the API) before upgrading workers: a worker of this version calls `flowyard_claim_fair` (V16) and cannot claim on a database without it; it backs off and retries until the migration ran. | Only the API runs Flyway; this branch's workers need V15 (the scheduling columns) anyway. |
+
+Open points from the review of the gate round (low, not blocking):
+
+- `GET /internals/claim-plan?policy=fair` explains the selection with literals (a custom plan), and `ClaimPlanIT`
+  pins the generic plan of the selection only; the worker runs the generic plan of the whole function body. A
+  planner change that affects only the generic plan of the parameterised `LIMIT p_limit + p_slack` would not show in
+  either. Explaining the same `PREPARE` / `force_generic_plan` form in the endpoint is the fix.
+- `flowyard_claim_duration_seconds` mixes fair, lane and backstop claims; a `kind` tag would let the gates read
+  the fair claim alone and F7's fallback share be taken over fair claims only.
+- `lanes_walked` reads 0 in the spread cases (deviation 22); a worker-side counter of the `open_lanes` each claim
+  already returns would show the real walk.
