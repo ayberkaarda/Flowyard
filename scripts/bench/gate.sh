@@ -503,7 +503,9 @@ fixture_run() { # workflow handler count input [priority]
   register "$1" "{\"key\":\"seed\",\"handler\":\"echo\"}"
   local cols="" vals=""
   if [ -n "${5:-}" ] && has_fair; then cols=", priority"; vals=", $5"; fi
+  # One transaction: a committed RUNNING run without its tasks would be finished by the sweep as SUCCEEDED.
   psql_script <<SQL | tail -1
+BEGIN;
 INSERT INTO run (id, workflow_def_id, state, params$cols)
 SELECT gen_random_uuid(), d.id, 'RUNNING', '{}'$vals FROM workflow_def d WHERE d.name = '$1'
 RETURNING id \gset
@@ -511,6 +513,7 @@ INSERT INTO task_instance (run_id, task_key, handler, state, attempt, max_attemp
                            input)
 SELECT :'id', 't' || g, '$2', 'READY', 0, 3, clock_timestamp(), :'id' || ':t' || g, '$4'::jsonb
 FROM generate_series(1, $3) g;
+COMMIT;
 SELECT :'id';
 SQL
 }
