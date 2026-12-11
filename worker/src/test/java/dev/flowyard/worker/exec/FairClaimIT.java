@@ -407,6 +407,97 @@ class FairClaimIT extends ExecutionIT {
         }
     }
 
+    @Test
+    void theTailIsReadOnlyWhenTheFairCandidatesFallShort() throws Exception {
+        // "solo" is the only tenant a walk of one reaches; "zz" lies beyond it with the oldest rows of all, so only
+        // the FIFO tail could rank them.
+        UUID solo = run("solo", 5);
+        UUID zz = run("zz", 5);
+        ready(solo, "solo", 5, 40, 60_000);
+        ready(zz, "zz", 5, 3, 120_000);
+        int slack = ClaimLoop.DEFAULT_CLAIM_SLACK;
+        try (Connection holder = DATA_SOURCE.getConnection()) {
+            holder.setAutoCommit(false);
+            // Every fair candidate (limit 1 + slack rows of the one walked lane) is held.
+            lock(holder, "SELECT id FROM task_instance WHERE tenant = 'solo' AND state = 'READY' "
+                    + "ORDER BY available_at LIMIT " + (1 + slack) + " FOR UPDATE");
+            TaskStore.FairClaim skipped = store.claimFair("tl", 1, LEASE_30S, slack, 1, "");
+            assertThat(skipped.walkCapped()).isTrue();
+            assertThat(skipped.tasks()).as("the tail was not read: zz's rows were not ranked").isEmpty();
+            assertThat(skipped.tailFull()).as("rows may be left over, so the loop's backstop runs").isTrue();
+            // The plain claim, the backstop, scans past the held rows.
+            assertThat(store.claim("tl", 1, LEASE_30S)).hasSize(1)
+                    .allSatisfy(t -> assertThat(t.runId()).isEqualTo(zz));
+            holder.rollback();
+        }
+        cleanSlate();
+
+        // Fewer candidates than limit + slack: the tail is read, takes the rows beyond the walk, and is not full.
+        UUID few = run("few", 5);
+        UUID far = run("zz-far", 5);
+        ready(few, "few", 5, 5, 60_000);
+        ready(far, "zz-far", 5, 3, 120_000);
+        try (Connection holder = DATA_SOURCE.getConnection()) {
+            holder.setAutoCommit(false);
+            lock(holder, "SELECT id FROM task_instance WHERE tenant = 'few' AND state = 'READY' FOR UPDATE");
+            TaskStore.FairClaim read = store.claimFair("tl", 4, LEASE_30S, slack, 1, "");
+            assertThat(read.tasks()).hasSize(3).allMatch(t -> "zz-far".equals(t.tenant()) && t.fromTail());
+            assertThat(read.tailFull()).as("the tail held every available row").isFalse();
+            holder.rollback();
+        }
+    }
+
+    @Test
+    void theBackstopIsTheOnlyRescueWhenEveryFairCandidateIsHeld() throws Exception {
+        // One big lane: the fair candidates are its limit + slack oldest rows, all held, so the tail is skipped and
+        // only the loop's plain backstop reaches the rows behind them.
+        UUID big = run("one-big", 5);
+        ready(big, "one-big", 5, 60, 60_000);
+        try (Connection holder = DATA_SOURCE.getConnection()) {
+            holder.setAutoCommit(false);
+            List<UUID> heldIds = new ArrayList<>();
+            try (Statement s = holder.createStatement(); ResultSet rs = s.executeQuery(
+                    "SELECT id FROM task_instance WHERE tenant = 'one-big' AND state = 'READY' ORDER BY available_at "
+                            + "LIMIT " + (1 + ClaimLoop.DEFAULT_CLAIM_SLACK) + " FOR UPDATE")) {
+                while (rs.next()) {
+                    heldIds.add(rs.getObject(1, UUID.class));
+                }
+            }
+            SimpleMeterRegistry registry = new SimpleMeterRegistry();
+            WorkerTelemetry telemetry = new WorkerTelemetry(registry, OpenTelemetry.noop(), "rescue");
+            List<TaskStore.FairClaim> fairClaims = new CopyOnWriteArrayList<>();
+            TaskStore recording = new TaskStore(JdbcClient.create(DATA_SOURCE),
+                    new TransactionTemplate(new DataSourceTransactionManager(DATA_SOURCE))) {
+                @Override
+                public FairClaim claimFair(String workerId, int limit, Duration lease, int slack,
+                        int maxTenants, String startKey) {
+                    FairClaim claim = super.claimFair(workerId, limit, lease, slack, maxTenants, startKey);
+                    fairClaims.add(claim);
+                    return claim;
+                }
+            };
+            List<UUID> ran = new CopyOnWriteArrayList<>();
+            HandlerRegistry handlers = HandlerRegistry.of(Map.of("echo", context -> {
+                ran.add(context.taskId());
+                return null;
+            }));
+            ClaimLoop loop = startWorker("rescue", new ClaimLoop.Settings(1, Duration.ofMillis(50),
+                    Duration.ofMillis(200), LEASE, Duration.ofSeconds(5)), HEARTBEAT, handlers, recording, telemetry);
+            long deadline = System.nanoTime() + Duration.ofSeconds(10).toNanos();
+            while (ran.size() < 5 && System.nanoTime() < deadline) {
+                Thread.sleep(20);
+            }
+            loop.stop();
+            assertThat(ran).as("tasks run through the backstop").hasSizeGreaterThanOrEqualTo(5)
+                    .doesNotContainAnyElementsOf(heldIds);
+            assertThat(fairClaims).isNotEmpty()
+                    .allSatisfy(c -> assertThat(c.tasks()).as("every fair candidate is held").isEmpty())
+                    .allMatch(TaskStore.FairClaim::tailFull);
+            assertThat(registry.get("flowyard.claim.fallbacks").counter().count()).isGreaterThanOrEqualTo(5);
+            holder.rollback();
+        }
+    }
+
     private static void lock(Connection c, String sql) throws Exception {
         try (Statement s = c.createStatement(); ResultSet rs = s.executeQuery(sql)) {
             while (rs.next()) {
