@@ -437,7 +437,8 @@ default mode: its generic plan is worse than its custom one.
 When a fair claim saw exactly one open lane (one tenant, one priority) and a complete walk (`walk_capped` false),
 the fair order is `CLAIM`'s order. The worker then claims with `CLAIM` itself for `flowyard.worker.claim-recheck`
 (100 ms) before the next fair claim looks again. This makes a single-tenant workload cost what it cost before
-(gate: single-tenant throughput at 1 worker went from 78 % of `main` to 104 %), and delays a newly arriving tenant
+(1 worker, 2,000 tasks: 531 tasks/s in the first gate run against `main`'s 681, 709 after; at 8 workers an A/B on
+one build gave 866 tasks/s fair against 878 `fifo`), and delays a newly arriving tenant
 by at most the recheck interval (F1 and F7 bound its first claim at 0.5 s). A lane that is delayed now (retries in
 backoff) and becomes available inside the interval is taken in `available_at` order instead of by priority until
 the next fair claim; with one open lane there is no other tenant to be unfair to.
@@ -927,3 +928,4 @@ Where the implementation differs from the text above, and why.
 | 19 | Claim | The fair claim runs with a generic plan (see [Planning](#planning)). | Planning dominated its cost. |
 | 20 | Gates | Spread claim p99: at most twice `main`'s in the same case (`x2`), not 5 ms; the large-backlog p99 bound is judged the same way. F2, F3 and F6 windows start 2 s after the last tenant's first claim. | The 5 ms bound measured the host (`main`'s plain claim alone: 7.2 ms p99 there). The fixtures are created one after the other, so the old window started while one tenant ran alone; F3's 0.67 "worst deviation" in the confirmation run was partly that. |
 | 21 | Claim | `claim-max-tenants` defaults to 32 (was 64). | A lever of [Cost gates](#cost-gates): with 64 open tenants the walk of 64 cost about 0.6 ms of a 1.8 ms claim in the container (1.2 ms at 32 and at 16); one claim takes at most `L + slack` rows anyway, and rotation still reaches every tenant within a few claims (test 12, gate "Many tenants"). Fairness holds among the 32 tenants a claim sees. |
+| 22 | Bench | `lanes_walked` in the spread cases is the largest of samples taken every 8 run creations; it reads 0 on the benchmark host because those cases are paced by run creation (about 170 tasks/s), so no backlog exists when it samples. | The endpoint itself reports the walk (1 lane for the 100,000-task backlog, 32 for 70 tenants in `ClaimPlanIT`). |
