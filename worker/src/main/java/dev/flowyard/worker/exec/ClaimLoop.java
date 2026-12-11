@@ -27,8 +27,8 @@ import org.slf4j.LoggerFactory;
  * claim that returns more rows than requested runs only as many as there are free slots and hands the rest back.
  *
  * <p>Under the fair policy (ADR 0010) the claim shares the slots between tenants ({@link TaskStore#claimFair}); one
- * that returns fewer tasks than asked for is followed at once by a plain claim for the rest, and the tasks either
- * returns reset the idle wait.
+ * that returns fewer tasks than asked for while rows may be left over is followed at once by a second fair claim for
+ * the rest and, if that is short too, by a plain claim; the tasks any of them returns reset the idle wait.
  */
 public class ClaimLoop {
 
@@ -235,28 +235,49 @@ public class ClaimLoop {
 
     /**
      * Backstop of the fair claim (ADR 0010, "Empty claims"): its ranked list is bounded, so concurrent claims can hold
-     * all of it while other rows are available. A short fair claim is followed at once by a plain claim for the
-     * remaining slots; what it returns counts as a hit like any claimed task. A failure of the backstop keeps the
-     * fair rows and hands back, before the next claim, whatever the lost reply may have claimed. Only a backstop that
-     * returned tasks is counted ({@code flowyard_claim_fallbacks_total}): on an empty queue it is an idle poll.
+     * all of it while other rows are available. A short fair claim is first followed by one more fair claim for the
+     * remaining slots: concurrent workers rank the same oldest rows of each tenant, so when many slots free at once
+     * (a burst after a stall) most of them come back short, and by the time they return the claims that held their
+     * rows have committed, so a second fair claim ranks the next rows in fair order. Only if that one is short too
+     * (and rows may still be left over) does a plain claim follow, whose first-in, first-out order would otherwise hand
+     * every short claim's slots to the tenant with the oldest rows. What either returns counts as a hit like any
+     * claimed task. A failure keeps the rows claimed so far and hands back, before the next claim, whatever the lost
+     * reply may have claimed. Only a plain backstop that returned tasks is counted
+     * ({@code flowyard_claim_fallbacks_total}): on an empty queue it is an idle poll.
      */
     private List<ClaimedTask> withFallback(List<ClaimedTask> fair, int free) {
+        List<ClaimedTask> all = new java.util.ArrayList<>(fair);
         long started = System.nanoTime();
+        TaskStore.FairClaim again;
+        try {
+            again = store.claimFair(workerId, free - all.size(), settings.leaseDuration(), settings.claimSlack(),
+                    settings.claimMaxTenants(), startKey);
+        } catch (RuntimeException e) {
+            unknownClaimsPending = true;
+            log.warn("Second fair claim failed for worker {}: {}", workerId, LogText.clean(e.getMessage()));
+            return all;
+        }
+        telemetry.claimed(System.nanoTime() - started, again.tasks().size());
+        telemetry.claimTailRows((int) again.tasks().stream().filter(ClaimedTask::fromTail).count());
+        startKey = nextStartKey(startKey, again.tasks(), again.walkEnd());
+        all.addAll(again.tasks());
+        if (all.size() >= free || !again.tailFull()) {
+            return all;
+        }
+        started = System.nanoTime();
         List<ClaimedTask> plain;
         try {
-            plain = store.claim(workerId, free - fair.size(), settings.leaseDuration());
+            plain = store.claim(workerId, free - all.size(), settings.leaseDuration());
         } catch (RuntimeException e) {
             unknownClaimsPending = true;
             log.warn("Fallback claim failed for worker {}: {}", workerId, LogText.clean(e.getMessage()));
-            return fair;
+            return all;
         }
         telemetry.claimed(System.nanoTime() - started, plain.size());
         if (plain.isEmpty()) {
-            return fair;
+            return all;
         }
         telemetry.claimFallback();
-        List<ClaimedTask> all = new java.util.ArrayList<>(fair.size() + plain.size());
-        all.addAll(fair);
         all.addAll(plain);
         return all;
     }

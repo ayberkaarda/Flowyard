@@ -123,16 +123,34 @@ class ClaimLoopFairPathTest {
 
     @Test
     @Timeout(30)
-    void aShortFairClaimWithAFullTailIsFollowedByThePlainBackstopForTheRest() throws Exception {
+    void aShortFairClaimWithAFullTailIsFollowedByASecondFairClaimThenThePlainBackstop() throws Exception {
         ScriptedStore store = new ScriptedStore(i -> new TaskStore.FairClaim(List.of(), 2, false, true, "a"));
-        runUntil(store, settings(2, Duration.ofMillis(100)), 5);
-        // Each fair claim asked for the free slots; the backstop follows at once for all of them.
-        for (int i = 0; i < store.calls.size() - 1; i++) {
-            if (store.calls.get(i).equals("fair")) {
-                assertThat(store.calls.get(i + 1)).as("call %d", i + 1).startsWith("plain:");
-            }
+        runUntil(store, settings(2, Duration.ofMillis(100)), 6);
+        // Every short fair claim with a full tail is followed by a second fair claim, and that one (short as well) by
+        // the plain backstop: fair, fair, plain, fair, fair, plain, ...
+        List<String> calls = List.copyOf(store.calls);
+        int rounds = calls.size() / 3;
+        assertThat(rounds).isGreaterThanOrEqualTo(2);
+        for (int r = 0; r < rounds; r++) {
+            assertThat(calls.subList(3 * r, 3 * r + 3)).as("round %d", r)
+                    .satisfies(c -> assertThat(c.get(0)).isEqualTo("fair"))
+                    .satisfies(c -> assertThat(c.get(1)).isEqualTo("fair"))
+                    .satisfies(c -> assertThat(c.get(2)).startsWith("plain:"));
         }
-        assertThat(store.calls).filteredOn(c -> c.startsWith("plain:")).hasSizeGreaterThanOrEqualTo(4);
+    }
+
+    @Test
+    @Timeout(30)
+    void aSecondFairClaimThatFillsTheSlotsLeavesNoRoomForThePlainBackstop() throws Exception {
+        // A burst: the first fair claim comes back empty (its candidates were held by concurrent claims), the second
+        // one, after those committed, gets rows in fair order. The plain claim, first-in first-out, must not run:
+        // it would give the slots to the tenant with the oldest rows.
+        ScriptedStore store = new ScriptedStore(i -> i % 2 == 0
+                ? new TaskStore.FairClaim(List.of(), 4, false, true, "a")
+                : new TaskStore.FairClaim(new java.util.ArrayList<>(List.of(task("d", 5, false))), 4, false, true,
+                        "d"));
+        runUntil(store, settings(1, Duration.ofMillis(100)), 6);
+        assertThat(store.calls).containsOnly("fair");
     }
 
     // ---- plain mode ----
