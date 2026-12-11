@@ -84,6 +84,9 @@ public class ClaimLoop {
      */
     private long plainUntil;
     private boolean plainMode;
+    /** The single open lane of plain mode. */
+    private String laneTenant;
+    private int lanePriority;
 
     public ClaimLoop(TaskStore store, TaskRunner runner, String workerId, Settings settings) {
         this.store = store;
@@ -174,6 +177,8 @@ public class ClaimLoop {
                     fair = store.claimFair(workerId, free, settings.leaseDuration(), settings.claimSlack(),
                             settings.claimMaxTenants(), startKey);
                     claimed = fair.tasks();
+                } else if (settings.claimPolicy() == ClaimPolicy.FAIR) {
+                    claimed = store.claimLane(workerId, free, settings.leaseDuration(), laneTenant, lanePriority);
                 } else {
                     claimed = store.claim(workerId, free, settings.leaseDuration());
                 }
@@ -190,10 +195,15 @@ public class ClaimLoop {
             if (fair != null) {
                 telemetry.claimTailRows((int) claimed.stream().filter(ClaimedTask::fromTail).count());
                 startKey = nextStartKey(startKey, claimed, fair.walkEnd());
-                // One open lane and nothing beyond the walk: the fair order is the plain order, so the cheaper plain
-                // statement takes the same rows until the next fair claim looks again (a new tenant waits at most
-                // claim-recheck longer for its first slot).
-                plainMode = fair.openLanes() == 1 && !fair.walkCapped();
+                // One open lane and nothing beyond the walk: the fair order is that lane's order, so the cheaper
+                // one-lane claim takes the same rows until the next fair claim looks again (a new tenant waits at
+                // most claim-recheck longer for its first slot).
+                ClaimedTask any = claimed.stream().filter(t -> !t.fromTail()).findFirst().orElse(null);
+                plainMode = fair.openLanes() == 1 && !fair.walkCapped() && any != null;
+                if (plainMode) {
+                    laneTenant = any.tenant();
+                    lanePriority = any.priority();
+                }
                 plainUntil = claimedAt + settings.claimRecheck().toNanos();
                 // Rows were left over only when the tail was full: otherwise every available row was ranked, and
                 // whatever was not claimed is held by concurrent claims, which a plain claim would skip as well.

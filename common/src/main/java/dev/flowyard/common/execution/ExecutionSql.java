@@ -79,6 +79,25 @@ public final class ExecutionSql {
                       t.trace_parent, t.fan_out::text AS fan_out, t.fan_in::text AS fan_in""";
 
     /**
+     * {@link #CLAIM} restricted to one lane (tenant, priority), oldest first, through {@code ix_task_instance_ready_fair}
+     * (the row range, as in {@link #CLAIM_FAIR_SELECTION}). The worker uses it while its last fair claim saw that lane
+     * as the only open one (ADR 0010, "One open lane"): the same rows as the fair claim and as {@link #CLAIM}, at the
+     * cost of one index scan, and the scan removes the dead entries claims leave at the lane's head, which the fair
+     * claim's probes would otherwise walk once fair claims resume. Parameters: {@code workerId},
+     * {@code leaseMillis}, {@code limit}, {@code tenant}, {@code priority}.
+     */
+    public static final String CLAIM_LANE = """
+            WITH candidates AS MATERIALIZED (
+                SELECT t.id FROM task_instance t
+                WHERE t.state = 'READY'
+                  AND (t.tenant, t.priority, t.available_at) >= (:tenant, CAST(:priority AS smallint), '-infinity')
+                  AND (t.tenant, t.priority, t.available_at) <= (:tenant, CAST(:priority AS smallint), now())
+                ORDER BY t.tenant, t.priority, t.available_at
+                LIMIT :limit
+                FOR UPDATE OF t SKIP LOCKED)
+            """ + CLAIM.substring(CLAIM.indexOf("UPDATE task_instance t"));
+
+    /**
      * The row selection of {@link #CLAIM_FAIR} (ADR 0010), up to and including the locking step {@code picked}:
      * <ol>
      *   <li>{@code lanes}: a skip scan over {@code ix_task_instance_ready_fair} of the (tenant, priority) pairs with a

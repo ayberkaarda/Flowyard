@@ -69,6 +69,21 @@ public class TaskStore {
     }
 
     /**
+     * Claims up to {@code limit} READY tasks of one lane, oldest first ({@link ExecutionSql#CLAIM_LANE}): used while
+     * that lane is the only open one, where it takes the fair claim's rows.
+     */
+    public List<ClaimedTask> claimLane(String workerId, int limit, Duration lease, String tenant, int priority) {
+        return jdbc.sql(ExecutionSql.CLAIM_LANE)
+                .param("workerId", workerId)
+                .param("leaseMillis", lease.toMillis())
+                .param("limit", limit)
+                .param("tenant", tenant)
+                .param("priority", priority)
+                .query(CLAIMED)
+                .list();
+    }
+
+    /**
      * What one fair claim returned: the claimed tasks and the statistics of its walk ({@link ExecutionSql#CLAIM_FAIR}).
      * {@code openLanes}: walked lanes with an available row; {@code walkCapped}: more tenants exist beyond the walk;
      * {@code tailFull}: more available rows may exist beyond the ranked ones (so a backstop can find some);

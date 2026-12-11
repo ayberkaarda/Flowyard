@@ -119,6 +119,26 @@ class FairClaimIT extends ExecutionIT {
                 + "WHERE proname = 'flowyard_claim_fair'", String.class)).isEqualTo("plan_cache_mode=force_generic_plan");
     }
 
+    /** The one-lane claim of plain mode takes that lane's oldest rows and nothing else. */
+    @Test
+    void theLaneClaimTakesOnlyItsLaneOldestFirst() {
+        UUID runId = run("lane", 5);
+        ready(runId, "lane", 5, 5, 5_000);
+        ready(runId, "lane", 9, 2, 60_000);
+        UUID other = run("lane-other", 5);
+        ready(other, "lane-other", 5, 3, 90_000);
+        List<ClaimedTask> claimed = store.claimLane("ln", 3, LEASE_30S, "lane", 5);
+        assertThat(claimed).hasSize(3);
+        assertThat(jdbc.queryForList("SELECT tenant || ':' || priority FROM task_instance WHERE worker_id = 'ln'",
+                String.class)).containsOnly("lane:5");
+        // The three oldest of the lane.
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM task_instance WHERE tenant = 'lane' AND priority = 5 "
+                + "AND state = 'READY' AND available_at < (SELECT min(available_at) FROM task_instance "
+                + "WHERE worker_id = 'ln')", Long.class)).isZero();
+        assertThat(store.claimLane("ln", 5, LEASE_30S, "lane", 5)).hasSize(2);
+        assertThat(store.claimLane("ln", 5, LEASE_30S, "lane", 5)).isEmpty();
+    }
+
     // ---- 1. FIFO equivalence ----
 
     @Test
