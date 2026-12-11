@@ -1,6 +1,11 @@
 -- The fair claim of ADR 0010 as a function, so that it is one statement with a generic plan (the SET clause): with
 -- the default plan cache mode PostgreSQL re-plans the statement on every execution, and planning its fifteen CTEs
--- costs more than running them. The body is ExecutionSql.CLAIM_FAIR with :name parameters as p_name; FairClaimIT
+-- costs more than running them. Sorts are disabled: with statistics taken while nothing was READY (state 100 %
+-- SUCCEEDED), the planner estimates the READY set at one row and reads the lanes through
+-- ix_task_instance_active_state, every READY row, then sorts them, on every claim; without sorts only the ordered
+-- probes of ix_task_instance_ready_fair remain. The sorts the statement does need (quota, the window and picked)
+-- have no alternative, so their plans do not change. JIT is off because the disabled-sort cost would otherwise push
+-- the estimate past jit_above_cost and compile every claim (about half a second). The body is ExecutionSql.CLAIM_FAIR with :name parameters as p_name; FairClaimIT
 -- checks that the two texts stay identical. Old workers keep sending the statement itself.
 CREATE FUNCTION flowyard_claim_fair(p_worker_id text, p_lease_millis bigint, p_limit int, p_slack int,
                                     p_max_tenants int, p_start_key text)
@@ -11,6 +16,8 @@ CREATE FUNCTION flowyard_claim_fair(p_worker_id text, p_lease_millis bigint, p_l
                    walk_end text)
     LANGUAGE plpgsql VOLATILE
     SET plan_cache_mode = force_generic_plan
+    SET enable_sort = off
+    SET jit = off
 AS $fn$
 #variable_conflict use_column
 BEGIN
@@ -91,7 +98,7 @@ BEGIN
             SELECT f.ids || t.ids AS ids FROM fair_ranked f, fifo_tail t),
         picked AS MATERIALIZED (
             SELECT t.id FROM task_instance t, ranked r
-            WHERE t.id = ANY (r.ids) AND t.state = 'READY' AND t.available_at <= now()
+            WHERE t.id = ANY (r.ids) AND (t.state = 'READY') IS TRUE AND t.available_at <= now()
             ORDER BY array_position(r.ids, t.id)
             LIMIT p_limit
             FOR UPDATE OF t SKIP LOCKED),
@@ -104,7 +111,7 @@ BEGIN
                 attempt = t.attempt + 1,
                 updated_at = now()
             FROM picked p
-            WHERE t.id = p.id AND t.state = 'READY'
+            WHERE t.id = p.id AND (t.state = 'READY') IS TRUE
             RETURNING t.id, t.run_id, t.task_key, t.handler, t.attempt, t.max_attempts, t.lease_token,
                       t.idempotency_key, t.input::text AS input, t.timeout_ms AS timeout_millis,
                       (SELECT r.params::text FROM run r WHERE r.id = t.run_id) AS params,
@@ -126,12 +133,60 @@ BEGIN
 END
 $fn$;
 
--- The body names its tables unqualified: resolve them in the schema this migration runs in, whatever the caller's
+
+-- The one-lane claim of plain mode (ExecutionSql.CLAIM_LANE, :name parameters as p_name) as a function for the same
+-- reasons: a generic plan, and no sorts, so stale statistics cannot turn its lane probe into a read of every READY
+-- row through ix_task_instance_active_state. FairClaimIT checks that the body stays the statement.
+CREATE FUNCTION flowyard_claim_lane(p_worker_id text, p_lease_millis bigint, p_limit int, p_tenant text,
+                                    p_priority smallint)
+    RETURNS TABLE (id uuid, run_id uuid, task_key text, handler text, attempt int, max_attempts int, lease_token uuid,
+                   idempotency_key text, input text, timeout_millis int, params text, releases int,
+                   queue_wait_millis bigint, trace_parent text, fan_out text, fan_in text)
+    LANGUAGE plpgsql VOLATILE
+    SET plan_cache_mode = force_generic_plan
+    SET enable_sort = off
+    SET jit = off
+AS $fn$
+#variable_conflict use_column
+BEGIN
+    RETURN QUERY
+        WITH candidates AS MATERIALIZED (
+            SELECT t.id FROM task_instance t
+            WHERE t.state = 'READY'
+              AND (t.tenant, t.priority, t.available_at) >= (p_tenant, CAST(p_priority AS smallint), '-infinity')
+              AND (t.tenant, t.priority, t.available_at) <= (p_tenant, CAST(p_priority AS smallint), now())
+            ORDER BY t.tenant, t.priority, t.available_at
+            LIMIT p_limit
+            FOR UPDATE OF t SKIP LOCKED),
+        claimed AS (
+        UPDATE task_instance t
+        SET state = 'RUNNING',
+            worker_id = p_worker_id,
+            lease_token = gen_random_uuid(),
+            lease_until = now() + p_lease_millis * interval '1 millisecond',
+            attempt = t.attempt + 1,
+            updated_at = now()
+        FROM candidates c
+        WHERE t.id = c.id AND (t.state = 'READY') IS TRUE
+        RETURNING t.id, t.run_id, t.task_key, t.handler, t.attempt, t.max_attempts, t.lease_token,
+                  t.idempotency_key, t.input::text AS input, t.timeout_ms AS timeout_millis,
+                  (SELECT r.params::text FROM run r WHERE r.id = t.run_id) AS params,
+                  t.release_count AS releases,
+                  GREATEST(0, (EXTRACT(EPOCH FROM (now() - t.available_at)) * 1000)::bigint)
+                      AS queue_wait_millis,
+                  t.trace_parent, t.fan_out::text AS fan_out, t.fan_in::text AS fan_in)
+        SELECT * FROM claimed;
+END
+$fn$;
+
+-- The bodies name their tables unqualified: resolve them in the schema this migration runs in, whatever the caller's
 -- search_path, with pg_temp last so that no temporary table can stand in for one of them. Set here rather than in
--- the header, so the body stays the text FairClaimIT compares with ExecutionSql.CLAIM_FAIR.
+-- the headers, so the bodies stay the texts FairClaimIT compares with ExecutionSql.CLAIM_FAIR and CLAIM_LANE.
 DO $$
 BEGIN
     EXECUTE format('ALTER FUNCTION flowyard_claim_fair(text, bigint, int, int, int, text) SET search_path = %I, pg_temp',
+                   current_schema());
+    EXECUTE format('ALTER FUNCTION flowyard_claim_lane(text, bigint, int, text, smallint) SET search_path = %I, pg_temp',
                    current_schema());
 END
 $$;

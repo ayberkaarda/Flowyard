@@ -115,10 +115,97 @@ class FairClaimIT extends ExecutionIT {
             expected = expected.replace(p[0], p[1]);
         }
         assertThat(body.replaceAll("\\s+", " ")).contains(expected.replaceAll("\\s+", " "));
-        // A generic plan, and the tables resolved in the migration's schema whatever the caller's search_path.
-        assertThat(jdbc.queryForList("SELECT unnest(proconfig) FROM pg_proc WHERE proname = 'flowyard_claim_fair'",
-                String.class)).containsExactlyInAnyOrder("plan_cache_mode=force_generic_plan",
-                        "search_path=" + jdbc.queryForObject("SELECT current_schema()", String.class) + ", pg_temp");
+        // A generic plan without sorts (see theClaimPlansDoNotReadTheReadySetUnderStaleStatistics), and the tables
+        // resolved in the migration's schema whatever the caller's search_path.
+        String schema = jdbc.queryForObject("SELECT current_schema()", String.class);
+        for (String function : List.of("flowyard_claim_fair", "flowyard_claim_lane")) {
+            assertThat(jdbc.queryForList("SELECT unnest(proconfig) FROM pg_proc WHERE proname = ?", String.class,
+                    function)).as(function).containsExactlyInAnyOrder("plan_cache_mode=force_generic_plan",
+                            "enable_sort=off", "jit=off", "search_path=" + schema + ", pg_temp");
+        }
+        String lane = jdbc.queryForObject("SELECT prosrc FROM pg_proc WHERE proname = 'flowyard_claim_lane'",
+                String.class);
+        String expectedLane = ExecutionSql.CLAIM_LANE.replace(":workerId", "p_worker_id")
+                .replace(":leaseMillis", "p_lease_millis").replace(":limit", "p_limit").replace(":tenant", "p_tenant")
+                .replace(":priority", "p_priority");
+        assertThat(lane.replaceAll("\\s+", " ")).contains(expectedLane.replaceAll("\\s+", " "));
+    }
+
+    /**
+     * Statistics taken while nothing was READY (every row SUCCEEDED) make the planner estimate the READY set at one
+     * row; with a plain generic plan the fair claim and the lane claim then read every READY row through
+     * {@code ix_task_instance_active_state} and sort them, on every claim (gate "Throughput", single tenant). The
+     * functions plan without sorts and lock the ranked ids by primary key; checked here with the functions' own
+     * settings, read from {@code pg_proc}, against the same statements with the default settings.
+     */
+    @Test
+    void theClaimPlansDoNotReadTheReadySetUnderStaleStatistics() throws Exception {
+        UUID done = run("stale", 5);
+        jdbc.update("""
+                INSERT INTO task_instance (run_id, task_key, handler, state, tenant, priority, available_at)
+                SELECT ?, 'done-' || g, 'echo', 'SUCCEEDED', 'stale', 5, now() FROM generate_series(1, 4000) g""",
+                done);
+        jdbc.execute("ANALYZE task_instance");
+        ready(run("stale", 5), "stale", 5, 3000, 60_000);
+        // The whole statements, locking and update included (rolled back).
+        String selection = ExecutionSql.CLAIM_FAIR.replace(":workerId", "$1").replace(":leaseMillis", "$6")
+                .replace(":limit", "$2").replace(":slack", "$3").replace(":maxTenants", "$4")
+                .replace(":startKey", "$5");
+        String laneClaim = ExecutionSql.CLAIM_LANE.replace(":workerId", "$1").replace(":leaseMillis", "$2")
+                .replace(":limit", "$3").replace(":tenant", "$4").replace(":priority", "$5");
+        List<String> settings = jdbc.queryForList(
+                "SELECT unnest(proconfig) FROM pg_proc WHERE proname = 'flowyard_claim_fair'", String.class);
+        assertThat(jdbc.queryForList("SELECT unnest(proconfig) FROM pg_proc WHERE proname = 'flowyard_claim_lane'",
+                String.class)).containsExactlyInAnyOrderElementsOf(settings);
+
+        // The condition is real: with the default settings both plans read the READY set through that index.
+        assertThat(explain(List.of("plan_cache_mode=force_generic_plan"), "fs(text, int, int, int, text, bigint)",
+                selection, "'w', 2, 16, 32, 'stale', 30000")).contains("ix_task_instance_active_state");
+        assertThat(explain(List.of("plan_cache_mode=force_generic_plan"), "ln(text, bigint, int, text, smallint)",
+                laneClaim, "'w', 30000, 2, 'stale', 5")).contains("ix_task_instance_active_state");
+
+        String fair = explain(settings, "fs(text, int, int, int, text, bigint)", selection,
+                "'w', 2, 16, 32, 'stale', 30000");
+        assertThat(fair).doesNotContain("ix_task_instance_active_state").contains("ix_task_instance_ready_fair");
+        assertThat(sharedHits(fair)).as("buffers of one fair claim over 3,000 READY rows").isLessThan(300);
+        String lane = explain(settings, "ln(text, bigint, int, text, smallint)", laneClaim,
+                "'w', 30000, 2, 'stale', 5");
+        assertThat(lane).doesNotContain("ix_task_instance_active_state").contains("ix_task_instance_ready_fair");
+        assertThat(sharedHits(lane)).as("buffers of one lane claim over 3,000 READY rows").isLessThan(300);
+    }
+
+    /** EXPLAIN (ANALYZE, BUFFERS) of a prepared statement under the given settings, in a rolled-back transaction. */
+    private String explain(List<String> settings, String signature, String sql, String args) throws Exception {
+        try (Connection c = DATA_SOURCE.getConnection()) {
+            c.setAutoCommit(false);
+            try (Statement s = c.createStatement()) {
+                for (String setting : settings) {
+                    int eq = setting.indexOf('=');
+                    s.execute("SELECT set_config('" + setting.substring(0, eq) + "', '"
+                            + setting.substring(eq + 1).replace("'", "''") + "', true)");
+                }
+                String name = signature.substring(0, signature.indexOf('('));
+                s.execute("PREPARE " + signature + " AS " + sql);
+                try (ResultSet rs = s.executeQuery("EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) EXECUTE " + name + "("
+                        + args + ")")) {
+                    rs.next();
+                    return rs.getString(1);
+                } finally {
+                    s.execute("DEALLOCATE " + name);
+                }
+            } finally {
+                c.rollback();
+            }
+        }
+    }
+
+    /** Shared buffer hits and reads of the whole plan (its top node). */
+    private static long sharedHits(String planJson) {
+        java.util.regex.Matcher hit = java.util.regex.Pattern.compile("\"Shared Hit Blocks\": (\\d+)")
+                .matcher(planJson);
+        java.util.regex.Matcher read = java.util.regex.Pattern.compile("\"Shared Read Blocks\": (\\d+)")
+                .matcher(planJson);
+        return (hit.find() ? Long.parseLong(hit.group(1)) : 0) + (read.find() ? Long.parseLong(read.group(1)) : 0);
     }
 
     /** The one-lane claim of plain mode takes that lane's oldest rows and nothing else. */

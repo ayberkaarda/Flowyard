@@ -73,7 +73,7 @@ public class TaskStore {
      * that lane is the only open one, where it takes the fair claim's rows.
      */
     public List<ClaimedTask> claimLane(String workerId, int limit, Duration lease, String tenant, int priority) {
-        return jdbc.sql(ExecutionSql.CLAIM_LANE)
+        return jdbc.sql(ExecutionSql.CLAIM_LANE_CALL)
                 .param("workerId", workerId)
                 .param("leaseMillis", lease.toMillis())
                 .param("limit", limit)

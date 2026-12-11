@@ -94,8 +94,34 @@ public final class ExecutionSql {
                   AND (t.tenant, t.priority, t.available_at) <= (:tenant, CAST(:priority AS smallint), now())
                 ORDER BY t.tenant, t.priority, t.available_at
                 LIMIT :limit
-                FOR UPDATE OF t SKIP LOCKED)
-            """ + CLAIM.substring(CLAIM.indexOf("UPDATE task_instance t"));
+                FOR UPDATE OF t SKIP LOCKED),
+            claimed AS (
+                UPDATE task_instance t
+                SET state = 'RUNNING',
+                    worker_id = :workerId,
+                    lease_token = gen_random_uuid(),
+                    lease_until = now() + :leaseMillis * interval '1 millisecond',
+                    attempt = t.attempt + 1,
+                    updated_at = now()
+                FROM candidates c
+                WHERE t.id = c.id AND (t.state = 'READY') IS TRUE
+                RETURNING t.id, t.run_id, t.task_key, t.handler, t.attempt, t.max_attempts, t.lease_token,
+                          t.idempotency_key, t.input::text AS input, t.timeout_ms AS timeout_millis,
+                          (SELECT r.params::text FROM run r WHERE r.id = t.run_id) AS params,
+                          t.release_count AS releases,
+                          GREATEST(0, (EXTRACT(EPOCH FROM (now() - t.available_at)) * 1000)::bigint)
+                              AS queue_wait_millis,
+                          t.trace_parent, t.fan_out::text AS fan_out, t.fan_in::text AS fan_in)
+            SELECT * FROM claimed""";
+
+    /**
+     * {@link #CLAIM_LANE} as one call of the function {@code flowyard_claim_lane} (migration V16), whose body is that
+     * statement, planned generically and without sorts: with statistics taken while nothing was READY the planner
+     * otherwise reads every READY row through {@code ix_task_instance_active_state} and sorts them, on every claim.
+     * The same parameters as {@link #CLAIM_LANE}.
+     */
+    public static final String CLAIM_LANE_CALL = """
+            SELECT * FROM flowyard_claim_lane(:workerId, :leaseMillis, :limit, :tenant, CAST(:priority AS smallint))""";
 
     /**
      * The row selection of {@link #CLAIM_FAIR} (ADR 0010), up to and including the locking step {@code picked}:
@@ -117,9 +143,13 @@ public final class ExecutionSql {
      *       its dead index entries;</li>
      *   <li>{@code picked}: the first {@code :limit} rows of the ranked id list that nobody else holds.</li>
      * </ol>
-     * Two forms steer the planner and must not be "simplified": the lane probes are row ranges (an equality on
-     * tenant and priority lets the planner pick {@code ix_task_instance_ready} with a filter), and {@code picked}
-     * locks through an id array (a join to the candidates lets the planner hash the whole READY set).
+     * Three forms steer the planner and must not be "simplified": the lane probes are row ranges (an equality on
+     * tenant and priority lets the planner pick {@code ix_task_instance_ready} with a filter), {@code picked}
+     * locks through an id array (a join to the candidates lets the planner hash the whole READY set), and
+     * {@code picked} tests the state as {@code (state = 'READY') IS TRUE}: a plain equality lets the planner read
+     * the ids through {@code ix_task_instance_active_state}, every READY row, whenever the statistics were taken
+     * while nothing was READY. The function that runs the statement (V16) also disables sorts for the same reason:
+     * with such statistics the lane probes would read every READY row through that index and sort them.
      * {@code ClaimPlanIT} pins the plan. Parameters: {@code workerId}, {@code limit}, {@code slack},
      * {@code maxTenants}, {@code startKey} (empty to start at the first tenant).
      */
@@ -200,7 +230,7 @@ public final class ExecutionSql {
                 SELECT f.ids || t.ids AS ids FROM fair_ranked f, fifo_tail t),
             picked AS MATERIALIZED (
                 SELECT t.id FROM task_instance t, ranked r
-                WHERE t.id = ANY (r.ids) AND t.state = 'READY' AND t.available_at <= now()
+                WHERE t.id = ANY (r.ids) AND (t.state = 'READY') IS TRUE AND t.available_at <= now()
                 ORDER BY array_position(r.ids, t.id)
                 LIMIT :limit
                 FOR UPDATE OF t SKIP LOCKED)""";
@@ -233,7 +263,7 @@ public final class ExecutionSql {
                     attempt = t.attempt + 1,
                     updated_at = now()
                 FROM picked p
-                WHERE t.id = p.id AND t.state = 'READY'
+                WHERE t.id = p.id AND (t.state = 'READY') IS TRUE
                 RETURNING t.id, t.run_id, t.task_key, t.handler, t.attempt, t.max_attempts, t.lease_token,
                           t.idempotency_key, t.input::text AS input, t.timeout_ms AS timeout_millis,
                           (SELECT r.params::text FROM run r WHERE r.id = t.run_id) AS params,
