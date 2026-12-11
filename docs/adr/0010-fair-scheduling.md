@@ -443,6 +443,22 @@ was most of the gate's first-round loss in slot utilisation (F6 −4.1 points; a
 from 4.6 points below `fifo` to 0.3). The generic plan is the one `ClaimPlanIT` pins. The plain `CLAIM` keeps the
 default mode: its generic plan is worse than its custom one.
 
+Plans must not depend on when `task_instance` was last analysed. Autoanalyze often runs between runs, when nothing
+is READY: the statistics then say every row is `SUCCEEDED`, the planner estimates the READY set at one row, and the
+cheapest-looking plan reads the lanes through `ix_task_instance_active_state` (every READY row), sorts them, and
+finds the ranked ids and the rows to update the same way. Each claim then reads the whole READY set two or three
+times (1,200 to 2,300 buffers and 7 to 12 ms for one fair claim over 8,000 READY rows, against 75 to 200 buffers
+and under 1 ms with the intended plan; the lane claim 380 against 53). That is the "slow mode" of the single-tenant
+throughput cases (deviation 29). So the claim functions (`flowyard_claim_fair` and `flowyard_claim_lane`, whose
+body is `CLAIM_LANE`) also set `enable_sort = off`, which leaves only the ordered probes of the fair index for the
+lanes (the sorts the statement needs anyway have no alternative, so they stay), and `jit = off`, since the disabled
+sort's cost estimate would otherwise make every claim JIT-compile (about half a second). The ranked ids are locked
+and updated with the state test written as `(state = 'READY') IS TRUE`, which no index on `state` can serve, so
+they go through the primary key; the update takes its rows as an id array (`t.id = ANY (ARRAY(...))`), since a
+join to the locked rows let the generic plan, which cannot see the limit, hash-join the table (16 ms and 2,900
+buffers per lane claim on a 100,000-row lane, against 1 ms). `FairClaimIT.theClaimPlansDoNotReadTheReadySetUnderStaleStatistics` reproduces
+the statistics, shows that the default settings read the READY set, and checks the functions' settings against it.
+
 ### One open lane
 
 When a fair claim saw exactly one open lane (one tenant, one priority) and a complete walk (`walk_capped` false),
@@ -1027,6 +1043,7 @@ Where the implementation differs from the text above, and why.
 | 26 | Schema | V16 pins the function's `search_path` to the schema the migration runs in, then `pg_temp` (an `ALTER FUNCTION` after the body, so the body stays `CLAIM_FAIR`). `EXECUTE` keeps PostgreSQL's default grant to `PUBLIC`, like the trigger functions (`scripts/db/init-roles.sh`); the function runs as the caller. A later change of its `RETURNS TABLE` needs `DROP FUNCTION` first. | Its unqualified tables would otherwise resolve through the caller's `search_path`. |
 | 27 | Upgrade | Migrate (start the API) before upgrading workers: a worker of this version calls `flowyard_claim_fair` (V16) and cannot claim on a database without it; it backs off and retries until the migration ran. | Only the API runs Flyway; this branch's workers need V15 (the scheduling columns) anyway. |
 | 28 | Claim loop | A short fair claim with `tail_full` is followed by a second fair claim before the plain backstop. | Gate F3 failed on the full run (worst deviation 0.179; repetitions 0.283 / 0.179 / 0.005). The deviating tenant was always the first-created one (weight 1, oldest rows), over-served by 18 to 30 %, in the repetitions with low utilisation. There the whole pool paused for about 200 ms (no worker claimed), the slots freed together, the burst of fair claims came back short and the plain backstop gave their slots to that tenant: in F3-only runs of the old loop, the three failing repetitions of six had 39 to 83 claims of 3 or more rows of that tenant alone inside the window (none in the passing ones) and 1,186 backstop hits in all. With the second fair claim: six repetitions, worst deviation 0.005 to 0.017 (also at 86.8 % utilisation), no such claim inside the window, 8 backstop hits. Reproduced by `FairClaimIT.aClaimShortBecauseConcurrentClaimsHeldItsCandidatesIsRefilledInFairOrder` (all 8 slots to the weight-1 tenant before, to the weight-4 tenant after). The pauses themselves hit both policies and are not addressed here. |
+| 29 | Claim | `flowyard_claim_fair` and the new `flowyard_claim_lane` (V16) plan without sorts and without JIT; `picked` and the updates test the state as `(state = 'READY') IS TRUE` and the updates take the ids as an array; plain mode calls `flowyard_claim_lane`. | Root cause of the single-tenant throughput "slow mode" (gate run 4: `w1.n8000` 81.8 %, `w8.n8000` 77.4 %): with statistics taken while nothing was READY, every fair claim and lane claim read the whole READY set (see [Planning](#planning)); `main`'s plain `CLAIM` has the same exposure once per claim, the branch had it two to three times per fair claim and once per lane claim. Interleaved A/B on one host (medians of 5, two rounds; `main` / before / after): `w1.n8000` 600, 595 / 468, 475 / 666, 644 tasks/s (repetitions below 550: 2, 6, 3 of 10); `w8.n8000` 900, 845 / 759, 762 / 923, 916; large backlog p99 50, 48 / 60, 126 / 51, 49 ms (first repetition; second 47, 46 / 51, 250 / 52, 51). F1 to F7 unchanged (F3 worst deviation 0.002 to 0.003, F7 fallbacks 0). |
 
 Open points from the review of the gate round (low, not blocking):
 
