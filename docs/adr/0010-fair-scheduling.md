@@ -414,8 +414,9 @@ walked; the bench reads the same `EXPLAIN` for its report.
 they can all be held; the FIFO tail is the structural answer (decision 3), and the per-worker tie hash keeps
 workers off each other's candidates in the first place. A fair claim can still return fewer rows than requested
 when its whole ranked list is held, which `CLAIM` avoids by scanning further. Backstop in `ClaimLoop`: a fair
-claim that returns fewer rows than it asked for while its tail was full (`tail_full`: the tail read all of its
-`L + slack` rows, so available rows may exist beyond everything ranked) is followed at once by a plain `CLAIM` for
+claim that returns fewer rows than it asked for while `tail_full` (the fair candidates or the tail reached
+`L + slack` rows, so available rows may exist beyond everything ranked; the tail itself is read only when the
+candidates fall short) is followed at once by a plain `CLAIM` for
 the remaining free slots; rows it returns count as a hit (the idle backoff is reset, never raised), and
 `flowyard_claim_fallbacks_total` counts the backstops that returned rows. When the tail was not full every
 available row was ranked, so whatever was not claimed is held and a plain claim would skip it too: no backstop
@@ -424,8 +425,11 @@ single row with a null `id` when it claims nothing: `open_lanes`, `walk_capped`,
 
 ### Planning
 
-The worker runs the fair claim in a short transaction that sets `plan_cache_mode = force_generic_plan` for it
-(`set_config(..., true)`), so the prepared statement is planned once per connection. With the default mode
+The worker calls the fair claim as one statement, `SELECT * FROM flowyard_claim_fair(...)` (migration V16): a
+PL/pgSQL function whose body is `CLAIM_FAIR` and which carries `SET plan_cache_mode = force_generic_plan`, so the
+statement is planned once per connection and costs one round trip (`FairClaimIT` checks that the body is the
+statement). (Between the gate rounds a short transaction with `set_config('plan_cache_mode', ...)` did the same at
+the cost of two more round trips.) With the default mode
 PostgreSQL kept choosing a custom plan for every execution, and planning the fifteen CTEs cost more than running
 them: 2.5 ms per claim against 1.1 ms with the generic plan, on a small backlog in a container. That planning time
 was most of the gate's first-round loss in slot utilisation (F6 −4.1 points; an in-process A/B of 4 workers went
@@ -435,8 +439,13 @@ default mode: its generic plan is worse than its custom one.
 ### One open lane
 
 When a fair claim saw exactly one open lane (one tenant, one priority) and a complete walk (`walk_capped` false),
-the fair order is `CLAIM`'s order. The worker then claims with `CLAIM` itself for `flowyard.worker.claim-recheck`
-(100 ms) before the next fair claim looks again. This makes a single-tenant workload cost what it cost before
+the fair order is that lane's order, which is `CLAIM`'s. The worker then claims with `CLAIM_LANE` (`CLAIM`
+restricted to that lane through the lane's row range on `ix_task_instance_ready_fair`) for
+`flowyard.worker.claim-recheck` (100 ms) before the next fair claim looks again. It reads the fair index, not
+`ix_task_instance_ready`, on purpose: every claim leaves a dead entry at the head of the index it was not read
+through, and only a scan of that index removes them; with `CLAIM` here, the lane head of the fair index collected
+the dead entries of a whole plain-mode period, which the next fair claims walked (measured in F2 right after A ran
+alone: 1,000 to 2,000 buffers and 30 to 50 ms per fair claim, the first repetition of F6 at 85 % utilisation). This makes a single-tenant workload cost what it cost before
 (1 worker, 2,000 tasks: 531 tasks/s in the first gate run against `main`'s 681, 709 after; at 8 workers an A/B on
 one build gave 866 tasks/s fair against 878 `fifo`), and delays a newly arriving tenant
 by at most the recheck interval (F1 and F7 bound its first claim at 0.5 s). A lane that is delayed now (retries in
@@ -763,10 +772,30 @@ clock.
 - **F5 priority**: one tenant with a backlog of 5,000 priority 5 tasks; a run of 100 priority 9 tasks created 3 s
   later: its queue wait p99 at most 1 s.
 - **F6 pool utilisation**: in F2, busy slot-seconds divided by (64 x window) at most 3 percentage points below
-  `main`'s same scenario.
+  `main`'s same scenario. The window is the same on both sides: from 2 s after the first claim of F2's runs to 1 s
+  before the last one (see the note on windows below).
 - **F7 small tenant at the head**: A has 20,000 tasks, and 50 tenants with 3 tasks each are created during A's
   backlog, one every 200 ms. Pool utilisation as in F6, at most 3 points below `main`; fair claims followed by the
   fallback at most 1 % of claims; every small tenant's first claim at most 0.5 s after creation.
+
+Notes on the windows and bounds (changed after the first gate run; the thresholds are unchanged):
+
+- *F2 and F3 start 2 s after the last tenant's first claim.* The bench creates the fixture runs one after the
+  other (about a second each), so until the last one exists the first runs alone on the whole pool. The first
+  version started the window 2 s after the very first claim, which mixed seconds in which some tenants did not exist
+  yet into "the share while all are backlogged" (the quantity these gates define). The window is now exactly that
+  period; it is shorter and the bounds are the same. The quota defect of deviation 17 was found and checked
+  without this window question: `FairSchedulingLoadIT.fourTenantsShareTheSlotsByWeight` creates all tenants before
+  the workers start, so its window has no lone-tenant start, and it failed before the fix (Jain 0.92 to 0.98) and
+  passes after (0.9996).
+- *F6 uses a window that exists under both policies.* F6 compares with `main`, where F2's tenants never run at the
+  same time (first-in, first-out drains A before B starts), so "both backlogged" is empty there and the comparison
+  was `n/a` or compared different periods. The window is now the drain of both runs, the same rule on both sides,
+  and utilisation keeps its definition (busy slot-seconds over 64 x window). On the branch it covers the shared
+  period and B's tail; on `main` A's drain and then B's.
+- *Claim p99 bounds are relative to `main` on the same host* (spread and large backlog), as explained in the spread
+  bullet above. The bench also gained an A/B switch (`FYBENCH_WORKER_CLAIM_POLICY=fifo`) to compare both policies on
+  one build; it is not used by the gate and has no effect on a baseline.
 
 Report only: WAL bytes per task (the new index entries), the size of `ix_task_instance_ready_fair` at the end of
 the probe run, the fallback and tail counters per case, lanes walked per claim in the spread and many-tenants
@@ -925,7 +954,9 @@ Where the implementation differs from the text above, and why.
 | 16 | Bench | `fixture_run` (large backlog and F1 to F7) inserts the run and its tasks in one transaction. | Committed first, the `RUNNING` run had no tasks while the 100,000 rows were inserted, and the sweep finished it as `SUCCEEDED`: the bench stopped waiting at once, measured nonsense (up to 7,000 tasks/s) and left the backlog running into the next cases. |
 | 17 | Claim | `quota` water-fills `L + slack` slots and reads `k` rows per lane (was `L` slots and `k + slack` rows per lane). | Gate F3 root cause, see [What the order is](#what-the-order-is): held rows were replaced by more rows of the same tenant. Reproduced by `FairSchedulingLoadIT.fourTenantsShareTheSlotsByWeight` (weights 1/1/2/4: Jain 0.92 to 0.98 and the weight-4 tenant at 0.73 to 0.89 of its share before, 0.9996 and every tenant within 3 % after). |
 | 18 | Claim loop | One open lane: plain `CLAIM` for `claim-recheck` (100 ms); backstop only when `tail_full`; the statement returns its walk statistics, also when it claims nothing. | See [Empty claims](#empty-claims) and [One open lane](#one-open-lane): the backstop ran after every idle poll and every claim at the end of a run (1.8 to 2 times the claim statements), and single-tenant claims paid for the walk. |
-| 19 | Claim | The fair claim runs with a generic plan (see [Planning](#planning)). | Planning dominated its cost. |
+| 19 | Claim | The fair claim runs with a generic plan, as one call of the function `flowyard_claim_fair` (V16) whose body is `CLAIM_FAIR` (see [Planning](#planning)). | Planning dominated its cost; the function makes setting the plan mode and claiming one round trip. |
 | 20 | Gates | Spread claim p99: at most twice `main`'s in the same case (`x2`), not 5 ms; the large-backlog p99 bound is judged the same way. F2, F3 and F6 windows start 2 s after the last tenant's first claim. | The 5 ms bound measured the host (`main`'s plain claim alone: 7.2 ms p99 there). The fixtures are created one after the other, so the old window started while one tenant ran alone; F3's 0.67 "worst deviation" in the confirmation run was partly that. |
 | 21 | Claim | `claim-max-tenants` defaults to 32 (was 64). | A lever of [Cost gates](#cost-gates): with 64 open tenants the walk of 64 cost about 0.6 ms of a 1.8 ms claim in the container (1.2 ms at 32 and at 16); one claim takes at most `L + slack` rows anyway, and rotation still reaches every tenant within a few claims (test 12, gate "Many tenants"). Fairness holds among the 32 tenants a claim sees. |
 | 22 | Bench | `lanes_walked` in the spread cases is the largest of samples taken every 8 run creations; it reads 0 on the benchmark host because those cases are paced by run creation (about 170 tasks/s), so no backlog exists when it samples. | The endpoint itself reports the walk (1 lane for the 100,000-task backlog, 32 for 70 tenants in `ClaimPlanIT`). |
+| 23 | Claim | `fifo_tail` is read only when the fair candidates are fewer than `L + slack` (a one-time filter); `tail_full` is true when either the candidates or the tail reached `L + slack`. Work conservation when every candidate is held is then the loop's backstop's (it runs because `tail_full` is true), not the tail's. | Measured during F2 on the benchmark host: the tail's index scan over the global head of `ix_task_instance_ready`, where every claim leaves dead entries, was 250 to 300 of about 700 buffers and up to 12 ms of a fair claim, and it is not needed when `L + slack` fair candidates exist. |
+| 24 | Claim loop | Plain mode claims with `CLAIM_LANE` through the fair index instead of `CLAIM`. | See [One open lane](#one-open-lane): `CLAIM` left the fair index's lane head full of dead entries for the next fair claims. |
