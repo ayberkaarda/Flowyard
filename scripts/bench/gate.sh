@@ -562,8 +562,17 @@ gate_spread() { # case runs rep held
   fi
   before="$(mktemp -d)"; after="$(mktemp -d)"
   claim_snapshot "$before"
-  for ((i = 0; i < k; i++)); do ids+=("$(new_run "gate-$case-r$rep-$i")"); done
-  lanes="$(lanes_walked)"
+  # Lanes walked: the largest of samples taken while the runs are created (run creation paces the case, so the
+  # backlog may be drained by the time the last run exists).
+  local sample
+  lanes=n/a
+  for ((i = 0; i < k; i++)); do
+    ids+=("$(new_run "gate-$case-r$rep-$i")")
+    if (( i % 8 == 7 )); then
+      sample="$(lanes_walked)"
+      if [ "$sample" != n/a ] && { [ "$lanes" = n/a ] || [ "$sample" -gt "$lanes" ]; }; then lanes="$sample"; fi
+    fi
+  done
   for id in "${ids[@]}"; do wait_run "$id"; done
   claim_snapshot "$after"
   if [ -n "$hpid" ]; then
@@ -665,13 +674,14 @@ gate_weights() { # case rep weights...
   done
   in_list="'$(printf '%s' "${ids[*]}" | sed "s/ /','/g")'"
   wait_rest "$in_list"
-  # Window: 2 s after the first claim to 1 s before the first tenant stops being backlogged (its last claim).
+  # Window: from 2 s after the last tenant's first claim (the fixtures are created one after the other, so the
+  # first tenant runs alone on the whole pool for a while: all of them are backlogged only from the last one's first
+  # claim on) to 1 s before the first tenant stops being backlogged (its last claim).
   IFS='|' read -r lo hi <<<"$(sql "
-    SELECT quote_literal(min(t.started_at) + interval '2 s') || '::timestamptz',
-           quote_literal((SELECT min(m) FROM (SELECT max(started_at) AS m FROM task_instance
-                                               WHERE run_id IN ($in_list) GROUP BY run_id) x) - interval '1 s')
-             || '::timestamptz'
-    FROM task_instance t WHERE t.run_id IN ($in_list)")"
+    SELECT quote_literal(max(f) + interval '2 s') || '::timestamptz',
+           quote_literal(min(l) - interval '1 s') || '::timestamptz'
+    FROM (SELECT min(started_at) AS f, max(started_at) AS l FROM task_instance
+          WHERE run_id IN ($in_list) GROUP BY run_id) x")"
   local secs total window util
   secs="$(slot_seconds "$in_list" "$lo" "$hi")"
   total="$(printf '%s\n' "$secs" | awk -F'|' '{ s += $2 } END { print s + 0 }')"
