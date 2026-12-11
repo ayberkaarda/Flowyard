@@ -1,76 +1,122 @@
 #!/usr/bin/env bash
 # Compares two gate measurements of scripts/bench.sh --gate (ADR 0009, "Hot-path cost and acceptance").
-#   bash scripts/bench/compare.sh build/bench/gate-baseline.tsv build/bench/gate-branch.tsv
+#   bash scripts/bench/compare.sh [--partial] build/bench/gate-baseline.tsv build/bench/gate-branch.tsv
 # A and B may also name the .md reports; the .tsv next to them is read. Prints one line per metric with the ratio
-# (or difference) of the medians and PASS / FAIL for the gated ones; exits 1 when any gate fails. Gates: Tasks/s
-# medians >= 90 % of the baseline, rare-path elapsed medians <= 125 %, worker Lock share <= +2 pp and LWLock share
-# <= +5 pp (8 workers, 8,000 tasks, median of the repetitions), history settle <= 3 s, lag p99 < 1 s. Fair
-# scheduling (ADR 0010): tps85 / tps80 (>= 85 % / 80 % of the baseline), x2 (at most twice it), pp3 (at most 3
-# points below it) and the
-# absolute kinds max:L, min:L and band:LO:HI on the branch value; a baseline without them reports n/a.
+# (or difference) of the medians and PASS / FAIL for the gated ones. Gates: Tasks/s medians >= 90 % of the
+# baseline, rare-path elapsed medians <= 125 %, worker Lock share <= +2 pp and LWLock share <= +5 pp (8 workers,
+# 8,000 tasks, median of the repetitions), history settle <= 3 s, lag p99 < 1 s. Fair scheduling (ADR 0010): tps85 /
+# tps80 (>= 85 % / 80 % of the baseline), x2 (at most twice it), pp3 (at most 3 points below it) and the absolute
+# kinds max:L, min:L and band:LO:HI on the branch value; the baseline's value of an absolute kind is for contrast.
+#
+# A gate verdict needs every gate measured: a gate of the baseline or of the known list below that the branch did
+# not measure fails ("not measured"), and so does a gated value that is not a number on the branch ("n/a",
+# "timeout", "empty") or, for a relative kind, on the baseline. A report whose scope is partial (bench.sh
+# --fair-only, --fair-cases, --rare-only, --no-fair, --no-rare, --fair-scale) or whose branch ran another claim
+# policy than fair is not a gate verdict either.
+# Exit status: 0 all gates PASS; 1 a gate failed (or the comparison is partial without --partial); 2 usage.
+# --partial reads a partial measurement: gates not run are listed as "not run" and the status is 3 (never 0) when
+# every measured gate passes, so a partial run cannot be taken for a passing gate.
 set -euo pipefail
 
-[ $# -eq 2 ] || { echo "usage: bash scripts/bench/compare.sh BASELINE BRANCH (.tsv or .md)" >&2; exit 2; }
+PARTIAL=0
+if [ "${1:-}" = --partial ]; then PARTIAL=1; shift; fi
+[ $# -eq 2 ] || { echo "usage: bash scripts/bench/compare.sh [--partial] BASELINE BRANCH (.tsv or .md)" >&2; exit 2; }
 tsv() { case "$1" in *.tsv) printf '%s' "$1" ;; *) printf '%s' "${1%.*}.tsv" ;; esac; }
 A="$(tsv "$1")"; B="$(tsv "$2")"
 for f in "$A" "$B"; do [ -f "$f" ] || { echo "no such file: $f" >&2; exit 2; }; done
 
-awk -F'\t' -v la="$(sed -n 's/^# label\t//p' "$A")" -v lb="$(sed -n 's/^# label\t//p' "$B")" '
+# The gates every full measurement has, whatever its worker counts and task counts (those name the throughput
+# metrics, which the baseline's report lists): metric:kind.
+KNOWN="wait.lock_pct:share2 wait.lwlock_pct:share5 history.settle_s:max3 history.lag_p99_s:max1
+rare.wide_promotion_ms:rare rare.cancel_ms:rare rare.requeue_ms:rare
+backlog.throughput:tps backlog.claim_p99_ms:x2 spread.throughput:tps85 spread.claim_p99_ms:x2
+many.throughput:tps80 many.first_claim_max_s:max:2 held.throughput:tps80 held.claim_p99_ms:max:20
+f1.b_first_claim_s:max:0.5 f1.b_wait_p99_s:max:2 f1.b_finished_s:max:3 f4.convergence_s:max:1.5
+f2.a_share:band:0.70:0.80 f6.utilisation_pct:pp3 f3.jain:min:0.98 f3.worst_deviation:max:0.15
+f5.high_wait_p99_s:max:1 f7.utilisation_pct:pp3 f7.small_first_claim_max_s:max:0.5 f7.fallback_pct:max:1"
+
+hdr() { sed -n "s/^# $2\t//p" "$1" | head -1; }
+
+awk -F'\t' -v la="$(hdr "$A" label)" -v lb="$(hdr "$B" label)" -v partial="$PARTIAL" -v known="$(printf '%s' "$KNOWN" | tr '\n' ' ')" \
+    -v scope_a="$(hdr "$A" scope)" -v scope_b="$(hdr "$B" scope)" -v policy_b="$(hdr "$B" claim_policy)" '
   function num(v) { return v ~ /^-?[0-9]+(\.[0-9]+)?$/ }
-  FNR == 1 || FNR == 2 { next }
-  NR == FNR { a[$1] = $3; next }
-  { order[++n] = $1; kind[$1] = $2; b[$1] = $3
-    # The decided gates, by metric (older reports used other kind names): Lock +2 pp, LWLock +5 pp, settle <= 3 s.
-    if ($1 == "wait.lock_pct") kind[$1] = "share2"
-    if ($1 == "wait.lwlock_pct") kind[$1] = "share5"
-    if ($1 == "history.settle_s") kind[$1] = "max3"
-    if ($1 == "history.lag_p99_s") kind[$1] = "max1" }
+  function relative(k) { return k ~ /^(tps|tps85|tps80|rare|share2|share5|x2|pp3)$/ }
+  function absolute(k) { return k ~ /^(max|min|band):/ || k == "max3" || k == "max1" }
+  function gated(k) { return relative(k) || absolute(k) }
+  # The decided gates, by metric (older reports used other kind names): Lock +2 pp, LWLock +5 pp, settle <= 3 s.
+  function fixkind(m, k) {
+    if (m == "wait.lock_pct") return "share2"
+    if (m == "wait.lwlock_pct") return "share5"
+    if (m == "history.settle_s") return "max3"
+    if (m == "history.lag_p99_s") return "max1"
+    return k
+  }
+  function add(m) { if (!(m in seen)) { seen[m] = 1; order[++n] = m } }
+  /^#/ || $1 == "metric" { next }
+  NR == FNR { a[$1] = $3; ka[$1] = fixkind($1, $2); next }
+  { add($1); kind[$1] = fixkind($1, $2); b[$1] = $3; inb[$1] = 1 }
   END {
+    # Gates of the baseline and of the known list that the branch does not have, after the branch metrics.
+    for (m in ka) if (gated(ka[m]) && !(m in inb)) { add(m); kind[m] = ka[m] }
+    nk = split(known, kl, /[ \n]+/)
+    for (i = 1; i <= nk; i++) {
+      if (kl[i] == "") continue
+      m = kl[i]; sub(/:.*/, "", m); k = kl[i]; sub(/^[^:]*:/, "", k)
+      if (!(m in inb)) { add(m); if (!(m in kind)) kind[m] = k }
+    }
     printf "%-34s %-10s %12s %12s %12s  %s\n", "metric", "kind", la, lb, "B vs A", "gate"
-    fails = 0
+    fails = 0; notrun = 0; measured = 0
     for (i = 1; i <= n; i++) {
-      m = order[i]; k = kind[m]; va = (m in a) ? a[m] : "n/a"; vb = b[m]; cmp = "-"; verdict = ""
-      if (k == "tps" || k == "tps85" || k == "tps80" || k == "rare" || k == "info") {
+      m = order[i]; k = kind[m]; va = (m in a) ? a[m] : "-"; vb = (m in inb) ? b[m] : "-"; cmp = "-"; verdict = ""
+      if (!(m in inb)) {
+        # A gate the branch did not measure.
+        if (partial) { verdict = "not run"; notrun++ } else verdict = "FAIL (not measured)"
+      } else if (gated(k) && !num(vb)) {
+        verdict = "FAIL (branch " vb ")"
+      } else if (relative(k) && !num(va)) {
+        verdict = "FAIL (baseline " va ")"
+      } else if (k == "tps" || k == "tps85" || k == "tps80" || k == "rare" || k == "info") {
         if (num(va) && num(vb) && va != 0) cmp = sprintf("%.1f %%", 100 * vb / va)
-        if (k == "tps")  verdict = (cmp == "-") ? "n/a" : ((vb / va >= 0.90) ? "PASS (>= 90 %)" : "FAIL (>= 90 %)")
-        if (k == "tps85") verdict = (cmp == "-") ? "n/a" : ((vb / va >= 0.85) ? "PASS (>= 85 %)" : "FAIL (>= 85 %)")
-        if (k == "tps80") verdict = (cmp == "-") ? "n/a" : ((vb / va >= 0.80) ? "PASS (>= 80 %)" : "FAIL (>= 80 %)")
-        if (k == "rare") verdict = (cmp == "-") ? "n/a" : ((vb / va <= 1.25) ? "PASS (<= 125 %)" : "FAIL (<= 125 %)")
+        if (k == "tps")  verdict = (vb / va >= 0.90) ? "PASS (>= 90 %)" : "FAIL (>= 90 %)"
+        if (k == "tps85") verdict = (vb / va >= 0.85) ? "PASS (>= 85 %)" : "FAIL (>= 85 %)"
+        if (k == "tps80") verdict = (vb / va >= 0.80) ? "PASS (>= 80 %)" : "FAIL (>= 80 %)"
+        if (k == "rare") verdict = (vb / va <= 1.25) ? "PASS (<= 125 %)" : "FAIL (<= 125 %)"
       } else if (k == "share2" || k == "share5") {
         pp = (k == "share2") ? 2 : 5
-        if (num(va) && num(vb)) {
-          cmp = sprintf("%+.2f pp", vb - va)
-          verdict = ((vb - va <= pp) ? "PASS" : "FAIL") " (<= +" pp " pp)"
-        } else verdict = "n/a"
+        cmp = sprintf("%+.2f pp", vb - va)
+        verdict = ((vb - va <= pp) ? "PASS" : "FAIL") " (<= +" pp " pp)"
       } else if (k == "x2") {
         # Fair scheduling (ADR 0010): a claim latency at most twice that of the baseline (plain claim) on the same host.
-        if (num(va) && num(vb) && va != 0) {
-          cmp = sprintf("%.1f %%", 100 * vb / va)
-          verdict = ((vb <= 2 * va) ? "PASS" : "FAIL") " (<= 200 %)"
-        } else verdict = "n/a"
+        if (va != 0) cmp = sprintf("%.1f %%", 100 * vb / va)
+        verdict = ((vb <= 2 * va) ? "PASS" : "FAIL") " (<= 200 %)"
       } else if (k == "pp3") {
         # Fair scheduling (ADR 0010): a utilisation at most 3 percentage points below the baseline.
-        if (num(va) && num(vb)) {
-          cmp = sprintf("%+.2f pp", vb - va)
-          verdict = ((va - vb <= 3) ? "PASS" : "FAIL") " (>= -3 pp)"
-        } else verdict = "n/a"
+        cmp = sprintf("%+.2f pp", vb - va)
+        verdict = ((va - vb <= 3) ? "PASS" : "FAIL") " (>= -3 pp)"
       } else if (k ~ /^(max|min|band):/) {
         # Absolute fair-scheduling gates, on the branch value alone (gate.sh evaluates them too).
         split(k, g, ":")
-        if (num(vb)) {
-          ok = (g[1] == "max") ? (vb <= g[2]) : (g[1] == "min") ? (vb >= g[2]) : (vb >= g[2] && vb <= g[3])
-          verdict = (ok ? "PASS" : "FAIL") " (" k ")"
-        } else if (vb == "timeout") verdict = "FAIL (incomplete)"
-        else verdict = "n/a"
+        ok = (g[1] == "max") ? (vb <= g[2]) : (g[1] == "min") ? (vb >= g[2]) : (vb >= g[2] && vb <= g[3])
+        verdict = (ok ? "PASS" : "FAIL") " (" k ")"
       } else if (k == "max3" || k == "max1") {
-        lim = (k == "max3") ? 3 : 1
-        if (num(vb)) verdict = ((k == "max3" ? vb <= lim : vb < lim) ? "PASS" : "FAIL") (k == "max3" ? " (<= 3 s)" : " (< 1 s)")
-        else if (vb == "timeout") verdict = "FAIL (incomplete)"
-        else verdict = "n/a"
+        verdict = ((k == "max3" ? vb <= 3 : vb < 1) ? "PASS" : "FAIL") (k == "max3" ? " (<= 3 s)" : " (< 1 s)")
       }
       if (verdict ~ /^FAIL/) fails++
+      if (verdict ~ /^(PASS|FAIL)/) measured++
       printf "%-34s %-10s %12s %12s %12s  %s\n", m, k, va, vb, cmp, verdict
     }
-    printf "\n%s\n", fails ? fails " gate(s) FAILED" : "all measured gates PASS"
-    exit fails ? 1 : 0
+    printf "\n"
+    if (policy_b != "" && policy_b != "fair") {
+      printf "branch measured with claim policy \"%s\", not fair: not a gate verdict\n", policy_b; fails++
+    }
+    part = (scope_a ~ /^partial/ || scope_b ~ /^partial/)
+    if (part) printf "partial measurement (baseline: %s; branch: %s)\n", scope_a, scope_b
+    if (fails) { printf "%d gate(s) FAILED\n", fails; exit 1 }
+    if (partial || part) {
+      printf "PARTIAL: %d measured gate(s) PASS, %d gate(s) not run; not a gate verdict%s\n", measured, notrun,
+        partial ? "" : " (rerun the full gate, or pass --partial to read it)"
+      exit partial ? 3 : 1
+    }
+    printf "all %d gates PASS\n", measured
+    exit 0
   }' "$A" "$B"
