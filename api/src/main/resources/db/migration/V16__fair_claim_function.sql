@@ -125,3 +125,13 @@ BEGIN
         FROM stats s LEFT JOIN claimed c ON true;
 END
 $fn$;
+
+-- The body names its tables unqualified: resolve them in the schema this migration runs in, whatever the caller's
+-- search_path, with pg_temp last so that no temporary table can stand in for one of them. Set here rather than in
+-- the header, so the body stays the text FairClaimIT compares with ExecutionSql.CLAIM_FAIR.
+DO $$
+BEGIN
+    EXECUTE format('ALTER FUNCTION flowyard_claim_fair(text, bigint, int, int, int, text) SET search_path = %I, pg_temp',
+                   current_schema());
+END
+$$;

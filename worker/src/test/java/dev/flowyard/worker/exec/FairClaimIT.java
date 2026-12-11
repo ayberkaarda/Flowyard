@@ -115,8 +115,10 @@ class FairClaimIT extends ExecutionIT {
             expected = expected.replace(p[0], p[1]);
         }
         assertThat(body.replaceAll("\\s+", " ")).contains(expected.replaceAll("\\s+", " "));
-        assertThat(jdbc.queryForObject("SELECT array_to_string(proconfig, ',') FROM pg_proc "
-                + "WHERE proname = 'flowyard_claim_fair'", String.class)).isEqualTo("plan_cache_mode=force_generic_plan");
+        // A generic plan, and the tables resolved in the migration's schema whatever the caller's search_path.
+        assertThat(jdbc.queryForList("SELECT unnest(proconfig) FROM pg_proc WHERE proname = 'flowyard_claim_fair'",
+                String.class)).containsExactlyInAnyOrder("plan_cache_mode=force_generic_plan",
+                        "search_path=" + jdbc.queryForObject("SELECT current_schema()", String.class) + ", pg_temp");
     }
 
     /** The one-lane claim of plain mode takes that lane's oldest rows and nothing else. */
