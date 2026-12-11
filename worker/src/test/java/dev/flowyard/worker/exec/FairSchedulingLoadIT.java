@@ -130,6 +130,61 @@ class FairSchedulingLoadIT extends ExecutionIT {
         assertThat(share).as("A's share of slot-seconds at weight 3 against 1").isBetween(0.68, 0.82);
     }
 
+    /**
+     * Gate F3 in small: weights 1, 1, 2 and 4 on 4 workers x 4 slots; every tenant within 15 % of its fair share and
+     * Jain's index at least 0.98. With the quota spanning only the claim's limit, concurrent claims that found the
+     * chosen tenant's first rows held took more rows of the same tenant (its slack) instead of the next tenant in
+     * fair order, which favoured the light tenants (w1 up to 1.7 of its share, w4 0.73).
+     */
+    @Test
+    @Timeout(120)
+    void fourTenantsShareTheSlotsByWeight() throws Exception {
+        int[] weights = {1, 1, 2, 4};
+        List<UUID> runs = new ArrayList<>();
+        for (int i = 0; i < weights.length; i++) {
+            UUID run = sleepRun("f" + i + "-", 900, 50);
+            runs.add(run);
+            jdbc.update("INSERT INTO scheduling_tenant (tenant, weight) VALUES (?, ?)", tenantOf(run), weights[i]);
+        }
+        for (int i = 1; i <= 4; i++) {
+            startWorker("f3-" + i, settings(4, Duration.ofSeconds(5)), handlers());
+        }
+        UUID heaviest = runs.get(3);
+        long deadline = System.nanoTime() + Duration.ofSeconds(90).toNanos();
+        while (count(heaviest, "state = 'SUCCEEDED'") < 900 && System.nanoTime() < deadline) {
+            Thread.sleep(50);
+        }
+        // Window: 0.5 s after the first claim to 0.3 s before the heaviest tenant's last claim (all backlogged).
+        List<Double> secs = new ArrayList<>();
+        for (UUID run : runs) {
+            secs.add(jdbc.queryForObject("""
+                    WITH w AS (
+                        SELECT (SELECT min(started_at) FROM task_instance WHERE run_id = ANY (?)) + interval '500 ms' AS lo,
+                               (SELECT max(started_at) FROM task_instance WHERE run_id = ?) - interval '300 ms' AS hi)
+                    SELECT coalesce(sum(EXTRACT(EPOCH FROM (least(coalesce(t.finished_at, w.hi), w.hi)
+                                                           - greatest(t.started_at, w.lo)))), 0)
+                    FROM task_instance t, w
+                    WHERE t.run_id = ? AND t.started_at < w.hi AND coalesce(t.finished_at, w.hi) > w.lo""",
+                    Double.class, (Object) runs.toArray(new UUID[0]), heaviest, run));
+        }
+        double total = secs.stream().mapToDouble(Double::doubleValue).sum();
+        double sumX = 0;
+        double sumX2 = 0;
+        double worst = 0;
+        StringBuilder shares = new StringBuilder();
+        for (int i = 0; i < weights.length; i++) {
+            double x = (secs.get(i) / total) / (weights[i] / 8.0);
+            sumX += x;
+            sumX2 += x * x;
+            worst = Math.max(worst, Math.abs(x - 1));
+            shares.append(String.format("w%d: %.3f of fair; ", weights[i], x));
+        }
+        double jain = sumX * sumX / (weights.length * sumX2);
+        System.out.println("F3 in small: " + shares + "Jain " + jain);
+        assertThat(jain).as(shares.toString()).isGreaterThanOrEqualTo(0.98);
+        assertThat(worst).as(shares.toString()).isLessThanOrEqualTo(0.15);
+    }
+
     // ---- 5 and 8. Exactly once, fair and plain workers mixed, weights changing ----
 
     @Test
