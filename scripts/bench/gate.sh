@@ -75,7 +75,7 @@ completion_quantiles() { # before-file after-file
 }
 
 # Samples pg_stat_activity every 100 ms while the run of workflow $1 exists and is not finished. One psql session,
-# committing every tick so it holds no snapshot. Prints "ticks|active samples|Lock %|LWLock %".
+# committing every tick so it holds no snapshot. Prints "ticks|active samples|Lock %|LWLock %|Lock + LWLock %".
 sample_waits() { # workflow name
   psql_script <<SQL
 CREATE TEMP TABLE bench_tick (tick int);
@@ -105,7 +105,9 @@ BEGIN
 END \$\$;
 SELECT (SELECT count(*) FROM bench_tick), count(*),
        coalesce(round(100.0 * count(*) FILTER (WHERE wait_type = 'Lock') / nullif(count(*), 0), 2)::text, 'n/a'),
-       coalesce(round(100.0 * count(*) FILTER (WHERE wait_type = 'LWLock') / nullif(count(*), 0), 2)::text, 'n/a')
+       coalesce(round(100.0 * count(*) FILTER (WHERE wait_type = 'LWLock') / nullif(count(*), 0), 2)::text, 'n/a'),
+       coalesce(round(100.0 * count(*) FILTER (WHERE wait_type IN ('Lock', 'LWLock')) / nullif(count(*), 0), 2)::text,
+                'n/a')
 FROM bench_sample;
 SQL
 }
@@ -158,12 +160,15 @@ gate_throughput() { # workers tasks rep probe(0|1)
   [ "$probe" = 1 ] || return 0
 
   wait "$spid" || log "the wait sampler failed"
-  local ticks active lock lwlock
-  IFS='|' read -r ticks active lock lwlock <<<"$(tail -1 "$sfile")"
+  local ticks active lock lwlock locks
+  IFS='|' read -r ticks active lock lwlock locks <<<"$(tail -1 "$sfile")"
+  # Gates: Lock share and Lock + LWLock share. The LWLock share alone is report only: at the commit ceiling it
+  # rises whenever Lock waits fall (ADR 0010, "Gate changes after a failed run").
   gadd "wait.lock_pct" share2 "${lock:-n/a}"
-  gadd "wait.lwlock_pct" share5 "${lwlock:-n/a}"
+  gadd "wait.lwlock_pct" info "${lwlock:-n/a}"
+  gadd "wait.lock_lwlock_pct" share5 "${locks:-n/a}"
   gadd "wait.samples" info "${active:-n/a}"
-  log "waits: $ticks ticks, $active active samples, Lock ${lock}%, LWLock ${lwlock}%"
+  log "waits: $ticks ticks, $active active samples, Lock ${lock}%, LWLock ${lwlock}%, Lock + LWLock ${locks}%"
 
   local hist="n/a|n/a|n/a" settle lag lastseq
   if has_history; then hist="$(history_check "$run" "$n")"; fi
@@ -964,7 +969,8 @@ gate_main() {
     echo "$table"
     echo
     echo "Gate kinds: \`tps\` (branch median >= 90 % of baseline), \`rare\` (<= 125 %), \`share2\` / \`share5\` (Lock /"
-    echo "LWLock share at most +2 / +5 percentage points), \`max3\` / \`max1\` (branch value <= 3 s / < 1 s), \`info\` (report only)."
+    echo "Lock + LWLock share at most +2 / +5 percentage points), \`max3\` / \`max1\` (branch value <= 3 s / < 1 s),"
+    echo "\`info\` (report only)."
     if [ "$FAIR" = 1 ]; then
       echo "Fair scheduling (ADR 0010): \`tps85\` / \`tps80\` (>= 85 % / 80 % of baseline), \`x2\` (at most twice the"
       echo "baseline), \`pp3\` (at most 3 percentage points below baseline), and the absolute kinds below, evaluated on"
