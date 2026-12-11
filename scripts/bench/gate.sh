@@ -543,7 +543,7 @@ gate_backlog() { # rep
               FROM task_instance t WHERE t.run_id = '$run'")"
   gadd "backlog.throughput" tps "$tps"
   log "backlog rep $1: $BACKLOG_TASKS tasks, $tps tasks/s"
-  claim_report backlog "$before" "$after" info
+  claim_report backlog "$before" "$after" x2
   rm -rf "$before" "$after"
 }
 
@@ -579,7 +579,7 @@ gate_spread() { # case runs rep held
           FROM run r JOIN task_instance t ON t.run_id = r.id WHERE r.id IN ($in_list) GROUP BY r.id) x")"
   local kind p99kind
   case "$case" in
-    spread) kind=tps85; p99kind="max:5" ;;
+    spread) kind=tps85; p99kind=x2 ;;
     many) kind=tps80; p99kind=info ;;
     held) kind=tps80; p99kind="max:20" ;;
   esac
@@ -755,22 +755,26 @@ gate_f7() { # rep
   rm -rf "$before" "$after"
 }
 
+# FAIR_CASES (--fair-cases): the cases to run, default all of backlog spread many held f1 f2 f3 f5 f7.
+fair_case() { case " ${FAIR_CASES:-all} " in *" all "*|*" $1 "*) return 0 ;; *) return 1 ;; esac; }
+
 gate_fair_cases() {
   local rep
   for ((rep = 1; rep <= REPEAT; rep++)); do
-    gate_backlog "$rep"
-    gate_spread spread "$SPREAD_RUNS" "$rep" 0
-    gate_spread many "$MANY_RUNS" "$rep" 0
-    gate_spread held "$SPREAD_RUNS" "$rep" 1
+    fair_case backlog && gate_backlog "$rep"
+    fair_case spread && gate_spread spread "$SPREAD_RUNS" "$rep" 0
+    fair_case many && gate_spread many "$MANY_RUNS" "$rep" 0
+    fair_case held && gate_spread held "$SPREAD_RUNS" "$rep" 1
   done
   log "fairness scenarios (sleep 100 ms, $WORKER_SLOTS slots), $FAIR_REPEAT repetition(s)"
   for ((rep = 1; rep <= FAIR_REPEAT; rep++)); do
-    gate_f1 "$rep"
-    gate_weights f2 "$rep" 3 1
-    gate_weights f3 "$rep" 1 1 2 4
-    gate_f5 "$rep"
-    gate_f7 "$rep"
+    fair_case f1 && gate_f1 "$rep"
+    fair_case f2 && gate_weights f2 "$rep" 3 1
+    fair_case f3 && gate_weights f3 "$rep" 1 1 2 4
+    fair_case f5 && gate_f5 "$rep"
+    fair_case f7 && gate_f7 "$rep"
   done
+  return 0
 }
 
 # Evaluates the absolute gate kinds of the branch ("max:L", "min:L", "band:LO:HI"); one Markdown table.
@@ -811,6 +815,7 @@ gate_main() {
 
   for w in $WORKERS; do
     [ "${RARE_ONLY:-0}" = 1 ] && break   # --rare-only: only the rare-path probes
+    [ "${FAIR_ONLY:-0}" = 1 ] && break   # --fair-only: only the fair scheduling cases
     log "scaling to $w worker(s)"
     dc up -d --wait --wait-timeout 300 --no-recreate --scale "worker=$w" postgres api worker >&2
     if [ "$WARMUP" -gt 0 ]; then

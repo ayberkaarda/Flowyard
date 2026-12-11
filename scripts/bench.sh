@@ -52,6 +52,8 @@ Gate mode (ADR 0009, see scripts/bench/method.md, "Gate mode"):
   --many-runs N           Workflows (tenants) of the many-tenants case (default 300)
   --fair-repeat N         Repetitions of the fairness scenarios F1 to F7 (default 3)
   --fair-scale F          Scales the task counts of F1 to F7 (default 1; e.g. 0.05 for a quick smoke run)
+  --fair-only             Gate mode: run only the fair scheduling cases (throughput cases and rare paths skipped)
+  --fair-cases "LIST"     Fair scheduling cases to run: backlog spread many held f1 f2 f3 f5 f7 (default all)
 
 Environment: FYBENCH_API_PORT (default 18080), FLOWYARD_API_TOKEN (default: a throwaway bench token).
 EOF
@@ -87,6 +89,8 @@ SPREAD_RUNS=64
 MANY_RUNS=300
 FAIR_REPEAT=3
 FAIR_SCALE=1
+FAIR_ONLY=0
+FAIR_CASES=all
 WORKERS_SET=0
 OUT_SET=0
 
@@ -122,6 +126,8 @@ while [ $# -gt 0 ]; do
     --many-runs) MANY_RUNS="$2"; shift 2 ;;
     --fair-repeat) FAIR_REPEAT="$2"; shift 2 ;;
     --fair-scale) FAIR_SCALE="$2"; shift 2 ;;
+    --fair-only) FAIR_ONLY=1; RARE=0; shift ;;
+    --fair-cases) FAIR_CASES="${2//,/ }"; shift 2 ;;
     -h|--help) usage; exit 0 ;;
     *) echo "unknown option: $1 (see --help)" >&2; exit 2 ;;
   esac

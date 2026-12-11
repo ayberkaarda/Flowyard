@@ -5,7 +5,8 @@
 # (or difference) of the medians and PASS / FAIL for the gated ones; exits 1 when any gate fails. Gates: Tasks/s
 # medians >= 90 % of the baseline, rare-path elapsed medians <= 125 %, worker Lock share <= +2 pp and LWLock share
 # <= +5 pp (8 workers, 8,000 tasks, median of the repetitions), history settle <= 3 s, lag p99 < 1 s. Fair
-# scheduling (ADR 0010): tps85 / tps80 (>= 85 % / 80 % of the baseline), pp3 (at most 3 points below it) and the
+# scheduling (ADR 0010): tps85 / tps80 (>= 85 % / 80 % of the baseline), x2 (at most twice it), pp3 (at most 3
+# points below it) and the
 # absolute kinds max:L, min:L and band:LO:HI on the branch value; a baseline without them reports n/a.
 set -euo pipefail
 
@@ -40,6 +41,12 @@ awk -F'\t' -v la="$(sed -n 's/^# label\t//p' "$A")" -v lb="$(sed -n 's/^# label\
         if (num(va) && num(vb)) {
           cmp = sprintf("%+.2f pp", vb - va)
           verdict = ((vb - va <= pp) ? "PASS" : "FAIL") " (<= +" pp " pp)"
+        } else verdict = "n/a"
+      } else if (k == "x2") {
+        # Fair scheduling (ADR 0010): a claim latency at most twice that of the baseline (plain claim) on the same host.
+        if (num(va) && num(vb) && va != 0) {
+          cmp = sprintf("%.1f %%", 100 * vb / va)
+          verdict = ((vb <= 2 * va) ? "PASS" : "FAIL") " (<= 200 %)"
         } else verdict = "n/a"
       } else if (k == "pp3") {
         # Fair scheduling (ADR 0010): a utilisation at most 3 percentage points below the baseline.
