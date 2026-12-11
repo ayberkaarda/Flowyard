@@ -552,8 +552,10 @@ class FairClaimIT extends ExecutionIT {
         Set<String> served = new HashSet<>();
         String startKey = "";
         int claims = 0;
-        while (served.size() < 300 && claims < 6) {
-            TaskStore.FairClaim claim = store.claimFair("rot", 64, LEASE_30S, 16, 64, startKey);
+        // At the default walk of 32 tenants a claim of 64 takes 2 rows from each of 32 tenants: 10 claims reach 300.
+        while (served.size() < 300 && claims < 10) {
+            TaskStore.FairClaim claim = store.claimFair("rot", 64, LEASE_30S, ClaimLoop.DEFAULT_CLAIM_SLACK,
+                    ClaimLoop.DEFAULT_CLAIM_MAX_TENANTS, startKey);
             List<ClaimedTask> claimed = claim.tasks();
             assertThat(claimed).hasSize(64).noneMatch(ClaimedTask::fromTail);
             assertThat(claim.walkCapped()).isTrue();
@@ -561,7 +563,7 @@ class FairClaimIT extends ExecutionIT {
             startKey = ClaimLoop.nextStartKey(startKey, claimed, claim.walkEnd());
             claims++;
         }
-        assertThat(served).as("tenants served within 6 claims of 64").hasSize(300);
+        assertThat(served).as("tenants served within 10 claims of 64").hasSize(300);
         assertThat(jdbc.queryForObject("SELECT count(DISTINCT tenant) FROM task_instance WHERE run_id = ? "
                 + "AND state = 'READY'", Integer.class, runId)).as("no tenant drained").isEqualTo(300);
         cleanSlate();

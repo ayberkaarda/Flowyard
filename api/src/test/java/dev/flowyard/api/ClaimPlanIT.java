@@ -118,8 +118,8 @@ class ClaimPlanIT extends PostgresIT {
             .replace(":maxTenants", "$4").replace(":startKey", "$5");
 
     /**
-     * {@code EXPLAIN (ANALYZE, BUFFERS)} of the generic plan of the fair selection with {@code :limit} = 8, in a
-     * transaction that is rolled back.
+     * {@code EXPLAIN (ANALYZE, BUFFERS)} of the generic plan of the fair selection with {@code :limit} = 8 and the
+     * worker's default slack (16) and walk (32 tenants), in a transaction that is rolled back.
      */
     private JsonNode explainFair(DataSource ds, int limit) throws Exception {
         try (Connection c = ds.getConnection()) {
@@ -128,7 +128,7 @@ class ClaimPlanIT extends PostgresIT {
                 s.execute("SET LOCAL plan_cache_mode = force_generic_plan");
                 s.execute("PREPARE fair_sel(text, int, int, int, text) AS " + FAIR_PREPARED);
                 try (ResultSet rs = s.executeQuery("EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) EXECUTE fair_sel("
-                        + "'plan-worker', " + limit + ", 16, 64, '')")) {
+                        + "'plan-worker', " + limit + ", 16, 32, '')")) {
                     rs.next();
                     return mapper.readTree(rs.getString(1)).path(0);
                 } finally {
