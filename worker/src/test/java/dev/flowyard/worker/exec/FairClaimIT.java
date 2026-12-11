@@ -95,7 +95,7 @@ class FairClaimIT extends ExecutionIT {
 
     List<ClaimedTask> fair(String worker, int limit) {
         return store.claimFair(worker, limit, LEASE_30S, ClaimLoop.DEFAULT_CLAIM_SLACK,
-                ClaimLoop.DEFAULT_CLAIM_MAX_TENANTS, "");
+                ClaimLoop.DEFAULT_CLAIM_MAX_TENANTS, "").tasks();
     }
 
     static Map<String, Long> byTenant(List<ClaimedTask> claimed) {
@@ -324,7 +324,8 @@ class FairClaimIT extends ExecutionIT {
             holder.setAutoCommit(false);
             lock(holder, "SELECT id FROM task_instance WHERE tenant = 'small' AND state = 'READY' FOR UPDATE");
             List<ClaimedTask> one = fair("wc", 1);
-            assertThat(one).hasSize(1).allMatch(t -> "big".equals(t.tenant()) && t.fromTail());
+            // The next-best tenant's rows are fair candidates too (the quota spans limit + slack slots).
+            assertThat(one).hasSize(1).allMatch(t -> "big".equals(t.tenant()));
             List<ClaimedTask> eight = fair("wc", 8);
             assertThat(eight).hasSize(8).allMatch(t -> "big".equals(t.tenant()));
 
@@ -339,7 +340,7 @@ class FairClaimIT extends ExecutionIT {
             TaskStore timed = new TaskStore(JdbcClient.create(DATA_SOURCE),
                     new TransactionTemplate(new DataSourceTransactionManager(DATA_SOURCE))) {
                 @Override
-                public List<ClaimedTask> claimFair(String workerId, int limit, Duration lease, int slack,
+                public FairClaim claimFair(String workerId, int limit, Duration lease, int slack,
                         int maxTenants, String startKey) {
                     claimTimes.add(System.nanoTime());
                     return super.claimFair(workerId, limit, lease, slack, maxTenants, startKey);
@@ -423,10 +424,12 @@ class FairClaimIT extends ExecutionIT {
         String startKey = "";
         int claims = 0;
         while (served.size() < 300 && claims < 6) {
-            List<ClaimedTask> claimed = store.claimFair("rot", 64, LEASE_30S, 16, 64, startKey);
+            TaskStore.FairClaim claim = store.claimFair("rot", 64, LEASE_30S, 16, 64, startKey);
+            List<ClaimedTask> claimed = claim.tasks();
             assertThat(claimed).hasSize(64).noneMatch(ClaimedTask::fromTail);
+            assertThat(claim.walkCapped()).isTrue();
             claimed.forEach(t -> served.add(t.tenant()));
-            startKey = ClaimLoop.nextStartKey(startKey, claimed);
+            startKey = ClaimLoop.nextStartKey(startKey, claimed, claim.walkEnd());
             claims++;
         }
         assertThat(served).as("tenants served within 6 claims of 64").hasSize(300);
@@ -440,10 +443,10 @@ class FairClaimIT extends ExecutionIT {
         ready(capped, "cap-m", 9, 2, 1_000);
         UUID other = run("cap-z", 5);
         ready(other, "cap-z", 5, 3, 1_000);
-        List<ClaimedTask> two = store.claimFair("cap", 2, LEASE_30S, 0, 1, "cap-m");
+        List<ClaimedTask> two = store.claimFair("cap", 2, LEASE_30S, 0, 1, "cap-m").tasks();
         assertThat(two).hasSize(2).allMatch(t -> "cap-m".equals(t.tenant()) && t.priority() == 9 && !t.fromTail());
         // A startKey after every key wraps to the first tenant.
-        List<ClaimedTask> wrapped = store.claimFair("cap", 1, LEASE_30S, 0, 1, "zzz");
+        List<ClaimedTask> wrapped = store.claimFair("cap", 1, LEASE_30S, 0, 1, "zzz").tasks();
         assertThat(wrapped).hasSize(1).allMatch(t -> "cap-m".equals(t.tenant()) && !t.fromTail());
     }
 
@@ -453,12 +456,13 @@ class FairClaimIT extends ExecutionIT {
         ClaimedTask b = task("m5", false);
         ClaimedTask wrappedTenant = task("a9", false);
         ClaimedTask tail = task("z9", true);
-        assertThat(ClaimLoop.nextStartKey("", List.of(a, b, tail))).isEqualTo("m5");
-        assertThat(ClaimLoop.nextStartKey("c", List.of(a, b, tail))).isEqualTo("b1");
-        assertThat(ClaimLoop.nextStartKey("c", List.of(wrappedTenant, b))).isEqualTo("a9");
-        // Only tail rows: the walk continues right after the last tenant it visited.
-        assertThat(ClaimLoop.nextStartKey("k", List.of(tail))).isEqualTo("w5-");
-        assertThat(ClaimLoop.nextStartKey("k", List.of())).isEqualTo("k");
+        assertThat(ClaimLoop.nextStartKey("", List.of(a, b, tail), "w5")).isEqualTo("m5");
+        assertThat(ClaimLoop.nextStartKey("c", List.of(a, b, tail), "w5")).isEqualTo("b1");
+        assertThat(ClaimLoop.nextStartKey("c", List.of(wrappedTenant, b), "w5")).isEqualTo("a9");
+        // No row by fair share: the walk continues right after the last tenant it visited, also on an empty claim.
+        assertThat(ClaimLoop.nextStartKey("k", List.of(tail), "w5")).isEqualTo("w5-");
+        assertThat(ClaimLoop.nextStartKey("k", List.of(), "w5")).isEqualTo("w5-");
+        assertThat(ClaimLoop.nextStartKey("k", List.of(), null)).isEqualTo("k");
     }
 
     @Test
@@ -473,19 +477,21 @@ class FairClaimIT extends ExecutionIT {
                 INSERT INTO task_instance (run_id, task_key, handler, state, tenant, priority, available_at)
                 SELECT ?, 'z-' || g || '-' || k, 'echo', 'READY', 'bo-z' || g, 5, now() - interval '1 second'
                 FROM generate_series(0, 4) g, generate_series(1, 3) k""", runId);
-        List<ClaimedTask> first = store.claimFair("bo", 4, LEASE_30S, 16, 64, "");
-        assertThat(first).hasSize(4).allMatch(ClaimedTask::fromTail);
-        assertThat(first.get(0).walkEnd()).isEqualTo("bo-d63");
-        String next = ClaimLoop.nextStartKey("", first);
+        TaskStore.FairClaim first = store.claimFair("bo", 4, LEASE_30S, 16, 64, "");
+        assertThat(first.tasks()).hasSize(4).allMatch(ClaimedTask::fromTail);
+        assertThat(first.walkEnd()).isEqualTo("bo-d63");
+        assertThat(first.openLanes()).isZero();
+        assertThat(first.walkCapped()).isTrue();
+        String next = ClaimLoop.nextStartKey("", first.tasks(), first.walkEnd());
         assertThat(next).isEqualTo("bo-d63-");
-        List<ClaimedTask> second = store.claimFair("bo", 4, LEASE_30S, 16, 64, next);
+        List<ClaimedTask> second = store.claimFair("bo", 4, LEASE_30S, 16, 64, next).tasks();
         assertThat(second).as("served by fair share once the walk moved on").hasSize(4)
                 .noneMatch(ClaimedTask::fromTail);
     }
 
     private static ClaimedTask task(String tenant, boolean fromTail) {
         return new ClaimedTask(UUID.randomUUID(), UUID.randomUUID(), "t", "h", 1, 3, UUID.randomUUID(), "k", "{}",
-                null, 1000, 0, 0, null, null, null, tenant, 5, fromTail, "w5");
+                null, 1000, 0, 0, null, null, null, tenant, 5, fromTail);
     }
 
     // ---- 19. Held snapshot ----

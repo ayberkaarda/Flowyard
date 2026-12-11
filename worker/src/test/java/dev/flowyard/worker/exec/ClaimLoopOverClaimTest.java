@@ -47,9 +47,9 @@ class ClaimLoopOverClaimTest {
         }
 
         @Override
-        public List<ClaimedTask> claimFair(String workerId, int limit, Duration lease, int slack, int maxTenants,
+        public FairClaim claimFair(String workerId, int limit, Duration lease, int slack, int maxTenants,
                 String startKey) {
-            return claim(workerId, limit, lease);
+            return FairClaim.of(claim(workerId, limit, lease));
         }
 
         @Override

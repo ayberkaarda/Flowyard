@@ -87,8 +87,10 @@ public final class ExecutionSql {
      *   <li>{@code open_lanes}: the walked lanes with an available row, and the time of that row;</li>
      *   <li>{@code running}, {@code tenants}: the running count and weight of each open tenant (the running count is
      *       skipped by a one-time filter when only one tenant is open), the tie hash of worker and tenant;</li>
-     *   <li>{@code quota}: sequential water-filling of the {@code :limit} slots on {@code (running + n) / weight};</li>
-     *   <li>{@code candidates}: the oldest {@code k + :slack} rows of each lane of a chosen tenant;</li>
+     *   <li>{@code quota}: sequential water-filling of {@code :limit + :slack} slots on
+     *       {@code (running + n) / weight}: the next-best tenants are candidates too, so a row held by a concurrent
+     *       claim is replaced by the next row in fair order, not by more rows of the same tenant;</li>
+     *   <li>{@code candidates}: the oldest {@code k} rows of each lane of a chosen tenant;</li>
      *   <li>{@code fifo_tail}: the {@code :limit + :slack} oldest available rows of any tenant, ranked behind every
      *       fair candidate, so the claim falls back to the first-in, first-out order rather than to nothing;</li>
      *   <li>{@code picked}: the first {@code :limit} rows of the ranked id list that nobody else holds.</li>
@@ -147,9 +149,9 @@ public final class ExecutionSql {
                 GROUP BY o.tenant),
             quota AS MATERIALIZED (
                 SELECT q.tenant, count(*) AS k FROM (
-                    SELECT t.tenant FROM tenants t CROSS JOIN generate_series(1, :limit) AS g(n)
+                    SELECT t.tenant FROM tenants t CROSS JOIN generate_series(1, :limit + :slack) AS g(n)
                     ORDER BY (t.running + g.n)::float8 / t.weight, t.spread, t.head_at
-                    LIMIT :limit) q
+                    LIMIT :limit + :slack) q
                 GROUP BY q.tenant),
             candidates AS MATERIALIZED (
                 SELECT c.id, c.tenant, c.priority, c.available_at,
@@ -161,7 +163,7 @@ public final class ExecutionSql {
                     WHERE t.state = 'READY'
                       AND (t.tenant, t.priority, t.available_at) >= (o.tenant, o.priority, '-infinity')
                       AND (t.tenant, t.priority, t.available_at) <= (o.tenant, o.priority, now())
-                    ORDER BY t.tenant, t.priority, t.available_at LIMIT q.k + :slack) c),
+                    ORDER BY t.tenant, t.priority, t.available_at LIMIT q.k) c),
             fifo_tail AS MATERIALIZED (
                 SELECT coalesce(array_agg(f.id ORDER BY f.available_at), '{}') AS ids FROM (
                     SELECT t.id, t.available_at FROM task_instance t
@@ -188,35 +190,44 @@ public final class ExecutionSql {
 
     /**
      * The fair claim (ADR 0010): {@link #CLAIM}'s update of the rows {@link #CLAIM_FAIR_SELECTION} locked, one
-     * autocommit statement that never waits. Returns {@link #CLAIM}'s columns plus {@code tenant}, {@code priority},
-     * {@code from_tail} (the row came from the first-in, first-out tail, not from a fair candidate) and
-     * {@code walk_end} (the last tenant the walk visited, where the next walk continues when no row was served by
-     * fair share, e.g. because every walked tenant is in retry backoff). With one
+     * autocommit statement that never waits. One row per claimed task with {@link #CLAIM}'s columns plus
+     * {@code tenant}, {@code priority} and {@code from_tail} (taken from the first-in, first-out tail, not as a fair
+     * candidate); every row, and the single row with a null {@code id} when nothing was claimed, carries the walk's
+     * statistics: {@code open_lanes} (walked lanes with an available row), {@code walk_capped} (more tenants exist
+     * beyond {@code :maxTenants}), {@code tail_full} (the tail read its {@code :limit + :slack} rows, so more
+     * available rows may exist beyond what was ranked) and {@code walk_end} (the last tenant walked). With one
      * tenant and one priority it takes the same rows as {@link #CLAIM}, up to the order of rows with equal
      * {@code available_at}. Parameters: {@code workerId}, {@code leaseMillis}, {@code limit}, {@code slack},
      * {@code maxTenants}, {@code startKey}.
      */
-    public static final String CLAIM_FAIR = CLAIM_FAIR_SELECTION + "\n" + """
-            UPDATE task_instance t
-            SET state = 'RUNNING',
-                worker_id = :workerId,
-                lease_token = gen_random_uuid(),
-                lease_until = now() + :leaseMillis * interval '1 millisecond',
-                attempt = t.attempt + 1,
-                updated_at = now()
-            FROM picked p
-            WHERE t.id = p.id AND t.state = 'READY'
-            RETURNING t.id, t.run_id, t.task_key, t.handler, t.attempt, t.max_attempts, t.lease_token,
-                      t.idempotency_key, t.input::text AS input, t.timeout_ms AS timeout_millis,
-                      (SELECT r.params::text FROM run r WHERE r.id = t.run_id) AS params,
-                      t.release_count AS releases,
-                      GREATEST(0, (EXTRACT(EPOCH FROM (now() - t.available_at)) * 1000)::bigint)
-                          AS queue_wait_millis,
-                      t.trace_parent, t.fan_out::text AS fan_out, t.fan_in::text AS fan_in,
-                      t.tenant, t.priority,
-                      array_position((SELECT f.ids FROM fair_ranked f), t.id) IS NULL AS from_tail,
-                      (SELECT l.tenant FROM lanes l WHERE l.depth <= :maxTenants
-                       ORDER BY l.depth DESC LIMIT 1) AS walk_end""";
+    public static final String CLAIM_FAIR = CLAIM_FAIR_SELECTION + ",\n" + """
+            claimed AS (
+                UPDATE task_instance t
+                SET state = 'RUNNING',
+                    worker_id = :workerId,
+                    lease_token = gen_random_uuid(),
+                    lease_until = now() + :leaseMillis * interval '1 millisecond',
+                    attempt = t.attempt + 1,
+                    updated_at = now()
+                FROM picked p
+                WHERE t.id = p.id AND t.state = 'READY'
+                RETURNING t.id, t.run_id, t.task_key, t.handler, t.attempt, t.max_attempts, t.lease_token,
+                          t.idempotency_key, t.input::text AS input, t.timeout_ms AS timeout_millis,
+                          (SELECT r.params::text FROM run r WHERE r.id = t.run_id) AS params,
+                          t.release_count AS releases,
+                          GREATEST(0, (EXTRACT(EPOCH FROM (now() - t.available_at)) * 1000)::bigint)
+                              AS queue_wait_millis,
+                          t.trace_parent, t.fan_out::text AS fan_out, t.fan_in::text AS fan_in,
+                          t.tenant, t.priority,
+                          array_position((SELECT f.ids FROM fair_ranked f), t.id) IS NULL AS from_tail),
+            stats AS (
+                SELECT (SELECT count(*) FROM open_lanes) AS open_lanes,
+                       (SELECT count(*) FROM lanes WHERE depth > :maxTenants) > 0 AS walk_capped,
+                       (SELECT cardinality(ids) FROM fifo_tail) >= :limit + :slack AS tail_full,
+                       (SELECT l.tenant FROM lanes l WHERE l.depth <= :maxTenants
+                        ORDER BY l.depth DESC LIMIT 1) AS walk_end)
+            SELECT c.*, s.open_lanes, s.walk_capped, s.tail_full, s.walk_end
+            FROM stats s LEFT JOIN claimed c ON true""";
 
     /**
      * Tags the rest of the transaction with the cause of its changes, which every run history entry it writes records

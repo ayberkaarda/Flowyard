@@ -203,11 +203,11 @@ class AttemptAccountingIT extends ExecutionIT {
             }
 
             @Override
-            public List<ClaimedTask> claimFair(String workerId, int limit, Duration l, int slack, int maxTenants,
+            public FairClaim claimFair(String workerId, int limit, Duration l, int slack, int maxTenants,
                     String startKey) {
                 long before = System.nanoTime();
-                List<ClaimedTask> claimed = super.claimFair(workerId, limit, l, slack, maxTenants, startKey);
-                if (!claimed.isEmpty() && claimedAt[0] == 0) {
+                FairClaim claimed = super.claimFair(workerId, limit, l, slack, maxTenants, startKey);
+                if (!claimed.tasks().isEmpty() && claimedAt[0] == 0) {
                     claimedAt[0] = before;
                 }
                 return claimed;
