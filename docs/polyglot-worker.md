@@ -89,6 +89,9 @@ curl -s -X POST -H "Authorization: Bearer $FLOWYARD_API_TOKEN" \
   `429`.
 - **Task logs:** 10,000 lines per attempt, and 1,000 lines per second per credential and replica (burst twice that),
   which the first 10 lines of each attempt do not count against.
+  Lines are best effort: their commit does not wait for PostgreSQL's WAL flush, so a crash of the database server can
+  lose the last lines (under a second of them). Claims, outcomes and releases always wait for it, and a durable outcome
+  makes the lines written before it durable too.
 - **Per replica, shared by all credentials:** at most 4 requests with a body over 64 KiB, and separately at most 4
   fan-in reads, at once (`429` beyond; one busy credential can take every permit, others then retry); 512 connections
   on the worker port; failed authentications beyond 200 per second are answered after a delay (never a valid token).

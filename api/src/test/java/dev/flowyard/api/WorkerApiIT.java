@@ -658,6 +658,37 @@ class WorkerApiIT extends WorkerApiITBase {
         assertThat(lines).containsSubsequence("one", "two");
     }
 
+    @Test
+    void onlyLogLinesCommitWithoutWaitingForTheFlush() {
+        // Each trigger notes the setting its transaction will commit with.
+        jdbc.execute("CREATE TABLE commit_probe (what text, setting text)");
+        jdbc.execute("CREATE FUNCTION commit_probe() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN "
+                + "INSERT INTO commit_probe VALUES (TG_TABLE_NAME || ' ' || coalesce(to_jsonb(NEW) ->> 'message', "
+                + "to_jsonb(NEW) ->> 'state'), current_setting('synchronous_commit')); RETURN NULL; END $$");
+        jdbc.execute("CREATE TRIGGER commit_probe AFTER INSERT ON task_log "
+                + "FOR EACH ROW EXECUTE FUNCTION commit_probe()");
+        jdbc.execute("CREATE TRIGGER commit_probe AFTER UPDATE ON task_instance "
+                + "FOR EACH ROW EXECUTE FUNCTION commit_probe()");
+        try {
+            WorkerClient client = registered("flush", 1);
+            // More tasks than the pool has connections: a setting left behind would reach a later state change.
+            for (int i = 0; i < 12; i++) {
+                JsonNode task = claimTaskOf(client, startOneTask("echo", "1", null));
+                assertThat(client.logs(task, List.of("line")).result()).isEqualTo("written");
+                assertThat(client.complete(task, "1").result()).isEqualTo("succeeded");
+            }
+            assertThat(jdbc.queryForList("SELECT DISTINCT regexp_replace(what, ' on worker .*', '') || ' ' || setting "
+                    + "FROM commit_probe", String.class)).containsExactlyInAnyOrder("task_instance RUNNING on",
+                    "task_log attempt 1 started off", "task_log line off", "task_instance SUCCEEDED on",
+                    "task_log attempt 1 succeeded off");
+        } finally {
+            jdbc.execute("DROP TRIGGER commit_probe ON task_log");
+            jdbc.execute("DROP TRIGGER commit_probe ON task_instance");
+            jdbc.execute("DROP FUNCTION commit_probe()");
+            jdbc.execute("DROP TABLE commit_probe");
+        }
+    }
+
     // ---- Contract (test 14) ----
 
     @Test

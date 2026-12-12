@@ -97,6 +97,16 @@ public class WorkerApiService {
     /** A claim transaction older than this is rolled back; a session counts as live for twice this beyond expiry. */
     static final Duration CLAIM_LIMIT = Duration.ofSeconds(30);
 
+    /**
+     * Joined into an insert of task log lines: its commit does not wait for the WAL flush. Every other commit still
+     * does, and a flush covers all WAL before it, so lines written before an outcome are durable when the outcome is;
+     * only the newest lines (under a second) can be lost, and only when the database server itself crashes. Without
+     * it a short task holds connections of this small pool for three flushes instead of one, and the disk's flush
+     * time decides a fleet's throughput (ADR 0012, deviation 24).
+     */
+    private static final String WITHOUT_FLUSH_WAIT =
+            "(SELECT set_config('synchronous_commit', 'off', true)) AS relaxed";
+
     private final JdbcClient jdbc;
     private final org.springframework.transaction.support.TransactionTemplate tx;
     private final TaskStore store;
@@ -393,7 +403,8 @@ public class WorkerApiService {
                     FROM task_instance t
                     JOIN unnest(CAST(:ids AS uuid[]), CAST(:tokens AS uuid[])) AS l(id, token)
                       ON t.id = l.id AND t.lease_token = l.token
-                    ORDER BY t.id""")
+                    CROSS JOIN %s
+                    ORDER BY t.id""".formatted(WITHOUT_FLUSH_WAIT))
                     .param("w", session.workerId())
                     .param("ids", uuidArray(tasks.stream().map(ClaimedTask::id).toList()))
                     .param("tokens", uuidArray(tasks.stream().map(ClaimedTask::leaseToken).toList()))
@@ -526,7 +537,7 @@ public class WorkerApiService {
         long started = System.nanoTime();
         String outcome = failures.capture(() -> outcomes.success(bound.task(), output, (level, message) -> {
             try {
-                store.log(bound.task(), level, message);
+                writeOutcomeLine(bound.task(), level, message);
             } catch (RuntimeException e) {
                 log.debug("Dropped the success line of task {}: {}", taskId, e.getMessage());
             }
@@ -603,6 +614,16 @@ public class WorkerApiService {
                 .optional().orElse(null);
     }
 
+    /** The line about a recorded outcome, like {@link TaskStore#log}: the task may have left {@code RUNNING}. */
+    private void writeOutcomeLine(ClaimedTask task, String level, String message) {
+        jdbc.sql("""
+                INSERT INTO task_log (task_instance_id, attempt, level, message)
+                SELECT t.id, t.attempt, :level, :message FROM task_instance t CROSS JOIN %s
+                WHERE t.id = :id AND t.lease_token = :token AND t.attempt = :attempt""".formatted(WITHOUT_FLUSH_WAIT))
+                .param("level", level).param("message", AttemptFailures.storable(message))
+                .param("id", task.id()).param("token", task.leaseToken()).param("attempt", task.attempt()).update();
+    }
+
     private boolean cancelled(UUID taskId) {
         return Boolean.TRUE.equals(jdbc.sql("SELECT state = 'CANCELLED' FROM task_instance WHERE id = :id")
                 .param("id", taskId).query(Boolean.class).optional().orElse(false));
@@ -663,11 +684,11 @@ public class WorkerApiService {
         int written = jdbc.sql("""
                 INSERT INTO task_log (task_instance_id, attempt, level, message)
                 SELECT t.id, t.attempt, l.level, l.message
-                FROM task_instance t,
+                FROM task_instance t CROSS JOIN %s,
                      unnest(CAST(:levels AS text[]), CAST(:messages AS text[])) WITH ORDINALITY AS l(level, message, n)
                 WHERE t.id = :id AND t.lease_token = :token AND t.attempt = :attempt AND t.worker_id = :w
                   AND t.state = 'RUNNING'
-                ORDER BY l.n""")
+                ORDER BY l.n""".formatted(WITHOUT_FLUSH_WAIT))
                 .param("levels", SessionService.textArray(levels))
                 .param("messages", SessionService.textArray(messages))
                 .param("id", task.id()).param("token", task.leaseToken()).param("attempt", task.attempt())
