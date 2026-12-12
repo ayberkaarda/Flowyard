@@ -158,16 +158,23 @@ public class WorkerApiService {
             return new ClaimResult(List.of(), List.of(), 0, false, true);
         }
         long waited = System.nanoTime() - waiting;
+        Claimed claimed;
+        long claimedAt = System.nanoTime();
         try {
-            return claimLocked(session, maxLeases, max, strategy, waited);
+            claimed = claimLocked(session, maxLeases, max, strategy, waited, claimedAt);
         } finally {
             local.unlock();
         }
+        return answer(session, claimed, claimedAt);
+    }
+
+    /** What a claim's transaction returned, before the start lines are written and the answer is built. */
+    private record Claimed(List<ClaimedTask> tasks, ClaimSamples.Collected samples, boolean capped) {
     }
 
     /** {@link #claim} once this JVM's lock of the credential is held. */
-    private ClaimResult claimLocked(Session session, int maxLeases, int max, ClaimStrategy strategy, long waited) {
-        long claimedAt = System.nanoTime();
+    private Claimed claimLocked(Session session, int maxLeases, int max, ClaimStrategy strategy, long waited,
+            long claimedAt) {
         boolean[] capped = {false};
         ClaimSamples.Collected[] collected = {null};
         // The caps are counted and the tasks claimed in one transaction that holds a lock per credential (on every
@@ -209,9 +216,15 @@ public class WorkerApiService {
             return claim.tasks();
         });
         metrics.claim(waited, System.nanoTime() - claimedAt);
-        if (collected[0] == null) {
-            return new ClaimResult(List.of(), List.of(), 0, false, capped[0]);
+        return new Claimed(tasks, collected[0], capped[0]);
+    }
+
+    /** Writes the start lines and builds the answer; holds no claim lock, so the next claim need not wait for it. */
+    private ClaimResult answer(Session session, Claimed claimed, long claimedAt) {
+        if (claimed.samples() == null) {
+            return new ClaimResult(List.of(), List.of(), 0, false, claimed.capped());
         }
+        List<ClaimedTask> tasks = claimed.tasks();
         if (!tasks.isEmpty()) {
             writeStartLines(session, tasks);
         }
@@ -220,8 +233,8 @@ public class WorkerApiService {
         for (ClaimedTask task : tasks) {
             out.add(taskJson(task, elapsedMillis));
         }
-        return new ClaimResult(out, collected[0].millis(), collected[0].tailRows(), collected[0].fallback(),
-                capped[0]);
+        return new ClaimResult(out, claimed.samples().millis(), claimed.samples().tailRows(),
+                claimed.samples().fallback(), claimed.capped());
     }
 
     /**
