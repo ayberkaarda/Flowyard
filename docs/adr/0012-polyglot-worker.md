@@ -1183,7 +1183,7 @@ Cut after review to keep M8 a module of size M. Each can be added later without 
 | Revoke-and-release of a credential's leases | Releasing could run a still-running handler twice; the reaper path is safe. |
 | Idempotent log batches and recognising a repeated `fail` | Log lines are best effort today too; `lease_lost` already tells the worker to stop. |
 | Exact decimals on the Java paths (worker input, fan-in, fan-out child inputs) | A change of Java behaviour with its own pinning (test 18 records today's). |
-| A bound on reconciled releases (`release_count` raised by a reconciling claim, the fourth one a counted failure, as for `release`) | Found after the fact: until then only the request rate bounds a worker that keeps handing back and claiming the same tasks. The shared statement must stay as it is for the Java worker. |
+| A bound on reconciled releases (`release_count` raised by a reconciling claim, the fourth one a counted failure, as for `release`) | Found after the fact: until then only the request rate bounds a worker that keeps handing back and claiming the same tasks. A faulty client that always sends `reconcile: true` with an empty `held` never finishes its tasks, and since no attempt is spent they never reach the dead-letter queue either. The same change should limit the "handed back" warning, which such a client causes on every claim. The shared statement must stay as it is for the Java worker. |
 | Configurable per-credential rates and session caps | Global defaults suffice for M8. |
 | A credentials UI | Operator routes and docs suffice. |
 | A Rust worker | The suite admits one later. |
