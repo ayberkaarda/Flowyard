@@ -99,7 +99,7 @@ public final class FanOutPlanner {
             String key = spec.key() + "[" + i + "]";
             JsonNode input = template == null ? null : render(spec, template, node.get(i), i);
             if (input != null) {
-                if (TaskRunner.containsNul(input)) {
+                if (OutcomeRecorder.containsNul(input)) {
                     throw violation(spec, "the input of " + key + " contains a NUL character (U+0000), which "
                             + "cannot be stored");
                 }
