@@ -36,7 +36,8 @@ val buildGoWorker by tasks.registering(Exec::class) {
     inputs.dir(rootProject.file("worker-go"))
     outputs.file(goBinary)
     commandLine("go", "build", "-o", goBinary.get().asFile.absolutePath, "./cmd/flowyard-worker")
-    onlyIf { !project.hasProperty("goWorker") }
+    // Only for a conformance run, and only when no binary was given: `./gradlew build` must not need Go.
+    onlyIf { project.hasProperty("conformance") && !project.hasProperty("goWorker") }
 }
 
 tasks.named<Test>("test") {
