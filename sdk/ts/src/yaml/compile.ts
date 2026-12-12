@@ -1,8 +1,8 @@
 import {
   type Document,
+  CST,
   Lexer,
   type Node,
-  Parser,
   isAlias,
   isMap,
   isPair,
@@ -55,6 +55,8 @@ const UNICODE_BREAKS = /[\u0085\u2028\u2029]/;
 
 class Compiler {
   private readonly problems: Problem[] = [];
+  /** `%` directive lines found by the lexer pass, with their offsets. */
+  private readonly directives: { source: string; offset: number }[] = [];
   private readonly lines: LineIndex;
 
   private readonly text: string;
@@ -85,7 +87,7 @@ class Compiler {
    * recursive on it): flow collections (`[`, `{`) open across the document, and block sequence or explicit key
    * indicators (`- - -`, `? ? ?`) on one line. The lexer is linear and not recursive, and it knows quoted and plain
    * scalars, so no quote character in the text can hide a bracket from it. Returns the offset where the limit is
-   * passed, or -1.
+   * passed, or -1. The same pass collects `%` directive lines, so the source is lexed once before parsing.
    */
   private nestingExceeded(): number {
     let depth = 0;
@@ -95,6 +97,9 @@ class Compiler {
       // The lexer also yields single control characters that mark structure without consuming source.
       const control = token.length === 1 && token.charCodeAt(0) < 0x20 && token !== '\n' && token !== '\t'
         && token !== '\r';
+      if (CST.tokenType(token) === 'directive-line') {
+        this.directives.push({ source: token, offset });
+      }
       if (token === '[' || token === '{') {
         depth++;
       } else if ((token === ']' || token === '}') && depth > 0) {
@@ -138,11 +143,9 @@ class Compiler {
         + ' is a line break in YAML 1.1 and an ordinary character in YAML 1.2; write it as an escape inside a '
         + 'double-quoted string', breakAt);
     }
-    for (const token of new Parser().parse(this.text)) {
-      if (token.type === 'directive') {
-        this.problem('YAML_DIRECTIVE', '', `the directive ${token.source.trim()} is not allowed; a %YAML directive `
-          + 'changes how scalars resolve', token.offset);
-      }
+    for (const directive of this.directives) {
+      this.problem('YAML_DIRECTIVE', '', `the directive ${directive.source.trim()} is not allowed; a %YAML directive `
+        + 'changes how scalars resolve', directive.offset);
     }
     if (docs.length > 1) {
       this.problem('YAML_MULTIPLE_DOCUMENTS', '', 'the source holds more than one document; one file holds one '
