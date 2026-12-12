@@ -378,11 +378,55 @@ class WorkerApiIT extends WorkerApiITBase {
         }
         JsonNode join = claimTaskOf(client, run);
         assertThat(join.path("hasFanIn").asBoolean()).isTrue();
+        // A second read of the same lease while one is in flight is refused.
+        java.util.Set<UUID> inFlight = fanInReads();
+        inFlight.add(UUID.fromString(join.path("leaseToken").asText()));
+        try {
+            Response second = client.fanIn(join);
+            assertThat(second.status()).isEqualTo(429);
+        } finally {
+            inFlight.remove(UUID.fromString(join.path("leaseToken").asText()));
+        }
         JsonNode fanIn = client.fanIn(join).body();
         assertThat(fanIn.path("result").asText()).isEqualTo("ok");
         assertThat(fanIn.path("fanIn").path("each").path("count").asInt()).isEqualTo(2);
         client.complete(join, "{}");
         assertThat(client.fanIn(join).result()).isEqualTo("lease_lost");
+    }
+
+    @org.springframework.beans.factory.annotation.Autowired
+    dev.flowyard.api.workerapi.WorkerApiService service;
+
+    @SuppressWarnings("unchecked")
+    private java.util.Set<UUID> fanInReads() {
+        try {
+            java.lang.reflect.Field field = dev.flowyard.api.workerapi.WorkerApiService.class
+                    .getDeclaredField("fanInReads");
+            field.setAccessible(true);
+            return (java.util.Set<UUID>) field.get(service);
+        } catch (ReflectiveOperationException e) {
+            throw new AssertionError(e);
+        }
+    }
+
+    @Test
+    void parallelClaimsNeverExceedTheSessionsConcurrency() throws Exception {
+        WorkerClient client = registered("race", 2);
+        startRun("{\"name\":\"race-" + UUID.randomUUID().toString().substring(0, 6) + "\",\"tasks\":["
+                + "{\"key\":\"a\",\"handler\":\"echo\",\"input\":1},{\"key\":\"b\",\"handler\":\"echo\",\"input\":2},"
+                + "{\"key\":\"c\",\"handler\":\"echo\",\"input\":3},{\"key\":\"d\",\"handler\":\"echo\",\"input\":4},"
+                + "{\"key\":\"e\",\"handler\":\"echo\",\"input\":5},{\"key\":\"f\",\"handler\":\"echo\",\"input\":6}]}");
+        List<java.util.concurrent.CompletableFuture<Response>> claims = new ArrayList<>();
+        for (int i = 0; i < 8; i++) {
+            claims.add(java.util.concurrent.CompletableFuture.supplyAsync(() -> client.claim(2)));
+        }
+        int claimed = 0;
+        for (java.util.concurrent.CompletableFuture<Response> claim : claims) {
+            claimed += claim.get().body().path("tasks").size();
+        }
+        assertThat(claimed).isLessThanOrEqualTo(2);
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM task_instance WHERE state = 'RUNNING' AND worker_id = ?",
+                Integer.class, client.workerId)).isLessThanOrEqualTo(2);
     }
 
     // ---- Fail (test 9) ----
