@@ -47,8 +47,16 @@ class DefinitionSchemaConformanceIT extends PostgresIT {
 
     static final Path CORPUS = Path.of("..", "schema", "conformance", "definitions");
 
-    /** Codes that only rules needing the whole document or the server's configuration produce. */
-    static final Set<Violation.Code> SERVER_ONLY = Set.of(Violation.Code.DUPLICATE_KEY,
+    /**
+     * Codes that, under the permissive configuration (every handler known, the largest limits), only rules needing the
+     * whole document produce (ADR 0011, S2): the in-process check is exact with these six.
+     */
+    static final Set<Violation.Code> WHOLE_DOCUMENT = Set.of(Violation.Code.DUPLICATE_KEY,
+            Violation.Code.MISSING_DEPENDENCY, Violation.Code.SELF_DEPENDENCY, Violation.Code.NESTED_FAN_OUT,
+            Violation.Code.CYCLE, Violation.Code.INVALID_CHARACTER);
+
+    /** With the default configuration (the HTTP cases), the configuration-dependent codes are server-only too. */
+    static final Set<Violation.Code> SERVER_ONLY = java.util.EnumSet.of(Violation.Code.DUPLICATE_KEY,
             Violation.Code.MISSING_DEPENDENCY, Violation.Code.SELF_DEPENDENCY, Violation.Code.NESTED_FAN_OUT,
             Violation.Code.CYCLE, Violation.Code.INVALID_CHARACTER, Violation.Code.UNKNOWN_HANDLER,
             Violation.Code.LIMIT_EXCEEDED);
@@ -117,7 +125,7 @@ class DefinitionSchemaConformanceIT extends PostgresIT {
         } catch (MalformedBodyException e) {
             return Verdict.LOCAL;
         } catch (InvalidWorkflowException e) {
-            return e.violations().stream().allMatch(v -> SERVER_ONLY.contains(v.code())) ? Verdict.SERVER
+            return e.violations().stream().allMatch(v -> WHOLE_DOCUMENT.contains(v.code())) ? Verdict.SERVER
                     : Verdict.LOCAL;
         }
     }
@@ -157,7 +165,7 @@ class DefinitionSchemaConformanceIT extends PostgresIT {
         Set<String> handlerNames = new HashSet<>();
         cases.forEach(c -> handlers(c.definition(), handlerNames));
         mutations.forEach(m -> handlers(m.definition(), handlerNames));
-        handlerNames.remove("");
+        handlerNames.removeIf(String::isBlank);
         WorkflowService service = permissive(handlerNames);
 
         List<String> failures = new ArrayList<>();
