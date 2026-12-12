@@ -32,7 +32,7 @@ import java.util.function.Supplier;
  * creation ({@code trace_parent}), so a trace reaches from the API request that created the run to every task it
  * caused. The claim and the completion statements are child spans of it. With tracing off every span is a no-op.
  */
-public final class WorkerTelemetry {
+public final class WorkerTelemetry implements ClaimStrategy.Listener {
 
     /** Values of the {@code outcome} tag of {@code flowyard.task.duration}. */
     public static final String SUCCEEDED = "succeeded";
@@ -121,18 +121,21 @@ public final class WorkerTelemetry {
     }
 
     /** One claim statement that took {@code nanos} and returned {@code count} tasks. */
-    void claimed(long nanos, int count) {
+    @Override
+    public void claimed(long nanos, int count) {
         claimDuration.record(nanos, TimeUnit.NANOSECONDS);
         claimedTasks.increment(count);
     }
 
     /** A fair claim came back short and is followed by a plain claim. */
-    void claimFallback() {
+    @Override
+    public void claimFallback() {
         claimFallbacks.increment();
     }
 
     /** A fair claim took {@code count} rows from its first-in, first-out tail. */
-    void claimTailRows(int count) {
+    @Override
+    public void claimTailRows(int count) {
         if (count > 0) {
             claimTailRows.increment(count);
         }
