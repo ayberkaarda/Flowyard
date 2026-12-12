@@ -195,6 +195,8 @@ Dashboard'da Register sayfası JSON'un yanı sıra YAML da alır, onu tarayıcı
 
 Deneyin: SDK'yı derleyin (`cd sdk/ts && pnpm install && pnpm build`), ardından `FLOWYARD_TOKEN=... node sdk/ts/dist/cli/main.js register examples/yaml/fanout-thumbnails.flowyard.yaml`; sonra `examples/fanout-thumbnails.json` kaydedildiğinde aynı sürüm değişmeden bildirilir.
 
+![Register sayfası: editörde YAML olarak yazılmış bir fanout-thumbnails tanımı API'ye karşı denetlenmiş: geçti, kayıt 2. sürümü oluşturacak; API'nin saklayacağı biçim varsayılanlarla doldurulmuş olarak YAML halinde gösteriliyor](docs/images/app/17-workflow-as-code.png)
+
 ### Tetikleyiciler (M2)
 
 Tetikleyici, bir operatörün çalıştırma uç noktasını çağırmasına gerek kalmadan çalıştırma başlatır: bir iş akışına (en son sürüme ya da sabitlenmiş bir sürüme) statik çalıştırma `params` değerleriyle bağlanan bir cron zamanlaması ya da imzalı bir webhook. Zamanlamaları lider kopya, ayarlanan IANA saat diliminde tetikler; kaçırılan çalıştırmalar için bir politika (`SKIP`, varsayılan olarak `RUN_ONCE` ya da yakalama sınırına kadar `RUN_ALL`) ve yaz saati geçişlerindeki boşluklar ile tekrarlar için sabit bir kural vardır. Webhook, operatör token'ı yerine kendi HMAC-SHA256 sırrıyla `POST /hooks/{triggerId}` üzerinden çağrılır; böylece gönderen sistem hiçbir zaman her şeyi yapabilen bir kimlik bilgisi tutmaz. Sır yalnızca bir kez gösterilir, şifreli saklanır ve 24 saatlik bir geçiş süresiyle yenilenir. Her tetikleme tetikleyici satırını kilitler ve benzersiz bir anahtarla güvenceye alınır; bu yüzden bir zamanlama dilimi ya da bir teslimat, lider değişse ya da istek yeniden denense bile en fazla bir çalıştırma başlatır.

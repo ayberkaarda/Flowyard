@@ -195,6 +195,8 @@ In the dashboard, the Register page takes YAML as well as JSON, compiles it in t
 
 Try it: build the SDK (`cd sdk/ts && pnpm install && pnpm build`), then `FLOWYARD_TOKEN=... node sdk/ts/dist/cli/main.js register examples/yaml/fanout-thumbnails.flowyard.yaml`; registering `examples/fanout-thumbnails.json` afterwards reports the same version, unchanged.
 
+![Register page: a fanout-thumbnails definition written as YAML in the editor, checked against the API: passed, registering would make version 2, with the stored form the API would keep shown as YAML with defaults filled in](docs/images/app/17-workflow-as-code.png)
+
 ### Triggers (M2)
 
 A trigger starts a run without an operator calling the run endpoint: a cron schedule or a signed webhook, pointed at a workflow (the latest version or a pinned one) with static run `params`. Schedules are fired by the leader replica in the configured IANA time zone, with a missed-run policy (`SKIP`, `RUN_ONCE` by default, or `RUN_ALL` up to a catch-up limit) and a fixed rule for daylight-saving gaps and repeats. A webhook is called at `POST /hooks/{triggerId}` with its own HMAC-SHA256 secret instead of the operator token, so the sending system never holds a credential that can do everything; the secret is shown once, encrypted at rest and rotated with a 24-hour grace period. Every firing locks the trigger row and is backed by a unique key, so a schedule slot or a delivery starts at most one run, even across a leader handover or a retried request.
