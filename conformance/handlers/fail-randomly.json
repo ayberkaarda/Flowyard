@@ -1,0 +1,12 @@
+{
+  "handler": "fail.randomly",
+  "description": "fail.randomly fails with probability input.p (0 to 1, default 0.5). Only p 0 and 1 are compared: the random sequences of the two languages differ.",
+  "cases": [
+    { "name": "never fails", "input": { "p": 0 }, "expect": { "output": { "failed": false }, "logs": ["passed (p=0.0)"] } },
+    { "name": "always fails", "input": { "p": 1 }, "expect": { "errorPrefix": "random failure (p=1.0, roll=" } },
+    { "name": "p not a number", "input": { "p": "1" }, "expect": { "error": "fail.randomly input.p must be a number" } },
+    { "name": "p above 1", "input": { "p": 1.5 }, "expect": { "error": "fail.randomly input.p must be between 0 and 1" } },
+    { "name": "p below 0", "input": { "p": -0.1 }, "expect": { "error": "fail.randomly input.p must be between 0 and 1" } },
+    { "name": "null p is the default", "input": { "p": null, "q": 1 }, "expect": { "any": true } }
+  ]
+}

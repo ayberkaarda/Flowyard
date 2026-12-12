@@ -15,9 +15,13 @@ import org.springframework.boot.context.properties.ConfigurationProperties;
 public record HandlerProperties(Set<String> known, Set<String> additional) {
 
     public Set<String> effective() {
-        Set<String> names = new LinkedHashSet<>(known == null || known.isEmpty() ? BuiltInHandlers.NAMES : known);
+        // Blank entries are ignored: an empty FLOWYARD_HANDLERS_KNOWN (as docker-compose.yml passes by default) means
+        // the built-in set.
+        Set<String> listed = known == null ? Set.of() : known.stream().filter(n -> n != null && !n.isBlank())
+                .map(String::strip).collect(java.util.stream.Collectors.toCollection(LinkedHashSet::new));
+        Set<String> names = new LinkedHashSet<>(listed.isEmpty() ? BuiltInHandlers.NAMES : listed);
         if (additional != null) {
-            names.addAll(additional);
+            additional.stream().filter(n -> n != null && !n.isBlank()).map(String::strip).forEach(names::add);
         }
         return names;
     }

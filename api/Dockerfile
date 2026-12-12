@@ -15,6 +15,8 @@ RUN --mount=type=cache,target=/root/.gradle \
     ./gradlew :api:dependencies --no-daemon --console=plain -q > /dev/null
 
 COPY common/src common/src
+# The worker API runs the worker's claim and outcome code (ADR 0012): :api depends on the worker's library jar.
+COPY worker/src worker/src
 COPY api/src api/src
 RUN --mount=type=cache,target=/root/.gradle \
     ./gradlew :api:bootJar --no-daemon --console=plain -x test \
@@ -28,7 +30,8 @@ COPY --from=build /extracted/spring-boot-loader/ ./
 COPY --from=build /extracted/snapshot-dependencies/ ./
 COPY --from=build /extracted/application/ ./
 USER app
-EXPOSE 8080
+# 8082: the worker API (ADR 0012), off unless FLOWYARD_WORKER_API_ENABLED=true.
+EXPOSE 8080 8082
 ENV JAVA_TOOL_OPTIONS="-XX:MaxRAMPercentage=75 -XX:+ExitOnOutOfMemoryError"
 HEALTHCHECK --interval=10s --timeout=3s --start-period=40s --retries=5 \
     CMD curl -fsS http://localhost:8080/actuator/health || exit 1

@@ -75,6 +75,13 @@ public class ProblemHandler extends ResponseEntityExceptionHandler {
         return problem(HttpStatus.BAD_REQUEST, BAD_REQUEST, "Bad request", ex.getMessage());
     }
 
+    @ExceptionHandler(HandlerUnavailableException.class)
+    ProblemDetail handlerUnavailable(HandlerUnavailableException ex) {
+        ProblemDetail problem = problem(HttpStatus.CONFLICT, CONFLICT, "Handler unavailable", ex.getMessage());
+        problem.setProperty("code", HandlerUnavailableException.CODE);
+        return problem;
+    }
+
     @ExceptionHandler(ConflictException.class)
     ProblemDetail stateConflict(ConflictException ex) {
         return problem(HttpStatus.CONFLICT, CONFLICT, "Conflict", ex.getMessage());

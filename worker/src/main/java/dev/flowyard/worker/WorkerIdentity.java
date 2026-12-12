@@ -21,10 +21,13 @@ public class WorkerIdentity {
     }
 
     static String resolve(String configured, String host, long pid) {
-        if (configured != null && !configured.isBlank()) {
-            return configured.strip();
+        String id = configured != null && !configured.isBlank() ? configured.strip() : host + "-" + pid;
+        if (id.indexOf(':') >= 0) {
+            // Ids with ':' belong to remote workers of the worker API (<credential>:<instance>, ADR 0012).
+            throw new IllegalArgumentException("worker id '" + id + "' must not contain ':' (FLOWYARD_WORKER_ID); "
+                    + "ids with ':' are reserved for workers of the worker API");
         }
-        return host + "-" + pid;
+        return id;
     }
 
     private static String hostName() {

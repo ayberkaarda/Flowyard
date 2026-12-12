@@ -6,9 +6,11 @@ import dev.flowyard.api.observability.Tracing;
 import dev.flowyard.api.run.RunRepository.EdgeRow;
 import dev.flowyard.api.run.RunRepository.NewTask;
 import dev.flowyard.api.web.BadRequestException;
+import dev.flowyard.api.web.HandlerUnavailableException;
 import dev.flowyard.api.web.JsonSupport;
 import dev.flowyard.api.web.NotFoundException;
 import dev.flowyard.api.web.NulCharacters;
+import dev.flowyard.api.workflow.HandlerProperties;
 import dev.flowyard.api.workflow.LimitsProperties;
 import dev.flowyard.api.workflow.WorkflowRepository;
 import dev.flowyard.api.workflow.WorkflowRepository.StoredWorkflow;
@@ -29,6 +31,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Component;
 
 /**
@@ -91,14 +94,24 @@ public class RunCreator {
     private final JsonSupport json;
     private final LimitsProperties limits;
     private final CreationHistory history;
+    /** The handlers a run may use: the effective set of {@code flowyard.handlers} (ADR 0012, N8). */
+    private final Set<String> handlers;
 
+    /** A creator that accepts the built-in handler set (tests and tools). */
     public RunCreator(WorkflowRepository workflows, RunRepository runs, JsonSupport json, LimitsProperties limits,
             CreationHistory history) {
+        this(workflows, runs, json, limits, history, new HandlerProperties(null, null));
+    }
+
+    @Autowired
+    public RunCreator(WorkflowRepository workflows, RunRepository runs, JsonSupport json, LimitsProperties limits,
+            CreationHistory history, HandlerProperties handlers) {
         this.workflows = workflows;
         this.runs = runs;
         this.json = json;
         this.limits = limits;
         this.history = history;
+        this.handlers = Set.copyOf(handlers.effective());
     }
 
     /** {@link #create(String, Integer, JsonNode, Origin)} for a run started through the API. */
@@ -168,6 +181,7 @@ public class RunCreator {
      * dependencies {@code READY}, all others {@code PENDING}; fan-out entries get no row (see {@link #create}).
      */
     public Expansion expand(WorkflowDefinition definition, UUID runId, String workflowName) {
+        requireAvailableHandlers(definition);
         Map<String, TaskDefinition> fanOuts = RunService.fanOuts(definition);
         Map<String, List<String>> joins = RunService.joins(definition, fanOuts);
         Map<String, List<FanOutSpec>> specsBySource = new HashMap<>();
@@ -208,6 +222,22 @@ public class RunCreator {
             parents.forEach(parent -> edges.add(new EdgeRow(parent, task.key())));
         }
         return new Expansion(tasks, edges);
+    }
+
+    /**
+     * Refuses a definition with a task, fan-out templates included, whose handler is not in the effective set. Handler
+     * names are validated when a workflow is registered; this catches definitions stored before the set was narrowed
+     * (ADR 0012, N8), on every path that creates task rows: runs, trigger firings and re-runs all expand here.
+     */
+    private void requireAvailableHandlers(WorkflowDefinition definition) {
+        List<String> missing = definition.tasks().stream()
+                .filter(t -> !handlers.contains(t.handler()))
+                .map(t -> "task '" + t.key() + "' uses '" + t.handler() + "'")
+                .toList();
+        if (!missing.isEmpty()) {
+            throw new HandlerUnavailableException("workflow '" + definition.name() + "' uses handlers this server "
+                    + "does not run (flowyard.handlers): " + String.join(", ", missing));
+        }
     }
 
     /**

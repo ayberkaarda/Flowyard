@@ -1,0 +1,8 @@
+# Override for scripts/bench/polyglot.sh only (ADR 0012, B1 and B3), next to compose.bench.yml. It is a file of its
+# own because scripts/bench/baseline.sh copies compose.bench.yml over older trees, whose docker-compose.yml has no
+# worker-go service; an override of an unknown service makes the whole compose project invalid.
+services:
+  worker-go:
+    restart: "no"
+    environment:
+      FLOWYARD_WORKER_CONCURRENCY: "${FYBENCH_WORKER_CONCURRENCY:-8}"

@@ -1,0 +1,15 @@
+{
+  "handler": "sleep",
+  "description": "sleep waits input.millis (an integer from 0 to 3,600,000) and answers {\"sleptMillis\": n}.",
+  "cases": [
+    { "name": "sleeps", "input": { "millis": 5 }, "expect": { "output": { "sleptMillis": 5 }, "logs": ["sleeping 5 ms"] } },
+    { "name": "zero", "input": { "millis": 0 }, "expect": { "output": { "sleptMillis": 0 } } },
+    { "name": "missing millis", "input": {}, "expect": { "error": "sleep needs an integer input.millis" } },
+    { "name": "null input", "input": null, "expect": { "error": "sleep needs an integer input.millis" } },
+    { "name": "decimal", "input": { "millis": 5.0 }, "expect": { "error": "sleep needs an integer input.millis" } },
+    { "name": "string", "input": { "millis": "5" }, "expect": { "error": "sleep needs an integer input.millis" } },
+    { "name": "too long", "input": { "millis": 3600001 }, "expect": { "error": "sleep input.millis must be between 0 and 3600000" } },
+    { "name": "negative", "input": { "millis": -1 }, "expect": { "error": "sleep input.millis must be between 0 and 3600000" } },
+    { "name": "beyond long", "input": { "millis": 92233720368547758070 }, "expect": { "error": "sleep needs an integer input.millis" } }
+  ]
+}

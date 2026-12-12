@@ -12,7 +12,7 @@ import org.springframework.context.annotation.Configuration;
 import org.springframework.http.server.observation.ServerRequestObservationContext;
 
 /**
- * Metrics and tracing wiring of the worker: the {@code worker_id} tag on every meter, the Prometheus scrape on the
+ * Metrics and tracing wiring of the worker: the {@code worker_id} and {@code worker_kind} tags on every meter, the Prometheus scrape on the
  * management port ({@code flowyard.management.port}, default 9465; negative disables it) and no traces for probes.
  */
 @Configuration(proxyBeanMethods = false)
@@ -20,7 +20,8 @@ class ObservabilityConfig {
 
     @Bean
     MeterRegistryCustomizer<MeterRegistry> workerIdTag(WorkerIdentity identity) {
-        return registry -> registry.config().commonTags("worker_id", identity.id());
+        // worker_kind tells the Java worker's meters from a remote worker's of the same names (ADR 0012).
+        return registry -> registry.config().commonTags("worker_id", identity.id(), "worker_kind", "java");
     }
 
     /** Health probes run every few seconds; they would bury the real traces. */

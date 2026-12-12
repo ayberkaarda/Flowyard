@@ -13,7 +13,7 @@ English | [Türkçe](README.tr.md)
 
 </div>
 
-> **Pre-release.** Phases 0 to 5 are done: versioned workflow definitions with cycle detection, runs, the SKIP LOCKED claim loop, fenced completion and child promotion, heartbeated leases, the lease reaper, retries with full-jitter backoff, the dead-letter queue with requeue, the live event stream and the React dashboard, operator-token authentication and run cancellation, and in Phase 5 Prometheus metrics, OpenTelemetry traces, a Grafana dashboard, a benchmark and task completion without the run lock, all covered by integration, container and browser end-to-end tests. The event outbox of ADR-0005 has since replaced per-row `NOTIFY`. Eight optional modules are done as well: workflow-as-code with YAML, TypeScript and a JSON Schema (M1), cron and webhook triggers (M2), dynamic fan-out/fan-in (M3), run replay and re-run from a node (M4), fair scheduling between tenants (M5), a highly available control plane (M6), chaos actions (M7) and the claim plan view (M9); see [Modules](#modules). M8 is planned. See [Project status](#project-status).
+> **Pre-release.** Phases 0 to 5 are done: versioned workflow definitions with cycle detection, runs, the SKIP LOCKED claim loop, fenced completion and child promotion, heartbeated leases, the lease reaper, retries with full-jitter backoff, the dead-letter queue with requeue, the live event stream and the React dashboard, operator-token authentication and run cancellation, and in Phase 5 Prometheus metrics, OpenTelemetry traces, a Grafana dashboard, a benchmark and task completion without the run lock, all covered by integration, container and browser end-to-end tests. The event outbox of ADR-0005 has since replaced per-row `NOTIFY`. All nine optional modules are done as well: workflow-as-code with YAML, TypeScript and a JSON Schema (M1), cron and webhook triggers (M2), dynamic fan-out/fan-in (M3), run replay and re-run from a node (M4), fair scheduling between tenants (M5), a highly available control plane (M6), chaos actions (M7), a polyglot worker in Go speaking an HTTP worker API (M8) and the claim plan view (M9); see [Modules](#modules). See [Project status](#project-status).
 
 **Worth a look:**
 
@@ -276,6 +276,16 @@ Start a run of `examples/etl-15.json`, open it in the dashboard, pick the busy w
 
 Actions, settings and abuse resistance: [docs/chaos.md](docs/chaos.md).
 
+### Polyglot worker (M8)
+
+Workers can be written in any language that speaks HTTP and JSON. The API serves a small worker API on its own port, with its own credentials and its own database pool, and runs the Java worker's own claim and outcome code for every call: the same fair claim, the same completion transaction, the same retry policy. The server decides everything that protects state (lease length, heartbeat interval, attempt timeout, retries, the release bound, output checks), every task call is fenced by its lease token and bound to the worker that claimed it, and a remote worker holds no database credentials. `worker-go/` is a worker written in Go with no third-party dependency; it runs `echo`, `sleep`, `fail.randomly` and `collect` with the Java behaviour, pinned by handler vectors both languages run. A conformance suite runs crash, pause, duplicate-completion, cancellation, retry, fan-out, timeout, shutdown and lost-reply scenarios against Go-only and mixed fleets. Try it:
+
+```sh
+bash scripts/polyglot.sh --scale worker=0
+```
+
+Protocol, credentials, TLS, mixed fleets and how to write a worker in another language: [docs/polyglot-worker.md](docs/polyglot-worker.md), [ADR-0012](docs/adr/0012-polyglot-worker.md).
+
 ### Claim plan view (M9)
 
 The *Internals* page runs the worker's claim query under `EXPLAIN (ANALYZE, BUFFERS)` and shows the plan, its timings and buffer counts, and whether the claim uses the partial index over `READY` tasks, so it touches only claimable rows however much history the table holds. The capture runs inside a transaction that is always rolled back: nothing stays claimed or locked. The same data is served by `GET /internals/claim-plan`.
@@ -417,8 +427,10 @@ One workflow, `ci`, runs on pull requests and on pushes to `main`, with a read-o
 - **backend:** JDK 21 and `./gradlew build`, including the container tests.
 - **web:** pnpm and Node 22, the SDK installed and built first (the dashboard links it), then `pnpm install --frozen-lockfile`, lint, tests and build.
 - **sdk:** on Node 22.18.0 and 24, the SDK's lint, type check, tests and build, then the example twins: type-checked, compiled from a clean checkout and compared with the committed JSON.
-- **smoke:** after those, `docker compose up --wait` brings up the whole stack, `scripts/smoke.sh` checks it and the SDK's contract tests register every example twin against it.
+- **smoke:** after those, `docker compose up --wait` brings up the whole stack, `scripts/smoke.sh` checks it and the SDK's contract tests register every example twin against it; then the `polyglot` profile runs the fan-out examples on Go workers only and on a mixed fleet.
 - **e2e:** after smoke, the stack is started again and the Playwright tests run headless Chromium against it: a run to success with live updates and latency measurement, a rejected cycle, and a cancelled run.
+- **worker-go:** the Go worker: `gofmt`, `go vet`, race tests, `govulncheck`, a module graph without third-party modules, a static build.
+- **conformance:** the protocol conformance scenarios with Go-only and mixed fleets (Java-only in the nightly `conformance-nightly` workflow).
 - **bench-smoke:** on pushes to `main`, a tiny `scripts/bench.sh` run (1 and 2 workers, 200 tasks) proves the benchmark still works; runner numbers are not comparable.
 
 A pull request is merged only when CI is green.
@@ -459,7 +471,7 @@ Optional modules ([Modules](#modules)):
 | M7 | Chaos actions: kill a worker or stall the database from the dashboard, recovery timeline ([docs/chaos.md](docs/chaos.md)) | Done |
 | M9 | Claim plan view: `EXPLAIN ANALYZE` of the claim query on the Internals page | Done |
 | M1 | Workflow-as-code: a strict YAML profile and a TypeScript builder compiled to the JSON definition, a JSON Schema generated from the Java model, a `flowyard` CLI, a dry run, and YAML with Check on the dashboard's Register and Workflows pages (ADR-0011, [docs/workflow-as-code.md](docs/workflow-as-code.md)) | Done |
-| M8 | Polyglot worker: task handlers written in languages other than Java | Planned |
+| M8 | Polyglot worker: an HTTP worker API on its own port with worker credentials, run on the Java worker's claim and outcome code; a Go worker with `echo`, `sleep`, `fail.randomly` and `collect`; shared handler vectors and a protocol conformance suite over Go-only and mixed fleets (ADR-0012, [docs/polyglot-worker.md](docs/polyglot-worker.md)) | Done |
 
 ### Known limitations
 
@@ -479,11 +491,13 @@ Optional modules ([Modules](#modules)):
 Flowyard/
 ├── api/                   Control plane: REST API, authentication, event stream, safety sweep, lease reaper, Flyway migrations
 ├── worker/                Worker: claim loop, heartbeats, task runner, handler registry, built-in handlers
+├── worker-go/             Go worker speaking the worker API: claim loop, supervisor, four handlers, metrics
+├── conformance/           Protocol conformance scenarios and the handler vectors shared by the Java and Go workers
 ├── common/                Shared execution SQL, retry policy, backoff, lease reaper, dead letters, cancellation, workflow validation
 ├── web/                   React dashboard (Vite, React Flow) and Playwright end-to-end tests
 ├── examples/              Example workflow definitions as JSON, with YAML (yaml/) and TypeScript (ts/) twins
 ├── sdk/ts/                TypeScript SDK and flowyard CLI: YAML profile, builder, exact JSON model
-├── schema/                JSON Schema of a definition (generated) and the conformance corpora
+├── schema/                JSON Schema of a definition (generated), the worker API's OpenAPI document, the conformance corpora
 ├── scripts/               smoke.sh for a running stack, bench.sh benchmark, failover-demo.sh, database role setup
 ├── observability/         OTel collector, Prometheus, Tempo and Grafana configuration and dashboard
 ├── docs/                  API, deployment, execution model, definition format, observability, benchmarks, chaos, ADRs, screenshots
@@ -503,11 +517,12 @@ Flowyard/
 | [docs/execution-model.md](docs/execution-model.md) | Claim, heartbeats, attempt timeout, fencing, completion and promotion, retry policy, lease reaper, dead-letter queue, cancel, safety sweep, shutdown, settings, tests |
 | [docs/observability.md](docs/observability.md) | The `observability` profile, management ports, every metric, example PromQL queries, trace layout, switching tracing on and off |
 | [docs/benchmarks.md](docs/benchmarks.md) | Throughput, claim latency and recovery numbers, before and after ADR-0004, method, why throughput does not grow with workers, caveats |
-| [docs/adr/](docs/adr/) | Architecture decision records: [0001](docs/adr/0001-postgres-skip-locked-queue.md) PostgreSQL SKIP LOCKED as the task queue, [0002](docs/adr/0002-lease-fencing-tokens.md) leases, heartbeats and fencing tokens, [0003](docs/adr/0003-sse-over-websockets.md) Server-Sent Events for the live dashboard, [0004](docs/adr/0004-completion-without-run-lock.md) task completion without the run lock, [0005](docs/adr/0005-event-delivery-without-per-row-notify.md) event delivery without per-row `NOTIFY`, [0006](docs/adr/0006-dynamic-fan-out.md) dynamic fan-out and fan-in, [0007](docs/adr/0007-highly-available-control-plane.md) highly available control plane, [0008](docs/adr/0008-triggers.md) cron and webhook triggers, [0009](docs/adr/0009-run-replay.md) run replay and re-run from a node, [0010](docs/adr/0010-fair-scheduling.md) fair scheduling between tenants, [0011](docs/adr/0011-workflow-as-code.md) workflow-as-code |
+| [docs/adr/](docs/adr/) | Architecture decision records: [0001](docs/adr/0001-postgres-skip-locked-queue.md) PostgreSQL SKIP LOCKED as the task queue, [0002](docs/adr/0002-lease-fencing-tokens.md) leases, heartbeats and fencing tokens, [0003](docs/adr/0003-sse-over-websockets.md) Server-Sent Events for the live dashboard, [0004](docs/adr/0004-completion-without-run-lock.md) task completion without the run lock, [0005](docs/adr/0005-event-delivery-without-per-row-notify.md) event delivery without per-row `NOTIFY`, [0006](docs/adr/0006-dynamic-fan-out.md) dynamic fan-out and fan-in, [0007](docs/adr/0007-highly-available-control-plane.md) highly available control plane, [0008](docs/adr/0008-triggers.md) cron and webhook triggers, [0009](docs/adr/0009-run-replay.md) run replay and re-run from a node, [0010](docs/adr/0010-fair-scheduling.md) fair scheduling between tenants, [0011](docs/adr/0011-workflow-as-code.md) workflow-as-code, [0012](docs/adr/0012-polyglot-worker.md) polyglot worker |
 | [docs/chaos.md](docs/chaos.md) | Chaos actions: turning them on, worker kill and database stall, events and timeline, abuse resistance, settings, tests |
 | [docs/triggers.md](docs/triggers.md) | Cron and webhook triggers: cron syntax, missed-run policies, time zones and daylight saving, webhook mappings and signing, secret and wrapping-key rotation, limits, status codes |
 | [docs/replay.md](docs/replay.md) | Run replay and re-run from a node: what is recorded, what the order means, live and at-rest runs, the scrubber, keys and deep links, retention and truncation, the re-run plan, idempotency, limits, settings, metrics, troubleshooting |
 | [docs/workflow-as-code.md](docs/workflow-as-code.md) | Workflow-as-code: the YAML profile and what it refuses, the TypeScript builder, the `flowyard` CLI and its exit codes, editor support, registering from CI |
+| [docs/polyglot-worker.md](docs/polyglot-worker.md) | Polyglot worker: the worker API and its protocol, worker credentials and rotation, TLS and network placement, mixed fleets and the handler set, writing a worker in another language, the conformance suite, the Go worker's settings |
 | [docs/scheduling.md](docs/scheduling.md) | Fair scheduling: tenants, priority and weights, how the fair share works, priority within a tenant, settings and the `fifo` policy, endpoints, metrics and the Tenants Grafana row, the Scheduling page, limits |
 
 ## Contributing
