@@ -93,8 +93,8 @@ class WorkerApiConfig {
 
         @Bean
         WorkerApiDatabase workerApiDatabase(JdbcConnectionDetails connection, javax.sql.DataSource operatorPool,
-                WorkerApiProperties properties) {
-            return new WorkerApiDatabase(connection, operatorPool, properties);
+                WorkerApiProperties properties, MeterRegistry registry) {
+            return new WorkerApiDatabase(connection, operatorPool, properties, registry);
         }
 
         @Bean
@@ -135,8 +135,8 @@ class WorkerApiConfig {
 
         @Bean
         WorkerApiService workerApiService(WorkerApiDatabase database, WorkerApiProperties properties,
-                WorkerApiJson json) {
-            return new WorkerApiService(database, properties, json.mapper(), WorkerTelemetry.noop());
+                WorkerApiJson json, WorkerApiMetrics metrics) {
+            return new WorkerApiService(database, properties, json.mapper(), WorkerTelemetry.noop(), metrics);
         }
 
         @Bean

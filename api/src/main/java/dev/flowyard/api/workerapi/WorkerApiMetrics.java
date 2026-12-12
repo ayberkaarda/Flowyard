@@ -7,7 +7,8 @@ import java.time.Duration;
 
 /**
  * Metrics of the worker API (ADR 0012): {@code flowyard_worker_api_requests_seconds{call, result}} and
- * {@code flowyard_worker_api_rejected_total{reason}}. No credential names as labels.
+ * {@code flowyard_worker_api_rejected_total{reason}}, and the claim's wait and transaction time. The worker API's
+ * pool reports its own {@code hikaricp_*} meters with {@code pool="worker-api"}. No credential names as labels.
  */
 public class WorkerApiMetrics {
 
@@ -23,6 +24,25 @@ public class WorkerApiMetrics {
                 .description("Worker API calls by call and result")
                 .tag("call", call)
                 .tag("result", result)
+                .publishPercentileHistogram()
+                .minimumExpectedValue(Duration.ofMillis(1))
+                .maximumExpectedValue(Duration.ofSeconds(10))
+                .register(registry)
+                .record(Duration.ofNanos(nanos));
+    }
+
+    /**
+     * How long a claim waited before it could claim ({@code flowyard_worker_api_claim_wait_seconds}) and how long its
+     * transaction took, commit included ({@code flowyard_worker_api_claim_transaction_seconds}).
+     */
+    public void claim(long waitNanos, long transactionNanos) {
+        timer("flowyard.worker.api.claim.wait", "Time a claim waited for its turn, holding no connection", waitNanos);
+        timer("flowyard.worker.api.claim.transaction", "Time a claim's transaction took, commit included",
+                transactionNanos);
+    }
+
+    private void timer(String name, String description, long nanos) {
+        Timer.builder(name).description(description)
                 .publishPercentileHistogram()
                 .minimumExpectedValue(Duration.ofMillis(1))
                 .maximumExpectedValue(Duration.ofSeconds(10))

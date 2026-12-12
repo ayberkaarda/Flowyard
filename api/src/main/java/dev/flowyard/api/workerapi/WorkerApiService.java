@@ -90,6 +90,7 @@ public class WorkerApiService {
     private final TaskStore store;
     private final OutcomeRecorder outcomes;
     private final WorkerApiProperties properties;
+    private final WorkerApiMetrics metrics;
     private final ObjectMapper mapper;
     private final ClaimSamples samples = new ClaimSamples();
     private final FailureCapture failures;
@@ -112,7 +113,8 @@ public class WorkerApiService {
     private final Map<String, WorkerAuthFilter.TokenBucket> logRates = new ConcurrentHashMap<>();
 
     public WorkerApiService(WorkerApiDatabase database, WorkerApiProperties properties, ObjectMapper exactMapper,
-            WorkerTelemetry telemetry) {
+            WorkerTelemetry telemetry, WorkerApiMetrics metrics) {
+        this.metrics = metrics;
         this.jdbc = database.jdbc();
         this.tx = database.tx();
         this.store = new TaskStore(database.jdbc(), database.tx());
@@ -144,6 +146,7 @@ public class WorkerApiService {
         // try-lock; a claim that misses either gets an empty, capped answer and the worker backs off.
         java.util.concurrent.locks.ReentrantLock local = credentialLocks.computeIfAbsent(session.credential(),
                 c -> new java.util.concurrent.locks.ReentrantLock());
+        long waiting = System.nanoTime();
         boolean locked;
         try {
             locked = local.tryLock(CLAIM_LOCK_WAIT.toMillis(), java.util.concurrent.TimeUnit.MILLISECONDS);
@@ -154,15 +157,16 @@ public class WorkerApiService {
         if (!locked) {
             return new ClaimResult(List.of(), List.of(), 0, false, true);
         }
+        long waited = System.nanoTime() - waiting;
         try {
-            return claimLocked(session, maxLeases, max, strategy);
+            return claimLocked(session, maxLeases, max, strategy, waited);
         } finally {
             local.unlock();
         }
     }
 
     /** {@link #claim} once this JVM's lock of the credential is held. */
-    private ClaimResult claimLocked(Session session, int maxLeases, int max, ClaimStrategy strategy) {
+    private ClaimResult claimLocked(Session session, int maxLeases, int max, ClaimStrategy strategy, long waited) {
         long claimedAt = System.nanoTime();
         boolean[] capped = {false};
         ClaimSamples.Collected[] collected = {null};
@@ -204,6 +208,7 @@ public class WorkerApiService {
             }
             return claim.tasks();
         });
+        metrics.claim(waited, System.nanoTime() - claimedAt);
         if (collected[0] == null) {
             return new ClaimResult(List.of(), List.of(), 0, false, capped[0]);
         }

@@ -2,7 +2,9 @@ package dev.flowyard.api.workerapi;
 
 import com.zaxxer.hikari.HikariConfig;
 import com.zaxxer.hikari.HikariDataSource;
+import com.zaxxer.hikari.metrics.micrometer.MicrometerMetricsTrackerFactory;
 import dev.flowyard.common.execution.IsolationGuard;
+import io.micrometer.core.instrument.MeterRegistry;
 import org.springframework.beans.factory.DisposableBean;
 import org.springframework.boot.autoconfigure.jdbc.JdbcConnectionDetails;
 import org.springframework.jdbc.core.simple.JdbcClient;
@@ -23,9 +25,11 @@ public class WorkerApiDatabase implements DisposableBean {
     private final TransactionTemplate tx;
 
     public WorkerApiDatabase(JdbcConnectionDetails connection, javax.sql.DataSource operatorPool,
-            WorkerApiProperties properties) {
+            WorkerApiProperties properties, MeterRegistry registry) {
         HikariConfig config = new HikariConfig();
         config.setPoolName("worker-api");
+        // Spring Boot binds meters to DataSource beans only; waits for this pool must be visible too.
+        config.setMetricsTrackerFactory(new MicrometerMetricsTrackerFactory(registry));
         config.setJdbcUrl(connection.getJdbcUrl());
         config.setUsername(connection.getUsername());
         config.setPassword(connection.getPassword());
