@@ -1,0 +1,792 @@
+# ADR 0011: Workflow-as-code (a YAML profile, a JSON Schema and a TypeScript SDK)
+
+Status: Proposed
+
+## Context
+
+Optional module M1: "YAML DSL + a small TypeScript SDK that compiles to the JSON definition; schema-validated;
+examples folder. Impact: developer-experience polish."
+
+Today a workflow is a JSON document posted to `POST /workflows` ([workflow-definition.md](../workflow-definition.md)).
+What exists, and what this module builds on:
+
+- **The model** lives in `common` as records: `WorkflowDefinition(name, tasks, scheduling)`,
+  `TaskDefinition(key, handler, dependsOn, input, maxAttempts, idempotencyKey, backoffMillis, maxBackoffMillis,
+  timeoutMillis, fanOut)`, `FanOut(from, path, maxItems)` and `Scheduling(tenant, priority)`. Ranges and patterns
+  are constants on those records and on `WorkflowValidator` (`NAME_PATTERN`, `MAX_ATTEMPTS_LIMIT`,
+  `BACKOFF_LIMIT_MILLIS`, `TIMEOUT_LIMIT_MILLIS`, `FanOut.PATH_PATTERN`, `Scheduling.MIN_PRIORITY`/`MAX_PRIORITY`,
+  `IdempotencyKeys.PLACEHOLDERS`/`FAN_OUT_PLACEHOLDERS`, the `FanOutTemplate` grammar).
+- **Parsing** is Spring's Jackson binding of the request body to `WorkflowDefinition`, with
+  `fail-on-unknown-properties: true` and `accept-float-as-int: false` (`application.yml`). A malformed body is a
+  `400` whose `detail` names the field (`tasks[0].depends_on: unknown field`, `ProblemHandler.describe`).
+  `scheduling` has a hand-written deserializer (`SchedulingJson`) that reads `priority` strictly (`StrictInteger`,
+  ADR 0010 deviation 15).
+- **Validation** (`WorkflowValidator`, plus input sizes and U+0000 in `WorkflowService.register`) collects every
+  violation and returns them together as `problem+json` with `{code, path, message}` entries. Some rules are local
+  to one field (patterns, ranges, the fan-out template grammar); others need the whole document (duplicate task
+  keys, missing dependencies, cycles, nested fan-out) or the server's configuration (the known handler set,
+  `flowyard.limits.*`).
+- **Versioning** compares a posted definition with the latest version "as JSON, ignoring key order and whitespace",
+  after defaults are filled in. An identical re-post is `200` with the existing version.
+- **The dashboard** has a Register page (a JSON text editor that marks the lines of the violations the API
+  returned, `features/register/violations.ts`) and a Workflows page that shows a stored version as formatted JSON
+  with a copy button.
+- **Examples**: `examples/etl-15.json`, `fanout-thumbnails.json`, `fanout-flaky.json`, `fanout-wide-200.json`,
+  referenced from the README, the docs and `scripts/failover-demo.sh`.
+
+Writing definitions as JSON by hand is the pain this module addresses: no comments, quoting noise, the fan-out
+template strings (`"${item.millis}"`) are easy to get wrong, the 200 items of `fanout-wide-200.json` are typed out,
+and nothing tells an editor what a definition looks like, so mistakes surface only as a `400`.
+
+Reading the parsing path for this ADR found four places where the JSON contract is looser than the docs say. Any
+schema has to pick a side, so they are part of this decision:
+
+1. **Duplicate member names are accepted.** `{"name": "a", "name": "b"}` and a task with two `maxAttempts`
+   members bind silently, the last one winning. Only the re-run body (`RunController.EXACT`, ADR 0009) enables
+   `STRICT_DUPLICATE_DETECTION`. (The README's "duplicate keys" means duplicate *task* keys, which are refused.)
+2. **Scalar coercion.** Jackson's default coercions accept values of another JSON type for some scalar fields, for
+   example a number where a string is expected (`"key": 5` binds as `"5"`); whether a numeric string binds to an
+   integer field (`"maxAttempts": "3"`) depends on the coercion configuration in force. Only `priority` is strict.
+3. **Unknown members inside `scheduling` are ignored.** `SchedulingJson` reads `tenant` and `priority` from a tree
+   and drops the rest (its comment says "like elsewhere in definitions", but elsewhere they are refused), so
+   `"scheduling": {"tenent": "x"}` is accepted and means nothing.
+4. **`scheduling` is missing from the Fields table** of workflow-definition.md (it is documented in ADR 0010 and
+   scheduling.md only).
+
+What must be kept:
+
+- **One wire format and one authority.** The API stores and serves JSON; the API's validator decides what a valid
+  definition is. Nothing in M1 may make a definition mean something different depending on how it was written.
+- **Versioning by equality.** Writing the same workflow in YAML, TypeScript or JSON must give the same stored
+  version, so moving a workflow to code creates no spurious version.
+- **The security posture**: every route needs the operator token, request bodies are bounded before parsing
+  (`RequestSizeFilter`), and nothing that parses untrusted text may be made to allocate or recurse without bound.
+- **No new runtime infrastructure and no change to the hot path** (ADR 0001 to 0010): M1 touches no table, no
+  claim, no completion and no worker.
+
+## Decision
+
+1. **YAML is compiled on the client, never accepted by the API.** `POST /workflows` stays JSON-only. YAML is
+   turned into the JSON definition by the TypeScript SDK's compiler, which the CLI and the dashboard both use (one
+   implementation). The API answers `415` for YAML media types with a detail that names the two ways in.
+2. **YAML maps 1:1 onto JSON through a strict profile.** The *Flowyard YAML profile* accepts only documents that
+   mean the same JSON value under YAML 1.1, YAML 1.2 and the profile itself: no anchors, aliases, merge keys,
+   tags, directives, multiple documents, duplicate keys or non-string keys, and no plain scalar whose type differs
+   between YAML versions (`yes`, `on`, `0755`, `1e5`, `2026-12-12`, `1:30`, `~`). Such scalars are refused with a
+   message that says how to write them, never reinterpreted. **The compiler may refuse; it never alters**: it adds
+   no defaults, reorders no array and changes no value; numbers keep their exact literals.
+3. **A JSON Schema of the definition is generated from the Java model** and committed as
+   `schema/workflow-definition.schema.json`. A golden test fails the backend build when the committed file differs
+   from what the generator derives from the records and their constants, and a differential test checks the schema
+   against the API's actual acceptance. The schema is the single description of the *shape* of a definition; rules
+   it cannot express are listed and stay with the API.
+4. **The API is made exactly as strict as the schema**: duplicate member names, scalar coercion in definition
+   fields and unknown members in `scheduling` are refused with `400` (closing gaps 1 to 3 above).
+5. **A dry run**: `POST /workflows?dryRun=true` validates exactly like a registration and reports whether it would
+   create a workflow, a new version or nothing, without writing. It is how the SDK checks the rules the schema
+   cannot (handlers, limits, the graph) before registering.
+6. **The TypeScript SDK** lives in `sdk/ts` as the package `@flowyard/sdk`: a typed builder that produces the JSON
+   definition (zero runtime dependencies), the YAML profile and a YAML emitter (one dependency, `yaml`), a small
+   validator for the schema's keyword subset, and a CLI `flowyard` with `compile`, `validate`, `register` and
+   `export`. Its TypeScript types for the raw definition are generated from the schema. It is versioned in lockstep
+   with the API and not published to a registry in M1.
+7. **Examples in three notations.** Every `examples/*.json` gets a YAML and a TypeScript twin; CI proves that each
+   twin compiles to a JSON value equal to the committed JSON, and a contract test proves the API stores them as the
+   same version.
+8. **The dashboard gains YAML, not code**: the Register page accepts YAML (compiled in the browser) and can check a
+   definition with the dry run; the Workflows page shows, copies and downloads a stored version as JSON or YAML.
+   No TypeScript view and no execution of user code in the browser.
+9. **The schema is not served by the API.** It is a committed file, shipped inside the SDK package, and associated
+   with files in editors by name pattern or a YAML modeline comment.
+
+Terms: a **source** is a definition written as YAML, TypeScript or JSON. **Compiling** turns a source into a JSON
+value (the **compiled definition**). The **stored form** is what the API keeps after filling in defaults. Two JSON
+values are **equal** when they have the same type, arrays have equal elements in order, objects have the same
+member names with equal values (member order ignored), strings are equal code point by code point, and numbers
+denote the same exact decimal value (`1.50` equals `1.5`, `1e2` equals `100`). A rule is **local** when it can be
+checked from one field's value (and the fields of the same object), and **server-only** otherwise.
+
+## The YAML profile
+
+### From YAML to JSON
+
+| YAML | JSON |
+|---|---|
+| A stream with exactly one document whose root is a block or flow mapping | The definition object |
+| Mapping (block or flow) | Object, members in source order |
+| Sequence (block or flow) | Array, elements in order |
+| Quoted scalar (single or double), literal or folded block scalar | String, the scalar's value as YAML 1.2 defines it (escapes, folding and chomping) |
+| Plain scalar `null`, `true`, `false` | `null`, `true`, `false` |
+| Plain scalar in a [number form](#scalars) | Number, written with the same literal |
+| Any other plain scalar that is not [refused](#scalars) | String |
+| Comments | Nothing |
+
+Keys are strings: a key must be a quoted scalar or a plain scalar that resolves to a string in the profile. The
+mapping is one-to-one on purpose: there is no YAML-only feature (no includes, no variables, no defaults, no
+shorthand for `dependsOn`). Re-use and generation belong in the TypeScript builder, where they are ordinary code;
+a YAML file stays a literal, diffable picture of the JSON it compiles to.
+
+### Scalars
+
+A plain scalar is accepted as a non-string only in a form that YAML 1.1, the YAML 1.2 core schema and JSON all
+read as the same value:
+
+| Accepted plain form | Value |
+|---|---|
+| `null` | null |
+| `true`, `false` | boolean |
+| `-?(0\|[1-9][0-9]*)` | integer |
+| `-?(0\|[1-9][0-9]*)\.[0-9]+` optionally followed by `[eE][-+][0-9]+` | number with a fraction |
+
+The exponent needs a fraction and an explicit sign because YAML 1.1 reads `1e5` and `1.0e5` as strings while
+YAML 1.2 reads them as numbers. A plain scalar that matches none of the forms above but that YAML 1.1 or the
+YAML 1.2 core schema would read as something other than a string is **refused** (`YAML_AMBIGUOUS_SCALAR`), with a
+message naming both readings and the fix ("`on` is a boolean in YAML 1.1 and a string in YAML 1.2; quote it as
+`"on"`, or write `true`"):
+
+| Refused plain scalars (any case variant the specs list) | Why |
+|---|---|
+| `y`, `n`, `yes`, `no`, `on`, `off` | YAML 1.1 booleans |
+| `True`, `TRUE`, `False`, `FALSE`, `Null`, `NULL`, `~` | Booleans or null in both versions, but not in JSON's spelling; refused so that one spelling exists |
+| empty value (`key:` with nothing after it) | null in YAML, usually a mistake; write `null` or `""` |
+| `0x1F`, `0o17`, `0b101`, `017`, `+5`, `1_000`, `1:30` | YAML 1.1 or 1.2 integers (hexadecimal, octal, binary, leading zero, sign, underscores, base 60) that are not JSON numbers |
+| `1e5`, `1.0e5`, `.5`, `5.`, `1.2.3`, `.inf`, `-.Inf`, `.nan`, `1:30.5` | YAML 1.1 or 1.2 floats, or YAML 1.1 float-like strings, that are not in the accepted forms |
+| `2026-12-12`, `2026-12-12T10:00:00Z` | YAML 1.1 timestamps |
+| `<<`, `=` | YAML 1.1 merge and value keys |
+
+The refused set is the union of the YAML 1.1 type regular expressions (bool, null, int, float, timestamp, merge,
+value) and the YAML 1.2 core schema's, minus the accepted forms; the implementation keeps them as one table of
+regular expressions with the spec section each comes from. Quoted and block scalars are always strings, so
+`"yes"`, `'0755'` and `"1e5"` are fine. Refusing rather than choosing one reading is what makes the profile safe to
+mix with other tools: a file the compiler accepts means the same to any YAML 1.1 or 1.2 reader, and an editor's
+YAML support shows the same values the compiler produces.
+
+### Refused constructs
+
+| Construct | Code | Reason |
+|---|---|---|
+| Anchor (`&a`) or alias (`*a`) | `YAML_ALIAS` | Aliases are the only way a small YAML text becomes a large value (the "billion laughs" expansion). They are refused while walking the parse tree, before any value is built, so nothing is ever expanded. Re-use belongs in TypeScript. |
+| Merge key (`<<: *base`) | `YAML_ALIAS` | Needs an alias, and is not part of YAML 1.2. |
+| Explicit tag (`!!str`, `!!int`, `!custom`) | `YAML_TAG` | Tags change types and are resolved differently by different libraries. |
+| `%YAML` or `%TAG` directive | `YAML_DIRECTIVE` | A `%YAML 1.1` directive changes how scalars resolve. |
+| Second document (`---` after content) | `YAML_MULTIPLE_DOCUMENTS` | One file, one definition. A leading `---` and a final `...` are allowed. |
+| Duplicate key in any mapping, `input` included (compared after resolution, so `a` and `"a"` are duplicates) | `YAML_DUPLICATE_KEY` | YAML forbids them; some libraries keep the last one. |
+| Complex key (`? [a, b]`), or a plain key that resolves to a non-string (`200:`, `true:`) | `YAML_NON_STRING_KEY` | JSON object members are strings. `"200":` is fine. |
+| Empty document, or a root that is not a mapping | `YAML_ROOT` | A definition is an object. |
+| U+0085, U+2028 or U+2029 written raw anywhere | `YAML_LINE_BREAK` | Line breaks in YAML 1.1, ordinary characters in 1.2. Write them as ` ` inside a double-quoted string. |
+| A byte sequence that is not UTF-8, or a byte order mark other than a leading UTF-8 one | `INVALID_ENCODING` | YAML also allows UTF-16 and UTF-32; the profile does not. |
+| A lone surrogate from a `\uD800` escape | `INVALID_ENCODING` | Cannot be encoded as UTF-8, so cannot be sent. |
+| Syntax errors of the parser (tabs as indentation, unclosed flow collections, bad indentation) | `YAML_SYNTAX` | Reported with the parser's message and position. |
+
+A plain scalar starting with `{` or `[` is a flow collection in YAML, so the idempotency key template
+`{runId}:{taskKey}` must be quoted; the `YAML_SYNTAX` message for a flow collection found where a string-only field
+is expected says so.
+
+### Limits
+
+The compiler's limits bound what one call can cost; within them its output is exactly the JSON above.
+
+| Limit | Default | Code |
+|---|---|---|
+| Source size | 1 MiB (the API's default `max-body-bytes`; `--max-bytes` raises it) | `TOO_LARGE` |
+| Nesting depth of collections | 64 (a definition needs about 6 plus the depth of its `input`) | `TOO_DEEP` |
+| Length of a number literal | 1,000 characters, the longest the API's JSON parser accepts by default (Jackson's `StreamReadConstraints`; checked at implementation) | `NUMBER_TOO_LONG` |
+| Compiled JSON size | Reported, not enforced: the API's `413` decides | |
+
+The depth limit is checked while walking the parse tree with an explicit stack. Should the parser library itself
+recurse too deeply on pathological input before the walk starts, the resulting `RangeError` is caught and reported
+as `TOO_DEEP`; the security tests below feed such input and require a clean error within a time bound.
+
+### Errors and source positions
+
+Compile errors have the shape of the API's violations plus a position: `{code, path, message, line, column}`,
+where `path` uses the API's syntax (`tasks[2].input.items[0]`, `scheduling.tenant`, `""` for the root). The
+compiler also returns a **source map**: the position of every key and value, by path. When the API (or the dry
+run) answers with violations, the CLI and the dashboard look up each violation's `path`, or its nearest ancestor
+present in the source (a missing `dependsOn` maps to its task), and show the YAML line. A malformed-body `detail`
+(`tasks[0].depends_on: unknown field`) is mapped the same way through its leading path.
+
+### Emitting YAML
+
+`export` and the dashboard turn a JSON value into YAML with the SDK's own emitter (block style, two-space indent,
+members in their JSON order). A string is written plain only when the profile would read the plain text back as
+the same string; otherwise it is written double-quoted with JSON escapes (valid YAML 1.2 double-quoted syntax,
+including `\/`), as are empty strings, strings with leading or trailing spaces, line breaks, `: `, ` #`, a leading
+indicator character, and every refused or number-like form. Numbers are written with their literal. A property
+test requires `compile(emit(v))` to equal `v` (see [Tests](#tests-that-must-exist)).
+
+## JSON Schema
+
+### What the schema covers
+
+The schema (JSON Schema draft 2020-12, `$id` `urn:flowyard:schema:workflow-definition:1`) describes every **local**
+rule:
+
+| Part | Rules |
+|---|---|
+| Root | `name` (required, `NAME_PATTERN`), `tasks` (required, at least one), `scheduling` (optional); no other member. |
+| Task | `key` (required, `NAME_PATTERN`), `handler` (required, non-blank string; the built-in names offered as `examples` for completion, not as an `enum`, since `flowyard.handlers.*` adds others), `dependsOn` (array of non-blank strings, no repeats), `input` (any JSON value), `maxAttempts` 1 to 100, `backoffMillis` and `maxBackoffMillis` 0 to 3,600,000, `timeoutMillis` 1 to 86,400,000, all integers; `idempotencyKey` (non-blank, placeholders from `IdempotencyKeys.PLACEHOLDERS`), `fanOut`; no other member. Defaults are given as `default` annotations. |
+| Fan-out entry (`if` `fanOut` is present) | `dependsOn` empty; `idempotencyKey` placeholders from `FAN_OUT_PLACEHOLDERS` and containing `{taskKey}` or `{index}`; `fanOut.from` required with `NAME_PATTERN`, `fanOut.path` matching `FanOut.PATH_PATTERN`, `fanOut.maxItems` an integer of at least 1; every string in `input`, at any depth, matching the `FanOutTemplate` grammar. |
+| Ordinary task (`else`) | `idempotencyKey` without `{index}`. |
+| `scheduling` | `tenant` (`Scheduling.TENANT_PATTERN`), `priority` integer 0 to 9; no other member. |
+
+Patterns are anchored (`^...$`, since Java's `matches()` is whole-string) and written with ASCII and `\uXXXX`
+escapes only, so ECMAScript and Java regex engines read them alike. "Non-blank" follows Java's `String.isBlank`:
+the generator enumerates the code points for which `Character.isWhitespace` is true and emits that class, because
+ECMAScript's `\s` is a different set (it contains U+00A0, which Java does not treat as blank). The descriptions
+are the text of workflow-definition.md's Fields table, so editors show the same documentation.
+
+**Server-only rules**, which the schema does not express and the dry run checks:
+
+| Rule | Code |
+|---|---|
+| Handler known to this server (`flowyard.handlers.known` / `additional`) | `UNKNOWN_HANDLER` |
+| `max-tasks`, `max-depends-on`, `max-edges`, `max-run-tasks`, `max-input-bytes`, `max-body-bytes` | `LIMIT_EXCEEDED`, `413` |
+| `fanOut.maxItems` at most `max-fan-out-items`; any fan-out while it is 0 | `INVALID_FIELD` |
+| Task keys unique, dependencies and `fanOut.from` naming a task, no self-dependency, no nested fan-out, no cycle | `DUPLICATE_KEY`, `MISSING_DEPENDENCY`, `SELF_DEPENDENCY`, `NESTED_FAN_OUT`, `CYCLE` |
+| No U+0000 in any string or key | `INVALID_CHARACTER` |
+| No duplicate member names | `400` malformed body (the SDK's readers refuse them too) |
+
+One local rule is not expressible either: JSON Schema compares numbers by value, so `type: integer` accepts `3.0`,
+which the API refuses (`accept-float-as-int: false`). The SDK's validator checks integer fields on the literal
+(no `.` or exponent); the differential test lists this as its one known exception for standard validators.
+
+### Two properties, tested
+
+- **S1 (the schema never rejects a valid definition):** every document the API accepts passes the schema.
+- **S2 (the schema rejects every locally invalid definition):** every document that passes the schema and that the
+  API rejects is rejected only for a server-only rule (or the integer-literal exception, with standard validators).
+
+### Generation and drift guard
+
+The generator is test code in `api` (`DefinitionSchemaGenerator`), driven by reflection over the record
+components of `WorkflowDefinition`, `TaskDefinition`, `FanOut` and `Scheduling`, with one rule entry per component
+that refers to the constants (`TaskDefinition.MAX_ATTEMPTS_LIMIT`, `WorkflowValidator.NAME_PATTERN`, ...). A record
+component without a rule entry fails the generator ("no schema rule for TaskDefinition.priority"), so a new field
+cannot be added to the model without deciding its schema. The placeholder and template patterns are built from
+`IdempotencyKeys` and `FanOutTemplate`'s own constants.
+
+- `DefinitionSchemaTest` generates the schema and compares it byte for byte with the committed file; on mismatch it
+  fails with a diff and the command that rewrites the file (`./gradlew :api:updateDefinitionSchema`).
+- `DefinitionSchemaConformanceIT` posts the corpus in `schema/conformance/definitions/` and a fixed-seed set of
+  mutations of every example (type changes, out-of-range numbers, unknown members, removed required members, bad
+  patterns, repeated dependencies, placeholders) to `POST /workflows?dryRun=true` and checks S1 and S2 against a
+  standard JSON Schema validator (a test-only dependency). It writes the expected outcome of each corpus file
+  (`accept`, `reject-local`, `reject-server`) to `schema/conformance/definitions/expectations.json`, itself a
+  golden file, which the SDK's tests read so that both languages are held to the same verdicts.
+- The generated TypeScript types (`sdk/ts/src/generated/definition.ts`) are derived from the committed schema by an
+  SDK script and checked the same way. The chain is: Java constants, then the schema, then the TypeScript types,
+  each step generated and each output committed and checked.
+
+The opposite direction, writing the schema by hand and generating Java from it, was rejected: the records carry
+normalisation and the constants are used by the worker; making them generated code would move the model out of
+`common` for the sake of a description of it.
+
+### Keyword subset
+
+The generator emits only: `$schema`, `$id`, `$defs`, `$ref` (local), `title`, `description`, `default`,
+`examples`, `type`, `properties`, `required`, `additionalProperties`, `items`, `minItems`, `uniqueItems`,
+`minLength`, `pattern`, `minimum`, `maximum`, `anyOf`, `if`, `then`, `else`, `not`. A test fails when the schema
+uses another keyword. This keeps the SDK's validator small (one interpreter of about 200 lines instead of a general
+JSON Schema library as a runtime dependency) and is cross-checked against a full validator in the SDK's tests.
+
+### Publication and editor support
+
+- **Committed** at `schema/workflow-definition.schema.json`, copied into the SDK package
+  (`@flowyard/sdk/schema/workflow-definition.schema.json`).
+- **Not served by the API.** Every route needs the operator token and editors cannot send it; an exemption for one
+  static file would be the first unauthenticated route besides health. A route under `/workflows/` would also
+  collide with workflow names (`GET /workflows/schema` is the workflow named `schema`).
+- **Editors.** The docs give the association for VS Code's JSON and YAML extensions (`json.schemas` and
+  `yaml.schemas` mapping `*.flowyard.json`, `*.flowyard.yaml` and `*.flowyard.yml` to the schema file) and the
+  `yaml-language-server` modeline (`# yaml-language-server: $schema=<path to the schema>`) for single files. The
+  example YAML files carry the modeline with a relative path.
+- **No `$schema` member in definitions.** The API refuses unknown members, and adding a member that every stored
+  definition would then carry is not worth it; association by file name and modeline covers editors. The compiler
+  does not strip one either (it would alter the source).
+
+## API changes
+
+### Strict definition parsing
+
+On `POST /workflows` (and its dry run):
+
+- **Duplicate member names** anywhere in the body, `input` included, are a `400` malformed body:
+  `tasks[0].maxAttempts: duplicate field`. The body is read with `STRICT_DUPLICATE_DETECTION`, as the re-run body
+  already is; `ProblemHandler.describe` maps the parser's duplicate-field error to the path form instead of "body
+  is not valid JSON (line, column)".
+- **No scalar coercion** in the definition's own fields: string fields accept only JSON strings, integer fields
+  only JSON integers (as `StrictInteger` does for `priority`), booleans and nulls only where the model has them
+  (every optional field accepts `null` as "absent", as today). `input` is untouched: any JSON value.
+- **Unknown members in `scheduling`** are refused like everywhere else (`scheduling.tenent: unknown field`).
+  `SchedulingJson` honours the context's `FAIL_ON_UNKNOWN_PROPERTIES`, so `JsonSupport.readStored`, which reads
+  stored definitions leniently, keeps reading old rows.
+
+These are behaviour changes for clients that relied on the looseness. Nothing in this repository does; the
+project is pre-release; and each case is a definition whose stored form already differed from what its author
+wrote. The first implementation step pins today's behaviour per field in a test, then flips it, so the change is
+visible in the diff.
+
+### Dry run: `POST /workflows?dryRun=true`
+
+Same authentication, body limit, parsing and validation as a registration (one code path: `WorkflowService`
+splits `register` into `check` and `store`). Nothing is written and no lock is taken; the latest version is read
+in a read-only transaction.
+
+- `400` with the same `problem+json` as a registration when the definition is invalid.
+- `200` otherwise:
+
+```json
+{
+  "name": "fanout-thumbnails",
+  "outcome": "unchanged",
+  "version": 3,
+  "definition": { "name": "fanout-thumbnails", "tasks": [ ... ] }
+}
+```
+
+`outcome` is `new-workflow` (`version` 1), `new-version` (`version` the latest plus one) or `unchanged` (`version`
+the latest, whose stored form equals this one); `definition` is the stored form this registration would produce.
+The answer is advisory: a concurrent registration can change it. `dryRun` takes `true` or `false`; any other value
+is a `400`. `dryRun=false` is an ordinary registration.
+
+### `415` for YAML
+
+A `POST /workflows` with `Content-Type` `application/yaml`, `application/x-yaml` or `text/yaml` keeps its `415`
+(`urn:flowyard:problem:unsupported-media-type`), with the detail "POST /workflows takes application/json. Compile
+YAML with the flowyard CLI (flowyard compile or flowyard register), or paste it into the dashboard's Register
+page." Other media types keep today's detail.
+
+No migration, no new table, no new configuration.
+
+## TypeScript SDK
+
+### Layout
+
+```
+sdk/ts/
+  package.json            @flowyard/sdk, "type": "module", bin "flowyard", engines node >= 22.18
+  tsconfig.json           strict, NodeNext, erasableSyntaxOnly
+  src/
+    index.ts              the builder (entry "@flowyard/sdk"): no imports outside src/builder, src/json
+    builder/              workflow, task, fanOut, placeholders, handlers
+    json/                 value model, exact JSON reader and writer, equality, paths
+    yaml/                 profile (parse, scalar table, source map), emitter      entry "@flowyard/sdk/yaml"
+    schema/               keyword-subset validator, schema file                   entry "@flowyard/sdk/schema"
+    generated/definition.ts   raw definition types, generated from the schema (committed)
+    cli/                  main, commands (compile, validate, register, export), http
+  scripts/                gen-types, check-generated, check-examples, check-version
+  test/                   unit, conformance (reads schema/conformance), contract (needs a running API)
+schema/
+  workflow-definition.schema.json
+  conformance/definitions/   *.json + expectations.json (golden, written by the Java test)
+  conformance/yaml/          *.yaml + *.expected.json or *.error.json
+```
+
+`sdk/ts` has its own `pnpm-lock.yaml`, like `web`. Runtime dependencies: exactly one, `yaml` (the eemeli/yaml
+parser: YAML 1.1 and 1.2, a parse tree with node styles and positions, no dependencies of its own), used by the
+`yaml` entry and the CLI only; the builder entry imports nothing outside the package. Development dependencies:
+`typescript`, `vitest`, `eslint` with the web's configuration, and a full JSON Schema validator for the
+cross-check.
+
+### Value model and exact numbers
+
+The compiler never passes a definition through JavaScript numbers. Its JSON values keep number literals as text
+(`{kind: 'number', literal: '9007199254740993'}`), the JSON reader for `.json` sources keeps them and refuses
+duplicate member names, and the writer prints literals verbatim, so `9007199254740993` and `0.1000000000000000055`
+reach the API as written (what the API then does with them is unchanged). In the builder, values are JavaScript
+values: a non-finite number, an integer outside `Number.isSafeInteger`, or a string with a lone surrogate is a
+build error naming the path; `exact('9007199254740993')` writes a literal the builder cannot represent as a
+number.
+
+### Builder
+
+```ts
+import { workflow, task, fanOut, item, index, text, echo, sleep, collect } from '@flowyard/sdk';
+
+const millis = { harbour: 900, lighthouse: 1400, dunes: 700, ferry: 1800, market: 1100, station: 1300 };
+
+const list = task('list', echo({
+  items: Object.entries(millis).map(([name, ms]) => ({ name: `${name}.png`, millis: ms })),
+}));
+
+const resize = fanOut('resize', {
+  from: list,                 // a task reference: an ordinary task, never a fan-out (a type error otherwise)
+  path: '$.items',
+  maxItems: 50,
+  run: sleep({ millis: item('millis'), file: text`thumbs/${index()}-${item('name')}` }),
+  maxAttempts: 3,
+});
+
+const join = task('collect', collect(), { dependsOn: [resize] });
+const publish = task('publish', echo({ message: 'thumbnails published' }), { dependsOn: [join] });
+
+export default workflow({ name: 'fanout-thumbnails', tasks: [list, resize, join, publish] });
+```
+
+- `task(key, run, options?)` and `fanOut(key, options)` return references; `workflow({name, tasks, scheduling?})`
+  returns a `Workflow` with `toJSON()` (the compiled definition as a JSON value) and `toJsonText()`.
+- **Order and content are exactly what the author wrote**: `tasks` is emitted in array order (definition order
+  decides display order and cycle reports); no defaults are filled in; an option that is not given is not emitted.
+  Members are emitted in a fixed order (`key`, `handler`, `dependsOn`, `fanOut`, `input`, `maxAttempts`,
+  `backoffMillis`, `maxBackoffMillis`, `timeoutMillis`, `idempotencyKey`) for readable output; equality ignores it.
+- `dependsOn` takes references or keys. A reference to a task missing from `tasks` is a build error
+  (`UNLISTED_TASK`); a key that names no task is left for the API (`MISSING_DEPENDENCY`), since keys are its rule.
+  Since a `const` cannot refer to a later one, definitions built from references alone cannot have cycles.
+- The types make the structural fan-out rules unrepresentable: `fanOut` has no `dependsOn` option, and `from`
+  accepts only ordinary task references.
+- `workflow()` runs the schema validator on its result and throws one error listing every violation with its path.
+  Graph, handler and limit rules stay with the API (`flowyard validate`).
+
+### Typed handler inputs
+
+| Builder | Handler | Input type |
+|---|---|---|
+| `echo(value)` | `echo` | any JSON |
+| `sleep({millis, ...})` | `sleep` | `millis`: integer; other members allowed (the handler ignores them) |
+| `httpCall({url, method?, body?, headers?, timeoutMillis?})` | `http.call` | as in workflow-definition.md; `headers` a record of strings |
+| `failRandomly({p?})` | `fail.randomly` | `p`: number |
+| `collect()` | `collect` | no input |
+| `handler(name, input?)` | any name | any JSON (custom handlers, `flowyard.handlers.additional`) |
+
+Inside a fan-out's `run`, every input field also accepts a placeholder (below). The types are written by hand to
+mirror the worker's input checks; a worker unit test runs the SDK's committed handler-input fixtures
+(`sdk/ts/test/fixtures/handler-inputs/`) through each built-in handler's input check, so a type that accepts what
+the handler refuses (or the reverse, for the listed cases) fails the backend build. Ranges (`millis` up to one
+hour) are documented, not typed.
+
+### Fan-out helpers
+
+- `item()` and `item('a.b')` stand for `"${item}"` and `"${item.a.b}"`; `index()` for `"${index}"`. A placeholder
+  as a whole value keeps the item's JSON type, as in ADR 0006.
+- `` text`thumbs/${index()}-${item('name')}` `` builds a string template (`"thumbs/${index}-${item.name}"`);
+  literal `${` inside it is written as `$${` automatically.
+- A plain string containing `${` inside a fan-out's input is a build error pointing at `item()`, `text` and
+  `literal()`: in TypeScript, `` `${item.name}` `` in backticks is interpolation, so a hand-written placeholder is
+  almost always a mistake, and silently escaping it would turn an intended placeholder into text.
+- Placeholders outside a fan-out are a type error, and a build error when types are bypassed.
+- Idempotency key templates are strings checked by the schema validator (the placeholder sets, and `{taskKey}` or
+  `{index}` in a fan-out); `keys.runId`, `keys.workflow`, `keys.taskKey` and `keys.index` are the placeholder
+  strings for those who prefer names.
+
+### CLI
+
+```
+flowyard compile  <source> [-o out.json] [--compact]          source to JSON on stdout or a file
+flowyard validate <source> [--offline]                         schema locally, then the dry run
+flowyard register <source> [--dry-run]                         POST /workflows; prints created/unchanged and the version
+flowyard export   <name> [--version n] [--format yaml|json]    a stored version (stored form) as YAML or JSON
+```
+
+- **Sources** are chosen by extension: `.yaml`/`.yml` (the profile), `.json` (the exact JSON reader), `.ts`,
+  `.mts`, `.js`, `.mjs` (imported; the default export, or `--export <name>`, must be a `Workflow`). TypeScript is
+  loaded through Node's built-in type stripping (unflagged since Node 22.18 and 23.6), so the SDK needs no
+  bundler or loader; the price is that workflow files use erasable syntax only (no `enum`, no `namespace`), which
+  the `erasableSyntaxOnly` option enforces in an editor. Importing a module runs it: the CLI runs the user's own
+  code, as `node` would, and nothing else ever does (the dashboard accepts YAML and JSON only).
+- **Connection**: `FLOWYARD_URL` (default `http://localhost:8080`) and the token from `FLOWYARD_TOKEN` or
+  `--token-file <path>`. There is no `--token` flag, so the token never appears in a process list or shell
+  history. The token is sent only to `https` URLs or to loopback addresses unless `FLOWYARD_ALLOW_HTTP=1` is set,
+  and redirects are not followed (`redirect: 'error'`), so a redirect cannot carry the token elsewhere.
+- **Output**: violations as `file:line:column CODE path: message`, with positions from the source map (YAML), from
+  the JSON reader (JSON) or none (TypeScript, where the build error already names the call); `--json` prints the
+  machine form. Exit codes: 0 success, 1 invalid definition (compile, schema or API violations), 2 usage, 3
+  connection, authentication or unexpected server error.
+- `validate` runs the schema validator, then the dry run unless `--offline`; `register --dry-run` is the dry run
+  with `register`'s output.
+
+### Versioning
+
+- One version for the whole repository: `sdk/ts/package.json` carries the Gradle `version` (`0.1.0-SNAPSHOT`
+  today, a valid semver pre-release); `check-version` fails CI when they differ.
+- The schema's `$id` ends in its major version (`:1`). Within a major, changes to the definition format are
+  additive (a new optional member); a removal or a narrowing is a new major. The CLI sends
+  `User-Agent: flowyard-cli/<version>`; there is no version handshake. An SDK newer than the API that emits a
+  member the API does not know gets the API's `unknown field` `400`, which is the right failure: loud and naming
+  the member.
+- Not published to a package registry in M1. The package is publish-ready (`files`, `exports`, `bin`, a `prepack`
+  build); it is used from the repository (`pnpm add <path>/sdk/ts`, or `pnpm pack` for a tarball). Publishing is an
+  open question below.
+
+## Examples
+
+```
+examples/
+  etl-15.json  fanout-thumbnails.json  fanout-flaky.json  fanout-wide-200.json    unchanged
+  yaml/etl-15.flowyard.yaml  yaml/fanout-thumbnails.flowyard.yaml  ...            hand-written, with comments
+  ts/etl-15.ts  ts/fanout-thumbnails.ts  ...                                       hand-written, using the builder
+```
+
+The JSON files stay where they are and stay the reference: the README, the docs and `scripts/failover-demo.sh`
+link to them. The YAML twins are written by hand (comments, block style, the modeline); the TypeScript twins use
+the builder idiomatically (`fanout-wide-200.ts` generates its 200 items with `Array.from`, where the JSON lists
+them).
+
+`check-examples` (SDK, no API needed) requires, for every `examples/*.json`:
+
+1. a YAML twin and a TypeScript twin exist;
+2. each compiles without error to a value **equal** to the committed JSON (the equality defined above; exact
+   numbers, member order ignored);
+3. `emit` of the committed JSON compiles back to an equal value;
+4. the committed JSON passes the schema validator.
+
+The contract test (below) adds the API's own judgement: after the JSON is registered, the compiled YAML and
+TypeScript register as `unchanged` with the same version.
+
+## Dashboard behaviour
+
+Behaviour only; the screens are designed separately as an artboard before they are built.
+
+- **Register page.** The editor takes JSON or YAML. A JSON / YAML switch sets the format (remembered per browser);
+  pasting text that does not start with `{` into an empty JSON editor offers to switch. YAML is compiled in the
+  browser with the SDK's `yaml` entry before anything is sent; compile errors appear in the same rejection panel
+  as API violations, with the same line marks, and API violations of a YAML source are marked on the YAML lines
+  through the source map. A **Check** action calls the dry run and shows the outcome (new workflow, new version N,
+  or unchanged version N) without registering. The sample definition exists in both formats.
+- **Workflows page.** The definition view gets a JSON / YAML switch. Copy and a new Download act on the format
+  shown (`<name>-v<version>.json` or `<name>-v<version>.flowyard.yaml`). A note says the view is the stored form,
+  with defaults filled in, so it is longer than the source it was registered from.
+- No TypeScript view (turning a stored definition into builder code is left for later) and no execution of user
+  code in the browser.
+- The YAML code is loaded only by these two pages: the `yaml` library must not be in the entry chunk (checked on
+  the build manifest).
+- The web depends on the SDK through `"@flowyard/sdk": "link:../sdk/ts"`. The web image is then built from the
+  repository root (`docker-compose.yml`: `context: .`, `dockerfile: web/Dockerfile`, with a `.dockerignore`), and
+  the Dockerfile builds `sdk/ts` before `web`.
+
+## CI
+
+- **`backend`** (unchanged command): gains `DefinitionSchemaTest` (golden schema), `DefinitionSchemaConformanceIT`
+  (S1, S2, golden expectations), the strict-parsing and dry-run tests, the YAML 1.1 cross-check of the YAML
+  corpus (below) and the handler-input fixture test in `worker`.
+- **`sdk`** (new, no Docker, Node 22): `pnpm install --frozen-lockfile`, `lint`, `typecheck`, `test` (unit,
+  conformance), `build`, `check-generated` (types equal what the committed schema gives), `check-examples`,
+  `check-version`, and a check that `dependencies` is exactly `yaml` and the builder entry's output imports
+  nothing outside the package.
+- **`web`**: installs and builds `sdk/ts` first (the `link:` dependency), then as today; plus the entry-chunk check.
+- **`smoke`**: after `scripts/smoke.sh`, sets up Node and runs the SDK's contract tests against the stack it already
+  started (`FLOWYARD_URL`, `FLOWYARD_TOKEN` from the job's environment). No second stack.
+- **`e2e`**: a new Playwright spec, `workflow-as-code.spec.ts`.
+
+## Documentation
+
+- **workflow-definition.md**: `scheduling` in the Fields table (gap 4); a short "Writing definitions as YAML or
+  TypeScript" section pointing to the new page; "JSON Schema" (where the file is, what it covers, editor setup);
+  duplicate members and the absence of coercion under Validation and Errors; the dry run in the Endpoints table.
+- **New `docs/workflow-as-code.md`**: the YAML profile (the tables above, with examples of each refusal and its
+  fix), the builder (handlers, fan-out helpers, exact numbers), the CLI reference (commands, environment, exit
+  codes, the token rules), editor setup, the examples, and how to keep a workflow in a repository and register it
+  from CI.
+- **api.md**: the dry run and the `415` detail.
+- **README.md and README.tr.md**: the M1 row of the modules table becomes Done with its scope, this ADR and the new
+  page; a "Workflow-as-code (M1)" section under Modules with a try-it (`flowyard register
+  examples/yaml/fanout-thumbnails.flowyard.yaml`); `sdk/ts` and `schema/` in the project structure; the `sdk` job
+  in the CI section; the status line lists M1 among the done modules.
+
+## Security
+
+- **YAML is parsed only on the client**: the API gains no parser and no attack surface. The CLI parses files its
+  user chose; the dashboard parses text its user pasted, in their own browser.
+- **No expansion**: aliases are refused before any value is built, so the classic expansion attacks have nothing to
+  expand; size, depth and number-length limits bound the rest, with timing tests.
+- **No surprising types**: the refused-scalar table removes the YAML 1.1 versus 1.2 confusions (`on`, `no`,
+  `0755`) that make a configuration mean something other than what its author read.
+- **The token** is read from the environment or a file, sent only over `https` or to loopback by default, never
+  forwarded through a redirect, and never printed (errors name the URL, not the headers).
+- **Running TypeScript sources** executes the user's code with the user's rights. That is inherent to
+  workflow-as-code; the docs say so, and nothing in the system other than the CLI on the user's machine runs it.
+- **The API changes make it stricter**, never looser, and add one read-only route variant behind the same token.
+
+## Tests that must exist
+
+API (`api`, Testcontainers as usual):
+
+1. **Strict parsing.** Duplicate members at the root, in a task, in `fanOut`, in `scheduling` and inside `input`
+   are a `400` naming the path; `"key": 5`, `"maxAttempts": "3"`, `"maxAttempts": 3.0`, `"handler": true` are
+   `400`; `"maxAttempts": null` is still accepted as absent; `scheduling.tenent` is `unknown field`; a stored
+   definition with an unknown `scheduling` member (inserted with SQL) still reads.
+2. **Dry run.** For a new name, a changed and an unchanged definition: the outcome and version, the stored form
+   equal to what a registration then stores, no row written (rows of `workflow_def` before and after),
+   the same `400` body as a registration for an invalid one, `dryRun=maybe` is `400`, and the token is required.
+3. **`415` detail** for the three YAML media types; unchanged for `text/plain`.
+4. **Schema golden** (`DefinitionSchemaTest`): the generated schema equals the committed file; a record component
+   without a rule fails the generator (tested with a fixture record); the schema uses only the keyword subset.
+5. **Schema conformance** (`DefinitionSchemaConformanceIT`): S1 and S2 over the corpus and 5,000 fixed-seed
+   mutations of the examples; the non-blank class against `String.isBlank` for every BMP code point; the template
+   and placeholder patterns against `FanOutTemplate.parse` and `IdempotencyKeys.unknownPlaceholders` on generated
+   strings (all combinations of `$`, `$$`, `${`, `}`, `item`, `index`, members and other text up to length 12);
+   the expectations file is up to date.
+6. **YAML 1.1 cross-check**: every accepted case of `schema/conformance/yaml/` parsed with SnakeYAML (YAML 1.1,
+   already on the classpath) gives a value equal to its expected JSON. Each `YAML_AMBIGUOUS_SCALAR` case records
+   in the corpus why it is refused (its YAML 1.1 reading, its YAML 1.2 core reading, or only a spelling JSON does
+   not have); the test checks the recorded YAML 1.1 reading against SnakeYAML, so the table's claims about YAML 1.1
+   are measured, not assumed. (Implementations differ from the 1.1 spec's regular expressions in places, such as
+   `1.2.3`; the profile refuses what either the spec or a common implementation reads as non-string.)
+7. **Handler-input fixtures** (`worker`): every valid fixture passes the built-in handler's input check, every
+   invalid one fails it.
+
+SDK (`sdk/ts`, vitest):
+
+8. **Profile conformance**: every case in `schema/conformance/yaml/` gives its expected JSON or its error code,
+   path, line and column. The corpus covers each row of the scalar and construct tables, flow and block styles,
+   block scalar chomping and folding, all escapes, keys needing quotes, a leading BOM, and every number form.
+9. **Version independence**: every accepted case parsed with the `yaml` library in YAML 1.1 mode and in YAML 1.2
+   core mode gives the same value as the profile.
+10. **Emitter property**: `compile(emit(v))` equals `v` for 10,000 generated JSON values (fixed seed), with strings
+    drawn from a list of hard cases (`yes`, `No`, `~`, `null`, `""`, `" a"`, `"a "`, `a: b`, `a #b`, `- x`,
+    `? x`, `0755`, `1e5`, `1_000`, `2026-12-12`, `1:30`, `.inf`, `<<`, `=`, `{runId}`, `*x`, `&x`, `!x`, `%x`,
+    `@x`, a backtick, U+2028, U+0085, tabs, line breaks, astral characters) mixed with random text.
+11. **Exact numbers**: `9007199254740993`, `0.1000000000000000055`, `-0`, `1.0e+400` keep their literals through
+    the JSON reader, the profile and the emitter; the builder refuses `NaN`, `Infinity`, unsafe integers and lone
+    surrogates with paths, and `exact()` writes its literal.
+12. **Duplicates**: duplicate keys in YAML and duplicate members in JSON sources are refused with the path of the
+    second occurrence.
+13. **Security inputs** (each must end in the stated error within 2 s, with no uncaught exception): a billion-laughs
+    document (`YAML_ALIAS` at the first anchor), 1 MiB of `[` and of `{`, 1 MiB of nested block mappings, 64 and
+    65 levels (accept and `TOO_DEEP`), a 100,000-key mapping in `input` (accepted, it is legal), a 1,001-digit
+    number (`NUMBER_TOO_LONG`), a 1 MiB + 1 byte source (`TOO_LARGE`), UTF-16 input (`INVALID_ENCODING`).
+14. **Schema validator**: agrees with the full validator dev dependency on the corpus and the mutations (except the
+    integer-literal case, where it is stricter, as specified), and with `expectations.json` on `accept` versus
+    `reject-local`.
+15. **Builder**: the type-level rules (a fan-out `from` a fan-out, `dependsOn` on a fan-out, placeholders outside a
+    fan-out) fail `tsc` in a type test file; `UNLISTED_TASK`; a plain `${` string in a fan-out input; `text` escapes
+    `${`; task order and absent options are preserved; `workflow()` lists every schema violation.
+16. **Source map**: API violation paths (including `tasks`, `tasks[3].dependsOn` when absent, `scheduling.tenant`
+    and `detail` paths) map to the expected YAML lines.
+17. **CLI**: argument errors (exit 2), the token rules (no `--token`; refusal for plain `http` to a non-loopback host
+    without the opt-in; no redirect followed; the token absent from every output), exit codes, `--json` output.
+18. **Contract** (against the running stack in `smoke`): for every example, register the JSON, then
+    `register` the YAML and TypeScript twins: `unchanged`, same version; `validate` of a definition with a cycle and
+    one with an unknown handler (server-only rules) fails with the API's codes mapped to YAML lines; `export`
+    of a stored version as YAML registers as `unchanged`; a wrong token exits 3.
+
+Dashboard:
+
+19. **Unit**: format switch and detection, compile errors and API violations marked on YAML lines, the download
+    file names and content.
+20. **Playwright** (`workflow-as-code.spec.ts`): register `fanout-thumbnails` as YAML through the Register page and
+    see it created; Check the JSON version and see "unchanged"; on the Workflows page switch to YAML, download, and
+    register the download: unchanged; a YAML with `on: yes` in an input shows `YAML_AMBIGUOUS_SCALAR` on its line.
+
+## Acceptance gates
+
+All checked automatically in CI; M1 is done when every one passes on the merge commit.
+
+| # | Gate | Where |
+|---|---|---|
+| A1 | Every example's YAML and TypeScript twin compiles to a value equal to the committed JSON, and the JSON's YAML emission compiles back to it | `sdk`: `check-examples` |
+| A2 | The API registers every compiled twin as `unchanged` with the JSON's version | `smoke`: test 18 |
+| A3 | Committed schema equals the generated one; committed TypeScript types equal those generated from it; committed expectations are current | `backend`: test 4, 5; `sdk`: `check-generated` |
+| A4 | S1 and S2 hold over the corpus and 5,000 mutations; the SDK validator agrees with the expectations | `backend`: test 5; `sdk`: test 14 |
+| A5 | Every accepted YAML case means the same under YAML 1.1 (two implementations) and YAML 1.2; the recorded readings of the refused scalars match the implementations | `backend`: test 6; `sdk`: tests 8, 9 |
+| A6 | The emitter round trip holds for 10,000 values | `sdk`: test 10 |
+| A7 | Every hostile input ends in its error within 2 s | `sdk`: test 13 |
+| A8 | Strict parsing and the dry run behave as specified | `backend`: tests 1 to 3 |
+| A9 | The SDK has exactly one runtime dependency and the builder entry imports none; the SDK and Gradle versions match | `sdk` |
+| A10 | `yaml` is not in the web's entry chunk; the Playwright spec passes | `web`, `e2e` |
+| A11 | No existing test changes its expectations except the ones listed under strict parsing; the benchmark is not run (no hot path changes) | `backend`, review of the diff |
+
+## Invariants kept
+
+- ADR 0001 to 0010: no schema migration, no change to run creation, claiming, completion, events, triggers,
+  history or scheduling. The worker changes only by a test.
+- The stored form and the versioning rule are unchanged: compiled sources reach the same `register` code as hand
+  JSON.
+- The API's validator remains the authority; the schema and the SDK can refuse more, never accept more (S1 says
+  the schema accepts everything the API does, S2 that it rejects only what the API rejects; the SDK's extra
+  refusals are compile-time and listed).
+- Every route still needs the operator token; no route was added, one gained a query parameter.
+
+## Decisions on open questions
+
+| # | Question | Decision |
+|---|---|---|
+| D1 | Where is YAML accepted? | On the client only: the SDK compiler, used by the CLI and the dashboard. The API stays JSON-only and says so in its `415`. |
+| D2 | Anchors and aliases? | Refused. Re-use is the builder's job; refusing them removes the expansion attack entirely instead of bounding it. |
+| D3 | YAML 1.1 or 1.2? | Neither alone: the profile accepts only what both read the same, and refuses the rest with a fix. |
+| D4 | Ambiguous scalars: coerce, warn or refuse? | Refuse, with both readings and the fix in the message. |
+| D5 | Schema source of truth | The Java model and its constants; the schema is generated and committed, guarded by a golden test and a differential test against the running API. |
+| D6 | Serve the schema from the API? | No: authentication and the `/workflows/{name}` namespace. Committed file, in the SDK package, editor association by file name or modeline. |
+| D7 | Loose JSON parsing (duplicates, coercion, `scheduling` members) | Made strict to match the schema, as a pinned and visible behaviour change. |
+| D8 | How does the SDK check server-only rules? | A dry run on `POST /workflows`, not a re-implementation of graph, handler or limit rules in TypeScript. |
+| D9 | SDK runtime dependencies | The builder none; the YAML entry and the CLI exactly one (`yaml`). The schema validator is in-house for a fixed keyword subset. |
+| D10 | Loading TypeScript sources | Node's built-in type stripping (Node 22.18 or later); no bundler. |
+| D11 | Exact numbers | Literals kept as text end to end in the compiler; the builder refuses numbers it cannot represent and offers `exact()`. |
+| D12 | Versioning | Lockstep with the repository version; additive changes within a schema major; no handshake. |
+| D13 | Publishing | Not in M1. |
+| D14 | Dashboard scope | YAML on Register (with Check) and on the Workflows view; no TypeScript view, no code execution. |
+| D15 | Examples | JSON stays the reference; YAML and TypeScript twins proven equal in CI and by the API. |
+
+## Consequences
+
+- Definitions can live in a repository as commented YAML or typed TypeScript, get completion and inline errors in
+  an editor, be checked against a server without registering, and be registered from CI with one command.
+- The API becomes stricter in three ways that could break a client that sent duplicate members, numbers as strings
+  or misspelled `scheduling` members. Each such client already had a definition that meant something else than it
+  said.
+- A third package (after `web` and the Gradle modules) with its own lockfile and CI job; the web build and image now
+  depend on it, and the web image is built from the repository root.
+- Two languages read definitions (Java for acceptance, TypeScript for compiling and the shape check). The drift
+  this invites is held by generated artefacts and shared golden corpora rather than by care.
+- The profile refuses some YAML that other tools accept. Users who paste YAML from elsewhere meet quoting errors;
+  the messages say exactly what to write.
+- `.ts` workflow sources need Node 22.18 or later and erasable syntax.
+
+## Alternatives considered
+
+- **YAML on the API by content negotiation** (`Content-Type: application/yaml` on `POST /workflows`): attractive for
+  `curl` and non-Node users, and the server could report YAML line numbers itself. Rejected: a second
+  implementation of the profile in Java that must agree with the TypeScript one forever (the dashboard needs it in
+  the browser anyway, or the dashboard would depend on the server for every keystroke check), a new parser on the
+  control plane's attack surface, and two input languages for one resource. Users without Node have the dashboard,
+  which accepts YAML, or any YAML tool at their own risk followed by the JSON route. If a server-side YAML route is
+  ever wanted, the event-level conversion (an iterative walk over parser events, refusing anchors and tags, scalar
+  resolution by the same table, then the existing JSON path) is the shape to use, and the shared corpus already
+  exists to hold both implementations to it.
+- **Full YAML with anchors, aliases and merge keys, bounded by an alias limit**: keeps YAML familiar for
+  configuration authors, but merge keys are YAML 1.1 only, alias limits differ between libraries, and an expanded
+  definition is no longer a picture of its JSON. The builder is the better tool for re-use.
+- **Pick YAML 1.2 and document it** (resolve `on` as a string): a user's other tools, editors and linters often read
+  YAML 1.1; the same file would mean different things in different places. Refusing costs a pair of quotes.
+- **A bespoke DSL** (an HCL-like syntax or an indentation language of our own): a grammar, a parser, an editor
+  extension and docs to maintain, for a format that maps onto a small JSON object.
+- **TypeScript only, no YAML**: excludes people who do not want a Node toolchain for a definition, and the plan asks
+  for YAML.
+- **JSON5, TOML or JSON with comments**: JSON5 and JSONC fix comments but not the template and repetition pain;
+  TOML handles arrays of tables with nested inline values poorly (a task's `input` is arbitrary JSON).
+- **A hand-written schema**, kept in step by review: the drift this ADR exists to prevent. **The schema as the
+  source, Java generated from it**: discussed above; the model, its normalisation and the worker's constants would
+  become generated code.
+- **A general JSON Schema validator as a runtime dependency** of the SDK: correct and well tested, but larger than
+  the rest of the SDK, and the keyword subset keeps an in-house interpreter small; the general validator stays as a
+  test oracle.
+- **Schema-derived runtime types with a validation library** (a schema-builder library in TypeScript): another
+  source of truth beside the generated schema.
+- **Decompiling a stored definition to TypeScript** (`export --format ts`): useful for migration, but builder code
+  generated from the stored form (defaults filled in, fan-out items spelled out) is not the code anyone would
+  write. Left for later.
+- **Handlers written in TypeScript in the same SDK**: that is M8 (polyglot workers), a different module with its own
+  execution and lease concerns.
+
+## Open points to check at implementation
+
+- The exact Jackson coercion behaviour per definition field today (pin it in test 1 before changing it), and how
+  to configure strict scalars for records of `common` without Jackson annotations (a mix-in module like
+  `SchedulingJson`, or per-type coercion configuration on the mapper).
+- Jackson's default `maxNumberLength` in the version in use, for `NUMBER_TOO_LONG`.
+- Whether the `yaml` library's composer recurses on deep flow collections, and the depth at which a `RangeError`
+  appears in Node 22's default stack; test 13 decides whether the walk-time check is enough or a pre-scan of
+  bracket depth is needed.
+- The `yaml` library's node and error positions for multi-line and block scalars, for the source map.
+- How editors' YAML support resolves `on` (the YAML language server reads YAML 1.2 by default and can be set to
+  1.1): the docs' editor section should state the setting that matches the profile best.
+- `fanout-wide-200.json`'s items appear to follow `200 + (37 * i) % 600`; the TypeScript twin uses the formula
+  only if it reproduces all 200 values (A1 decides), otherwise the literal list.
+- The size of the lazily loaded YAML chunk in the web build, to record in the PR.
+
+## Deviations
+
+Where the implementation differs from the text above, and why.
+
+| # | Where | Deviation | Reason |
+|---|---|---|---|
