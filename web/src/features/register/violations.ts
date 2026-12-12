@@ -1,4 +1,5 @@
 import type { Problem, Violation } from '../../api/types';
+import { problemsHeadline } from './wording';
 
 /** "dependency cycle: a -> b -> c -> a" → ["a", "b", "c"]; null when it is not a cycle message. */
 export function parseCycle(message: string): string[] | null {
@@ -85,8 +86,11 @@ export function fanOutHint(v: Violation): string | null {
   return 'Check the fanOut block: from (required), path and maxItems.';
 }
 
-export function headlineFor(problem: Problem | null, violations: Violation[]): string {
+export function headlineFor(problem: Problem | null, violations: Violation[], status?: number): string {
+  if (status === 415) return 'The API only takes JSON.';
   const first = violations[0];
+  // Different problems at once: count them rather than name only the first.
+  if (new Set(violations.map((v) => v.code)).size > 1) return problemsHeadline(violations.length);
   if (first) return HEADLINES[first.code] ?? 'The definition was rejected.';
   if (problem?.title?.toLowerCase().includes('malformed')) return "This isn't a workflow the API can read.";
   return problem?.title ? `${problem.title}.` : 'The definition was rejected.';
