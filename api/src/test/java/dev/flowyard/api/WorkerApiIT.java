@@ -489,7 +489,11 @@ class WorkerApiIT extends WorkerApiITBase {
 
     @Test
     void sessionsClaimingInParallelStayWithinTheCapsWhenTheirConcurrenciesFitTheAllowance() throws Exception {
+        long parallel = claims("parallel");
+        long serialised = serialisedClaims();
         claimInParallel(32, 8, 4, 300);
+        assertThat(claims("parallel")).isGreaterThan(parallel);
+        assertThat(serialisedClaims()).as("no claim took the exclusive lock").isEqualTo(serialised);
     }
 
     @Test
@@ -580,8 +584,22 @@ class WorkerApiIT extends WorkerApiITBase {
     }
 
     @Test
-    void manyClaimersOfOneCredentialNeverStarveTheirHeartbeats() throws Exception {
-        String token = newCredential("crowd");
+    void manyClaimersInParallelNeverStarveTheirHeartbeats() throws Exception {
+        long parallel = claims("parallel");
+        manyClaimersAndAHeartbeat(256);
+        assertThat(claims("parallel")).isGreaterThan(parallel);
+    }
+
+    @Test
+    void manyClaimersQueueingForTheExclusiveLockNeverStarveTheirHeartbeats() throws Exception {
+        long serialised = serialisedClaims();
+        manyClaimersAndAHeartbeat(8);
+        assertThat(serialisedClaims()).isGreaterThan(serialised);
+    }
+
+    /** 16 sessions of 2 slots and one of 1 share a credential; the claims of the 16 must not hold up the one's beats. */
+    private void manyClaimersAndAHeartbeat(int maxLeases) throws Exception {
+        String token = newCredential("crowd", maxLeases);
         List<WorkerClient> claimers = new ArrayList<>();
         for (int i = 0; i < 16; i++) {
             WorkerClient c = new WorkerClient(workerPort.port(), token);
@@ -684,6 +702,39 @@ class WorkerApiIT extends WorkerApiITBase {
         List<String> lines = jdbc.queryForList("SELECT message FROM task_log WHERE task_instance_id = ?::uuid "
                 + "ORDER BY id", String.class, task.path("taskId").asText());
         assertThat(lines).containsSubsequence("one", "two");
+    }
+
+    /** The credential's cap counts on it: a session is not replaced or ended while a claim of its worker runs. */
+    @Test
+    void registeringAndEndingASessionWaitForAClaimOfItsWorker() throws Exception {
+        WorkerClient client = new WorkerClient(workerPort.port(), newCredential("turn"));
+        String worker = client.token.substring(4, client.token.indexOf('_', 4)) + ":w1";
+        UUID incarnation = UUID.randomUUID();
+        assertThat(whileTheWorkerIsLocked(worker, () -> client.register("w1", incarnation, 1)).status())
+                .isEqualTo(201);
+        assertThat(whileTheWorkerIsLocked(worker, () -> client.post("/worker/v1/sessions/end", "{}")).status())
+                .isEqualTo(204);
+        assertThat(client.claim(1).code()).isEqualTo("SESSION_REPLACED");
+    }
+
+    /** Runs the call while another connection holds the worker's lock, as a claim does; it must wait for it. */
+    private Response whileTheWorkerIsLocked(String worker, java.util.function.Supplier<Response> call)
+            throws Exception {
+        try (java.sql.Connection claim = java.sql.DriverManager.getConnection(POSTGRES.getJdbcUrl(),
+                POSTGRES.getUsername(), POSTGRES.getPassword())) {
+            claim.setAutoCommit(false);
+            try (java.sql.PreparedStatement lock = claim.prepareStatement(
+                    "SELECT pg_advisory_xact_lock(1179408731, hashtext(?))")) {
+                lock.setString(1, worker);
+                lock.execute();
+            }
+            java.util.concurrent.CompletableFuture<Response> waiting =
+                    java.util.concurrent.CompletableFuture.supplyAsync(call);
+            Thread.sleep(500);
+            assertThat(waiting).isNotDone();
+            claim.commit();
+            return waiting.get(10, java.util.concurrent.TimeUnit.SECONDS);
+        }
     }
 
     @Test
