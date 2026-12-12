@@ -56,13 +56,15 @@ export function RegisterWorkflowPage() {
 
   const rejection = panel.kind === 'rejected' ? panel.rejection : null;
   const current = rejection !== null && rejection.text === text && rejection.format === format;
+  // A refused text stays refused until it changes; a lost version race (409) may simply be sent again.
+  const refused = current && rejection.status !== 409;
   const marks = useMemo(() => (rejection && current ? lineMarks(text, rejection.findings) : []), [rejection, current, text]);
   const checked = panel.kind === 'checked' ? panel : null;
   const fresh = checked !== null && checked.text === text && checked.format === format;
   const empty = text.trim() === '';
   const registering = register.isPending;
   const checking = check.isPending;
-  const blocked = empty || registering || checking || busy || current;
+  const blocked = empty || registering || checking || busy || refused;
 
   // A final line break ends the last line; it does not count as one.
   const lineCount = text.replace(/\n$/, '').split('\n').length;
@@ -116,10 +118,8 @@ export function RegisterWorkflowPage() {
     });
   };
 
-  const runRegister = async () => {
-    const compiled = await compile();
-    if (!compiled) return;
-    const sent = { text, format };
+  /** Sends a compiled definition; Try again on a failed send repeats exactly what was sent. */
+  const sendRegistration = (compiled: Compiled, sent: { text: string; format: DefinitionFormat }) => {
     register.mutate(compiled.json, {
       onSuccess: (wf) => {
         setPanel({ kind: 'idle' });
@@ -131,10 +131,24 @@ export function RegisterWorkflowPage() {
           setPanel({ kind: 'rejected', rejection: apiRejection(error, compiled, sent.text, sent.format, 'register') });
         } else {
           const message = error instanceof NetworkError ? "Couldn't reach the API. Nothing was registered." : describeError(error);
-          toast.show({ tone: 'error', message, action: { label: 'Try again', run: () => void runRegister() } });
+          toast.show({
+            tone: 'error',
+            message,
+            action: {
+              label: 'Try again',
+              run: () => {
+                sendRegistration(compiled, sent);
+              },
+            },
+          });
         }
       },
     });
+  };
+
+  const runRegister = async () => {
+    const compiled = await compile();
+    if (compiled) sendRegistration(compiled, { text, format });
   };
 
   const switchFormat = async (next: DefinitionFormat) => {
