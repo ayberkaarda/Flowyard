@@ -17,7 +17,7 @@ export interface Parsed {
 export function readJson(input: string | Uint8Array, limits: CompileLimits = DEFAULT_LIMITS): Parsed {
   let text: string;
   if (typeof input === 'string') {
-    text = input.startsWith('﻿') ? input.slice(1) : input;
+    text = input.startsWith('\uFEFF') ? input.slice(1) : input;
   } else {
     if (input.length > limits.maxBytes) {
       throw tooLarge(input.length, limits);
