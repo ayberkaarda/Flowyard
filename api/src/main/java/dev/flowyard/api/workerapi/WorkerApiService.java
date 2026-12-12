@@ -77,8 +77,11 @@ public class WorkerApiService {
     record Bound(ClaimedTask task, String state, boolean overdue, boolean overdueWithGrace) {
     }
 
-    /** Class id of the per-credential claim lock (the leader election uses 1179408708, ADR 0007). */
-    static final int CLAIM_LOCK_CLASS = 1179408712;
+    /**
+     * Class id of the per-credential claim lock, used nowhere else (the leader uses 1179408708, history 1179408712,
+     * re-run keys 1179408722).
+     */
+    static final int CLAIM_LOCK_CLASS = 1179408730;
 
     private final JdbcClient jdbc;
     private final org.springframework.transaction.support.TransactionTemplate tx;
