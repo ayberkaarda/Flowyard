@@ -154,8 +154,8 @@ class StopWorkerContainerIT {
                         + WORKER.getHost() + ":" + WORKER.getMappedPort(MANAGEMENT_PORT) + "/actuator/prometheus"))
                 .timeout(Duration.ofSeconds(10)).build(), HttpResponse.BodyHandlers.ofString()).body();
         assertThat(metrics)
-                .contains("flowyard_claimed_tasks_total{worker_id=\"graceful\"} 1.0")
-                .contains("flowyard_worker_slots_busy{worker_id=\"graceful\"} 1.0");
+                .contains("flowyard_claimed_tasks_total{worker_id=\"graceful\",worker_kind=\"java\"} 1.0")
+                .contains("flowyard_worker_slots_busy{worker_id=\"graceful\",worker_kind=\"java\"} 1.0");
 
         long stopStarted = System.nanoTime();
         DockerClientFactory.instance().client().stopContainerCmd(WORKER.getContainerId())
