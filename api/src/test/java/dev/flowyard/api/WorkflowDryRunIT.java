@@ -51,6 +51,16 @@ class WorkflowDryRunIT extends PostgresIT {
     }
 
     @Test
+    void theDefinitionIsTheStoredFormExactly() {
+        String name = uniqueName("dry");
+        String body = "{\"name\": \"" + name + "\", \"tasks\": [{\"key\": \"a\", \"handler\": \"echo\", "
+                + "\"input\": {\"big\": 1.0E20, \"small\": 0.5}}]}";
+        JsonNode dry = json(postJson("/workflows?dryRun=true", body)).path("definition");
+        JsonNode stored = json(postJson("/workflows", body)).path("definition");
+        assertThat(dry).isEqualTo(stored);
+    }
+
+    @Test
     void anInvalidDefinitionGetsTheSameProblemAsARegistration() {
         String body = definition(uniqueName("dry"), "teleport");
         ResponseEntity<String> dry = postJson("/workflows?dryRun=true", body);

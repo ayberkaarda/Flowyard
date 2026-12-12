@@ -87,7 +87,8 @@ public class WorkflowService {
      */
     @Transactional(readOnly = true)
     public DryRun dryRun(WorkflowDefinition definition) {
-        String body = check(definition);
+        // Through jsonb, so the definition is the stored form exactly (numbers as the column returns them).
+        String body = workflows.asStored(check(definition));
         Optional<StoredWorkflow> latest = workflows.findLatest(definition.name());
         if (latest.isEmpty()) {
             return new DryRun(definition.name(), Outcome.NEW_WORKFLOW, 1, body);

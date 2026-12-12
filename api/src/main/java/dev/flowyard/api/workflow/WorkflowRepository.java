@@ -51,6 +51,14 @@ public class WorkflowRepository {
                 .optional();
     }
 
+    /** The JSON as a jsonb column stores and returns it (numbers and spacing normalised), without writing anything. */
+    public String asStored(String definitionJson) {
+        return jdbc.sql("SELECT CAST(:definition AS jsonb)::text")
+                .param("definition", definitionJson)
+                .query(String.class)
+                .single();
+    }
+
     /** True when the stored definition equals the given JSON (jsonb equality ignores key order and spacing). */
     public boolean sameDefinition(UUID id, String definitionJson) {
         return jdbc.sql("SELECT definition = CAST(:definition AS jsonb) FROM workflow_def WHERE id = :id")
