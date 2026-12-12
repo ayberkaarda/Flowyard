@@ -41,12 +41,17 @@ and nothing tells an editor what a definition looks like, so mistakes surface on
 Reading the parsing path for this ADR found four places where the JSON contract is looser than the docs say. Any
 schema has to pick a side, so they are part of this decision:
 
-1. **Duplicate member names are accepted.** `{"name": "a", "name": "b"}` and a task with two `maxAttempts`
-   members bind silently, the last one winning. Only the re-run body (`RunController.EXACT`, ADR 0009) enables
-   `STRICT_DUPLICATE_DETECTION`. (The README's "duplicate keys" means duplicate *task* keys, which are refused.)
-2. **Scalar coercion.** Jackson's default coercions accept values of another JSON type for some scalar fields, for
-   example a number where a string is expected (`"key": 5` binds as `"5"`); whether a numeric string binds to an
-   integer field (`"maxAttempts": "3"`) depends on the coercion configuration in force. Only `priority` is strict.
+1. **Duplicate member names are not refused.** Only the re-run body (`RunController.EXACT`, ADR 0009) enables
+   `STRICT_DUPLICATE_DETECTION`. Inside `input` (bound as an untyped map) and `scheduling` (read as a tree) the last
+   member wins silently. For the records the outcome depends on where the duplicate falls: records bind through a
+   property-based creator that builds the object once every component has been seen, so a duplicate before that
+   point probably wins silently and one after it probably fails as a later property. Both are inferred from
+   Jackson's binding rules, not observed; the first implementation step pins them (test 0). (The README's
+   "duplicate keys" means duplicate *task* keys, which are refused.)
+2. **Scalar coercion.** No coercion setting exists in the code, so Jackson 2.19's defaults (Spring Boot 3.5) apply:
+   `"key": 5` binds as `"5"`, `"handler": true` as `"true"`, `"key": 1.5` as `"1.5"`, `"maxAttempts": "3"` as `3`,
+   and `"maxAttempts": ""` as `null`, so the default of 3 applies. `3.0` is refused (`accept-float-as-int: false`).
+   Only `priority` is strict.
 3. **Unknown members inside `scheduling` are ignored.** `SchedulingJson` reads `tenant` and `priority` from a tree
    and drops the rest (its comment says "like elsewhere in definitions", but elsewhere they are refused), so
    `"scheduling": {"tenent": "x"}` is accepted and means nothing.
@@ -80,8 +85,11 @@ What must be kept:
    from what the generator derives from the records and their constants, and a differential test checks the schema
    against the API's actual acceptance. The schema is the single description of the *shape* of a definition; rules
    it cannot express are listed and stay with the API.
-4. **The API is made exactly as strict as the schema**: duplicate member names, scalar coercion in definition
-   fields and unknown members in `scheduling` are refused with `400` (closing gaps 1 to 3 above).
+4. **The API is made exactly as strict as the schema, for definitions only**: a reader dedicated to
+   `POST /workflows` refuses duplicate member names, scalar coercion in definition fields and unknown members in
+   `scheduling` with `400` (closing gaps 1 to 3 above). The application's shared Jackson mapper, stored-row reads,
+   other operator routes and webhook ingress are untouched. A root-level `$schema` string is accepted and dropped,
+   so JSON files can name their schema for editors.
 5. **A dry run**: `POST /workflows?dryRun=true` validates exactly like a registration and reports whether it would
    create a workflow, a new version or nothing, without writing. It is how the SDK checks the rules the schema
    cannot (handlers, limits, the graph) before registering.
@@ -301,31 +309,69 @@ JSON Schema library as a runtime dependency) and is cross-checked against a full
   `yaml.schemas` mapping `*.flowyard.json`, `*.flowyard.yaml` and `*.flowyard.yml` to the schema file) and the
   `yaml-language-server` modeline (`# yaml-language-server: $schema=<path to the schema>`) for single files. The
   example YAML files carry the modeline with a relative path.
-- **No `$schema` member in definitions.** The API refuses unknown members, and adding a member that every stored
-  definition would then carry is not worth it; association by file name and modeline covers editors. The compiler
-  does not strip one either (it would alter the source).
+- **A root-level `$schema` member** (a string) is accepted by `POST /workflows`, ignored and never stored (see
+  [Strict definition parsing](#strict-definition-parsing)). It is the one association that works in VS Code and
+  JetBrains editors without per-user settings, and it is additive: a definition without it is unchanged, and two
+  definitions differing only in it register as the same version. The schema declares `$schema: {type: string}` at
+  the root only. The compiler passes it through like any member; equality of compiled definitions ignores a
+  root-level `$schema`, as the API does.
 
 ## API changes
 
 ### Strict definition parsing
 
-On `POST /workflows` (and its dry run):
+Every simple way to make parsing strict breaks something else. Enabling duplicate detection on the shared Spring
+mapper changes every endpoint, webhook ingress included (`WebhookService` parses third-party payloads with the
+shared mapper's reader). Coercion configured per target type on that mapper (`coercionConfigFor(Integer.class)`)
+applies to every `Integer` in the application (`POST /runs`'s `version`, trigger bodies, `readStored`). Copying the
+re-run pattern (a `String` body read by a private `new ObjectMapper()`) loses the `SchedulingJson` module and the
+`application.yml` settings, and a `String` body is accepted under any `Content-Type`, which would lose the `415`.
+So the change is scoped by construction:
 
-- **Duplicate member names** anywhere in the body, `input` included, are a `400` malformed body:
-  `tasks[0].maxAttempts: duplicate field`. The body is read with `STRICT_DUPLICATE_DETECTION`, as the re-run body
-  already is; `ProblemHandler.describe` maps the parser's duplicate-field error to the path form instead of "body
-  is not valid JSON (line, column)".
-- **No scalar coercion** in the definition's own fields: string fields accept only JSON strings, integer fields
-  only JSON integers (as `StrictInteger` does for `priority`), booleans and nulls only where the model has them
-  (every optional field accepts `null` as "absent", as today). `input` is untouched: any JSON value.
-- **Unknown members in `scheduling`** are refused like everywhere else (`scheduling.tenent: unknown field`).
-  `SchedulingJson` honours the context's `FAIL_ON_UNKNOWN_PROPERTIES`, so `JsonSupport.readStored`, which reads
-  stored definitions leniently, keeps reading old rows.
+- **One reader for definitions.** `DefinitionReader` holds `definitionMapper = springMapper.copy()`, so it inherits
+  the `SchedulingJson` module, `fail-on-unknown-properties` and `accept-float-as-int`, and changes only the copy:
+  - `STRICT_DUPLICATE_DETECTION` on;
+  - `MapperFeature.ALLOW_COERCION_OF_SCALARS` off;
+  - coercion from `Integer`, `Float` and `Boolean` to `Textual` set to `Fail`, and from `String` and
+    `EmptyString` to `Integer` set to `Fail` (these coercion configs belong to the copy, not to the shared mapper).
+- **The route.** `WorkflowController.register` declares `consumes = application/json` and takes the body as
+  `byte[]`, so any other media type is still refused by Spring with `415` before the body is read. The reader
+  first reads a tree (duplicates are refused by the parser here), removes a root-level `$schema` member if it is a
+  string (a non-string `$schema` is `$schema: value has the wrong JSON type`), then binds the tree with
+  `treeToValue` on the same strict mapper. A failure is rethrown as `HttpMessageNotReadableException`, so the
+  existing `ProblemHandler` produces the problem.
+- **Precise details.** `ProblemHandler.describe` gains one case: a duplicate-field `StreamReadException` is
+  rendered as `<path>: duplicate field`, the path taken from the parser's context at the error (the enclosing
+  object's path plus the member name), instead of "body is not valid JSON (line, column)". `SchedulingJson`
+  reports an unknown member through `ctxt.handleUnknownProperty`, which throws `UnrecognizedPropertyException` when
+  `FAIL_ON_UNKNOWN_PROPERTIES` is on (the definition reader) and skips the member when it is off
+  (`JsonSupport.readStored`, which reads stored rows leniently), so the detail is `scheduling.tenent: unknown
+  field`, not `scheduling: value has the wrong JSON type`.
+- **Untouched**: the shared mapper and `application.yml`, `readStored`, `POST /runs` and every other operator
+  route, and webhook payloads, which are never made strict (they come from third parties).
 
-These are behaviour changes for clients that relied on the looseness. Nothing in this repository does; the
-project is pre-release; and each case is a definition whose stored form already differed from what its author
-wrote. The first implementation step pins today's behaviour per field in a test, then flips it, so the change is
-visible in the diff.
+What the definition reader refuses, all as `400` malformed body naming the path:
+
+- **duplicate member names** anywhere in the body, `input` included (`tasks[0].maxAttempts: duplicate field`);
+- **scalar coercion** in the definition's own fields: string fields accept only JSON strings, integer fields only
+  JSON integers; `""` is no longer `null`. Explicit `null` keeps meaning "absent" for every optional member, as
+  today. `input` is untouched: any JSON value;
+- **unknown members in `scheduling`**, like everywhere else in a definition.
+
+Numbers inside `input` keep today's handling: integers bind exactly (`Integer`, `Long`, `BigInteger`), numbers
+with a fraction or exponent bind as `Double`, so `0.1000000000000000055` is stored as `0.1`, and a literal beyond
+the `double` range is stored as the *string* `"Infinity"` (Jackson writes non-finite doubles as strings by
+default). M1 does not change this: storing decimals exactly would make re-posting an old over-precise definition
+create a new version, and it touches the stored form, which this module promises to leave alone. The compiler
+refuses literals beyond the `double` range (`NUMBER_OUT_OF_RANGE`, see [Limits](#limits)), so the SDK never sends
+a number the API would turn into text. Exact decimals in `input` are recorded as a follow-up.
+
+These are behaviour changes for clients that relied on the looseness. Nothing in this repository does; the project
+is pre-release; and closing the gaps cannot invalidate a stored definition: `WorkflowService.register` stores
+`json.write(definition.normalized(...))` from the typed records, so no stored row contains a duplicate member, a
+coerced scalar or an unknown `scheduling` member, and re-posting a stored form or an export still gives
+`unchanged`. The first implementation step pins today's behaviour per case in a test (test 0), then flips it, so
+the change is visible in the diff.
 
 ### Dry run: `POST /workflows?dryRun=true`
 
@@ -601,10 +647,20 @@ Behaviour only; the screens are designed separately as an artboard before they a
 
 API (`api`, Testcontainers as usual):
 
-1. **Strict parsing.** Duplicate members at the root, in a task, in `fanOut`, in `scheduling` and inside `input`
-   are a `400` naming the path; `"key": 5`, `"maxAttempts": "3"`, `"maxAttempts": 3.0`, `"handler": true` are
-   `400`; `"maxAttempts": null` is still accepted as absent; `scheduling.tenent` is `unknown field`; a stored
-   definition with an unknown `scheduling` member (inserted with SQL) still reads.
+0. **Today's behaviour, pinned first** (written and committed before the reader changes, then updated in the
+   commit that changes it): a duplicate member at the root, in a task before and after all its components were
+   seen, in `fanOut` with all three components present followed by a repeated `maxItems`, in `scheduling` and in
+   `input`; `"key": 5`, `"handler": true`, `"key": 1.5`, `"maxAttempts": "3"`, `"maxAttempts": ""`,
+   `"maxAttempts": 3.0`; `scheduling.tenent`. Each case records status and detail (or the stored value).
+1. **Strict parsing.** Every duplicate case of test 0 is a `400` with `<path>: duplicate field`; every coercion case
+   is a `400` naming the field; `"maxAttempts": null` and `null` for every other optional member are still
+   accepted as absent; `scheduling.tenent` is `scheduling.tenent: unknown field`; a stored definition with an
+   unknown `scheduling` member (inserted with SQL) still reads; a root `"$schema": "x"` is accepted, not stored, and
+   a re-post without it is `unchanged`; `"$schema": 1` is a `400`.
+1a. **Strictness did not leak.** A webhook payload with a duplicate key is still accepted and fires as before;
+   `POST /runs` with `{"version": "2"}` behaves exactly as before this change; a trigger body with a numeric string
+   where an integer is expected behaves as before; `application/yaml` on `POST /workflows` is still `415`, now with
+   the new detail.
 2. **Dry run.** For a new name, a changed and an unchanged definition: the outcome and version, the stored form
    equal to what a registration then stores, no row written (rows of `workflow_def` before and after),
    the same `400` body as a registration for an invalid one, `dryRun=maybe` is `400`, and the token is required.
@@ -770,9 +826,10 @@ All checked automatically in CI; M1 is done when every one passes on the merge c
 
 ## Open points to check at implementation
 
-- The exact Jackson coercion behaviour per definition field today (pin it in test 1 before changing it), and how
-  to configure strict scalars for records of `common` without Jackson annotations (a mix-in module like
-  `SchedulingJson`, or per-type coercion configuration on the mapper).
+- The cases of test 0 whose outcome is inferred rather than observed (record duplicates before and after the
+  creator has all its components); test 0 records whatever today's behaviour is.
+- How to read the path of a duplicate-field error from the parser context in Jackson 2.19 (the enclosing object's
+  path plus the member name), for `describe`.
 - Jackson's default `maxNumberLength` in the version in use, for `NUMBER_TOO_LONG`.
 - Whether the `yaml` library's composer recurses on deep flow collections, and the depth at which a `RangeError`
   appears in Node 22's default stack; test 13 decides whether the walk-time check is enough or a pre-scan of
