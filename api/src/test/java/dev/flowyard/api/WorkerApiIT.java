@@ -429,6 +429,49 @@ class WorkerApiIT extends WorkerApiITBase {
                 Integer.class, client.workerId)).isLessThanOrEqualTo(2);
     }
 
+    @Test
+    void manyClaimersOfOneCredentialNeverStarveTheirHeartbeats() throws Exception {
+        String token = newCredential("crowd");
+        List<WorkerClient> claimers = new ArrayList<>();
+        for (int i = 0; i < 16; i++) {
+            WorkerClient c = new WorkerClient(workerPort.port(), token);
+            assertThat(c.register("c" + i, UUID.randomUUID(), 2).status()).isEqualTo(201);
+            claimers.add(c);
+        }
+        WorkerClient beating = new WorkerClient(workerPort.port(), token);
+        assertThat(beating.register("beat", UUID.randomUUID(), 1).status()).isEqualTo(201);
+        StringBuilder names = new StringBuilder();
+        for (int i = 0; i < 40; i++) {
+            names.append(i == 0 ? "" : ",").append("{\"key\":\"t").append(i).append("\",\"handler\":\"sleep\",")
+                    .append("\"input\":{\"millis\":1}}");
+        }
+        startRun("{\"name\":\"crowd-" + UUID.randomUUID().toString().substring(0, 6) + "\",\"tasks\":[" + names + "]}");
+        long until = System.nanoTime() + 4_000_000_000L;
+        java.util.concurrent.ConcurrentLinkedQueue<Integer> statuses = new java.util.concurrent.ConcurrentLinkedQueue<>();
+        List<Thread> threads = new ArrayList<>();
+        for (WorkerClient c : claimers) {
+            threads.add(Thread.ofVirtual().start(() -> {
+                while (System.nanoTime() < until) {
+                    Response r = c.claim(2);
+                    statuses.add(r.status());
+                    if (r.status() == 200) {
+                        r.body().path("tasks").forEach(t -> statuses.add(c.complete(t, "null").status()));
+                    }
+                }
+            }));
+        }
+        List<Integer> beats = new ArrayList<>();
+        while (System.nanoTime() < until) {
+            beats.add(beating.heartbeat(List.of()).status());
+            Thread.sleep(100);
+        }
+        for (Thread t : threads) {
+            t.join();
+        }
+        assertThat(beats).isNotEmpty().containsOnly(200);
+        assertThat(statuses).doesNotContain(503).doesNotContain(500);
+    }
+
     // ---- Fail (test 9) ----
 
     @Test

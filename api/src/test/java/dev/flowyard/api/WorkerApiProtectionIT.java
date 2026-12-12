@@ -96,6 +96,39 @@ class WorkerApiProtectionIT extends WorkerApiITBase {
         assertThat(after.status()).as("the permits are given back").isNotEqualTo(429);
     }
 
+    @Autowired
+    org.springframework.context.ApplicationContext context;
+
+    @Test
+    void fanInReadsBeyondTheBoundAreRefusedWith429() throws Exception {
+        Object controller = context.getBean(Class.forName("dev.flowyard.api.workerapi.WorkerApiController"));
+        java.lang.reflect.Field field = controller.getClass().getDeclaredField("largeFanIns");
+        field.setAccessible(true);
+        java.util.concurrent.Semaphore permits = (java.util.concurrent.Semaphore) field.get(controller);
+        WorkerClient client = registered("fanin", 1);
+        JsonNode task = Stack.task();
+        permits.acquire(2);
+        try {
+            Response refused = client.fanIn(task);
+            assertThat(refused.status()).isEqualTo(429);
+            assertThat(refused.code()).isEqualTo("RATE_LIMITED");
+        } finally {
+            permits.release(2);
+        }
+        assertThat(client.fanIn(task).status()).isEqualTo(200);
+    }
+
+    /** A made-up task: a fan-in read of it answers lease_lost once a permit is free. */
+    private static final class Stack {
+        static JsonNode task() {
+            com.fasterxml.jackson.databind.node.ObjectNode node = WorkerClient.MAPPER.createObjectNode();
+            node.put("taskId", UUID.randomUUID().toString());
+            node.put("leaseToken", UUID.randomUUID().toString());
+            node.put("attempt", 1);
+            return node;
+        }
+    }
+
     @Test
     void theTaskLogLineRateIsPerCredential() {
         WorkerClient client = registered("lines", 1);
