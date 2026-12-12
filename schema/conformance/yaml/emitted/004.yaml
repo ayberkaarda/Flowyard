@@ -1,0 +1,30 @@
+k0: ".inf"
+".inf":
+  - ".inf"
+k2: "-.Inf"
+"-.Inf":
+  - "-.Inf"
+k4: ".nan"
+".nan":
+  - ".nan"
+k6: "<<"
+"<<":
+  - "<<"
+k8: "="
+"=":
+  - "="
+k10: "{runId}"
+"{runId}":
+  - "{runId}"
+k12: "{runId}:{taskKey}"
+"{runId}:{taskKey}":
+  - "{runId}:{taskKey}"
+k14: "${item.millis}"
+"${item.millis}":
+  - "${item.millis}"
+k16: "$${x}"
+"$${x}":
+  - "$${x}"
+k18: "[a]"
+"[a]":
+  - "[a]"
