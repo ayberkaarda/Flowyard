@@ -21,3 +21,13 @@ scrape_configs:
         type: A
         port: 9465
         refresh_interval: 10s
+
+  # The Go worker of the polyglot profile (ADR 0012): /metrics on 9466. Without the profile the name does not resolve
+  # and the job has no targets.
+  - job_name: flowyard-worker-go
+    metrics_path: /metrics
+    dns_sd_configs:
+      - names: [worker-go]
+        type: A
+        port: 9466
+        refresh_interval: 10s
