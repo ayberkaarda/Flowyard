@@ -40,6 +40,7 @@ import org.springframework.dao.TransientDataAccessException;
  */
 public final class OutcomeRecorder {
 
+    // TaskRunner's logger on purpose: the outcome messages keep the logger name they had before the extraction.
     private static final Logger log = LoggerFactory.getLogger(TaskRunner.class);
 
     /**

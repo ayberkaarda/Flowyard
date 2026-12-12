@@ -24,6 +24,7 @@ import org.slf4j.LoggerFactory;
  */
 public final class ClaimStrategy {
 
+    // ClaimLoop's logger on purpose: the claim messages keep the logger name they had before the extraction.
     private static final Logger log = LoggerFactory.getLogger(ClaimLoop.class);
 
     /** Receives one sample per claim statement, in the order they ran. */
