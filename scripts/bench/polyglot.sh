@@ -48,8 +48,13 @@ trap 'dc down -v --remove-orphans >/dev/null 2>&1 || true' EXIT
 post() { curl -fsS -X POST -H "Authorization: Bearer $FLOWYARD_API_TOKEN" -H 'Content-Type: application/json' \
   --data-binary @- "$API$1"; }
 run_of() { # name tasks-json; prints the run id
+  local resp id
   printf '{"name":"%s","tasks":[%s]}' "$1" "$2" | post /workflows >/dev/null
-  printf '{}' | post "/workflows/$1/runs" | grep -o '"id" *: *"[0-9a-f-]*"' | head -1 | sed 's/.*"\([0-9a-f-]*\)"$/\1/'
+  resp="$(printf '{}' | post "/workflows/$1/runs")"
+  # sed reads its whole input: under pipefail a "| head -1" ends the script when the response lists many task ids.
+  id="$(printf '%s' "$resp" | grep -o '"id" *: *"[0-9a-f-]*"' | sed -n '1s/.*"\([0-9a-f-]*\)"$/\1/p')"
+  [ -n "$id" ] || { echo "could not read the run id of $1" >&2; exit 1; }
+  printf '%s' "$id"
 }
 wait_run() {
   local id="$1" state=""
