@@ -194,6 +194,26 @@ class DefinitionParsingIT extends PostgresIT {
     }
 
     @Test
+    void contentAfterTheDefinitionIsRefused() {
+        ResponseEntity<String> garbage = register(withTask(TASK) + " garbage");
+        assertThat(garbage.getStatusCode().value()).isEqualTo(400);
+        assertThat(json(garbage).path("detail").asText()).startsWith("body is not valid JSON (line 1, column ");
+        assertProblem(register(withTask(TASK) + " {\"name\": \"x\"}"), 400, "unexpected content after the definition");
+    }
+
+    @Test
+    void aDeclaredCharsetIsHonoured() {
+        String name = uniqueName("parse");
+        HttpHeaders headers = new HttpHeaders();
+        headers.setContentType(MediaType.parseMediaType("application/json;charset=ISO-8859-1"));
+        byte[] latin1 = ("{\"name\": \"" + name + "\", \"tasks\": [{\"key\": \"a\", \"handler\": \"echo\", "
+                + "\"input\": \"caf\u00e9\"}]}").getBytes(java.nio.charset.StandardCharsets.ISO_8859_1);
+        ResponseEntity<String> response = http.postForEntity("/workflows", new HttpEntity<>(latin1, headers),
+                String.class);
+        assertThat(stored(response).path("tasks").get(0).path("input").asText()).isEqualTo("caf\u00e9");
+    }
+
+    @Test
     void malformedBodiesKeepTheirDetails() {
         assertProblem(register("{\"name\": "), 400, "body is not valid JSON (line 1, column 10)");
         assertProblem(register(withTask("{\"key\": \"a\", \"handler\": \"echo\", \"depends_on\": []}")), 400,

@@ -4,10 +4,12 @@ import com.fasterxml.jackson.core.JsonParser;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.core.JsonStreamContext;
 import com.fasterxml.jackson.core.exc.StreamReadException;
+import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.cfg.CoercionAction;
 import com.fasterxml.jackson.databind.cfg.CoercionInputShape;
+import com.fasterxml.jackson.databind.exc.MismatchedInputException;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.fasterxml.jackson.databind.type.LogicalType;
 import dev.flowyard.api.web.MalformedBodyException;
@@ -19,8 +21,9 @@ import java.util.regex.Pattern;
 import org.springframework.stereotype.Component;
 
 /**
- * Reads the body of {@code POST /workflows} strictly (ADR 0011): duplicate member names and scalar coercion in the
- * definition's own fields are refused, and a root-level {@code $schema} string is accepted and dropped.
+ * Reads the body of {@code POST /workflows} strictly (ADR 0011): duplicate member names, scalar coercion in the
+ * definition's own fields and content after the definition are refused, and a root-level {@code $schema} string is
+ * accepted and dropped.
  *
  * <p>It works on a copy of the application's mapper, so it keeps the registered modules ({@code SchedulingJson}) and
  * the {@code spring.jackson} settings; the strict settings belong to the copy only. Other routes, stored rows and
@@ -58,7 +61,11 @@ public class DefinitionReader {
     public WorkflowDefinition read(byte[] body) {
         JsonNode tree;
         try {
-            tree = mapper.readTree(body);
+            tree = mapper.reader().with(DeserializationFeature.FAIL_ON_TRAILING_TOKENS).readTree(body);
+        } catch (MismatchedInputException e) {
+            throw new MalformedBodyException(e.getOriginalMessage() != null
+                    && e.getOriginalMessage().startsWith("Trailing token")
+                    ? "unexpected content after the definition" : ProblemHandler.describe(e), e);
         } catch (StreamReadException e) {
             throw new MalformedBodyException(describeRead(e), e);
         } catch (IOException e) {

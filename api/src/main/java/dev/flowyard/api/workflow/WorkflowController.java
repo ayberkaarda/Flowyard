@@ -10,6 +10,7 @@ import java.net.URI;
 import java.time.OffsetDateTime;
 import java.util.List;
 import java.util.UUID;
+import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
@@ -17,6 +18,7 @@ import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
+import org.springframework.web.bind.annotation.RequestHeader;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
@@ -56,8 +58,11 @@ class WorkflowController {
      */
     @PostMapping(consumes = {MediaType.APPLICATION_JSON_VALUE, "application/*+json"})
     ResponseEntity<?> register(@RequestParam(name = "dryRun", required = false) String dryRun,
-            @RequestBody byte[] body) {
-        if (dryRun(dryRun)) {
+            @RequestHeader(name = HttpHeaders.CONTENT_TYPE, required = false) String contentType,
+            @RequestBody byte[] raw) {
+        boolean dry = dryRun(dryRun);
+        byte[] body = utf8(raw, contentType);
+        if (dry) {
             WorkflowService.DryRun result = service.dryRun(reader.read(body));
             return ResponseEntity.ok(new DryRunResponse(result.name(), result.outcome().json(), result.version(),
                     json.tree(result.definition())));
@@ -76,6 +81,26 @@ class WorkflowController {
      * (empty, {@code 1}, {@code yes}, a repeated parameter, which arrives joined by a comma) is a 400, so a malformed
      * dry run never writes.
      */
+    /**
+     * The body as UTF-8: a declared charset other than UTF-8 (as the JSON converter honoured before ADR 0011) is
+     * decoded first; without one, the reader detects the encoding as JSON allows.
+     */
+    static byte[] utf8(byte[] body, String contentType) {
+        if (contentType == null) {
+            return body;
+        }
+        java.nio.charset.Charset charset;
+        try {
+            charset = MediaType.parseMediaType(contentType).getCharset();
+        } catch (RuntimeException e) {
+            return body;
+        }
+        if (charset == null || charset.equals(java.nio.charset.StandardCharsets.UTF_8)) {
+            return body;
+        }
+        return new String(body, charset).getBytes(java.nio.charset.StandardCharsets.UTF_8);
+    }
+
     static boolean dryRun(String value) {
         if (value == null || value.equals("false")) {
             return false;
