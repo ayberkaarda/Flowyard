@@ -21,7 +21,7 @@ public class TriggerRepository {
             byte[] secretKeyId, String secretHint, int secretRevision, OffsetDateTime secretRotatedAt,
             byte[] previousSecretEnc, byte[] previousSecretKeyId, OffsetDateTime previousSecretUntil,
             String bodyParam, String mappings, Integer rateLimitPerMinute, OffsetDateTime createdAt,
-            OffsetDateTime updatedAt) {
+            OffsetDateTime updatedAt, String tenant, Integer priority) {
 
         public boolean isCron() {
             return "CRON".equals(kind);
@@ -48,7 +48,7 @@ public class TriggerRepository {
             cron_expression, timezone, missed_run_policy, catch_up_limit, next_fire_at, secret_enc, secret_key_id,
             secret_hint, secret_revision, secret_rotated_at, previous_secret_enc, previous_secret_key_id,
             previous_secret_until, body_param, mappings::text AS mappings, rate_limit_per_minute, created_at,
-            updated_at""";
+            updated_at, tenant, priority""";
 
     static final String FIRING_COLUMNS = """
             id, trigger_id, source, scheduled_for, outcome, reason, missed_count, missed_count_capped, run_id,

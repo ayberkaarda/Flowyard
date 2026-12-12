@@ -56,7 +56,7 @@ class TriggerApiIT extends PostgresIT {
         String id = trigger.path("id").asText();
         assertThat(created.getHeaders().getLocation()).hasToString("/triggers/" + id);
         assertThat(fields(trigger)).containsExactly("id", "name", "kind", "enabled", "description", "workflow",
-                "params", "cron", "webhook", "lastFiring", "createdAt", "updatedAt");
+                "params", "tenant", "priority", "cron", "webhook", "lastFiring", "createdAt", "updatedAt");
         assertThat(fields(trigger.path("cron"))).containsExactly("expression", "normalized", "timezone",
                 "missedRunPolicy", "catchUpLimit", "nextFireAt");
         assertThat(trigger.path("cron").path("expression").asText()).isEqualTo("0 2 * * *");

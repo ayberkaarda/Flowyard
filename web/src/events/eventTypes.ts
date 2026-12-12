@@ -124,6 +124,17 @@ export interface TriggerChanged {
   ts: string;
 }
 
+export type TenantChange = 'created' | 'updated' | 'deleted';
+
+/** A tenant's weight was set or removed (ADR 0010). On delete `weight` is the one that now applies, 1. */
+export interface TenantChanged {
+  type: 'tenant.changed';
+  tenant: string;
+  weight: number;
+  change: TenantChange;
+  ts: string;
+}
+
 const TRIGGER_CHANGES: readonly string[] = ['created', 'updated', 'paused', 'resumed', 'deleted', 'secret_rotated'];
 
 export type FlowEvent =
@@ -136,7 +147,8 @@ export type FlowEvent =
   | ChaosInjected
   | LeaderChanged
   | TriggerFired
-  | TriggerChanged;
+  | TriggerChanged
+  | TenantChanged;
 
 export const EVENT_NAMES = [
   'task.state_changed',
@@ -150,6 +162,7 @@ export const EVENT_NAMES = [
   'leader.changed',
   'trigger.fired',
   'trigger.changed',
+  'tenant.changed',
 ] as const;
 
 export function isChaosKind(value: unknown): value is ChaosKind {
@@ -200,6 +213,14 @@ export function parseEvent(name: string, data: string): FlowEvent | null {
       nextFireAt: sn(o.nextFireAt),
       ts: s(o.ts),
     };
+  }
+  if (name === 'tenant.changed') {
+    const tenant = s(o.tenant);
+    const change = o.change;
+    const weight = o.weight;
+    if (!tenant || (change !== 'created' && change !== 'updated' && change !== 'deleted')) return null;
+    if (typeof weight !== 'number' || !Number.isInteger(weight) || weight < 1) return null;
+    return { type: name, tenant, weight, change, ts: s(o.ts) };
   }
   const runId = s(o.runId);
   if (!runId) return null;

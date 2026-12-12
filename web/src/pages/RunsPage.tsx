@@ -1,6 +1,7 @@
 import { useMemo, useState } from 'react';
-import { Link, useNavigate } from 'react-router';
+import { Link, useNavigate, useSearchParams } from 'react-router';
 import { RUNS_PAGE_SIZE, useRuns, useWorkflows } from '../api/queries';
+import { useSchedulingOverview, useTenantWeights } from '../api/scheduling';
 import type { RunSummary } from '../api/types';
 import { ErrorCard } from '../components/ErrorCard';
 import { Icon } from '../components/icons';
@@ -9,6 +10,10 @@ import { Skeleton, Stat, StateChip } from '../components/ui';
 import { clock, duration, plural, shortId } from '../domain/format';
 import { ENGINE_STATE_ORDER, displayStateOf, isTerminalRunState, runStateMeta, type TaskState } from '../domain/taskState';
 import { useNow } from '../hooks/useNow';
+import type { Palette } from '../features/scheduling/palette';
+import { PriorityBadge, TenantLink } from '../features/scheduling/TenantBadge';
+import { useTenantPalette } from '../features/scheduling/useTenantPalette';
+import { DEFAULT_PRIORITY } from '../features/scheduling/view';
 
 const FILTERS = [
   { id: 'ALL', label: 'All' },
@@ -46,7 +51,7 @@ function taskNote(run: RunSummary): string | null {
   return null;
 }
 
-function RunRow({ run, now }: { run: RunSummary; now: number }) {
+function RunRow({ run, now, palette }: { run: RunSummary; now: number; palette: Palette }) {
   const navigate = useNavigate();
   const meta = runStateMeta(run.state);
   const total = Object.values(run.taskCounts).reduce((a, b) => a + b, 0);
@@ -70,6 +75,10 @@ function RunRow({ run, now }: { run: RunSummary; now: number }) {
             Run {shortId(run.id)} · v{run.workflowVersion}
           </span>
         </div>
+      </td>
+      <td>{run.tenant ? <TenantLink tenant={run.tenant} palette={palette} /> : <span className="faint">—</span>}</td>
+      <td>
+        <PriorityBadge priority={run.priority ?? DEFAULT_PRIORITY} bare />
       </td>
       <td>
         <StateChip state={meta.display} label={meta.label} />
@@ -112,13 +121,42 @@ function LoadingRows() {
   );
 }
 
+/** Tenants to filter by: those with work now, those with a weight, and the one filtered on. */
+function useTenantChoices(current: string | null): string[] {
+  const overview = useSchedulingOverview();
+  const weights = useTenantWeights();
+  return useMemo(() => {
+    const all = new Set<string>();
+    for (const t of overview.data?.tenants ?? []) all.add(t.tenant);
+    for (const w of weights.data ?? []) all.add(w.tenant);
+    if (current) all.add(current);
+    return [...all].sort((a, b) => a.localeCompare(b));
+  }, [overview.data, weights.data, current]);
+}
+
 export function RunsPage() {
+  const [params, setParams] = useSearchParams();
+  const tenant = params.get('tenant') || null;
   const [workflow, setWorkflow] = useState<string | null>(null);
   const [filter, setFilter] = useState<Filter>('ALL');
   const [page, setPage] = useState(0);
   const [starting, setStarting] = useState(false);
-  const runs = useRuns(workflow, page);
+  const runs = useRuns(workflow, page, tenant);
   const workflows = useWorkflows();
+  const tenants = useTenantChoices(tenant);
+  const palette = useTenantPalette();
+  const setTenant = (next: string | null) => {
+    setParams(
+      (prev) => {
+        const out = new URLSearchParams(prev);
+        if (next) out.set('tenant', next);
+        else out.delete('tenant');
+        return out;
+      },
+      { replace: true },
+    );
+    setPage(0);
+  };
   const items = useMemo(() => runs.data?.items ?? [], [runs.data]);
   const anyRunning = items.some((r) => !isTerminalRunState(r.state));
   const now = useNow(1000, anyRunning);
@@ -130,14 +168,18 @@ export function RunsPage() {
   }, [items]);
   const visible = filter === 'ALL' ? items : items.filter((r) => r.state === filter);
   const total = runs.data?.total ?? 0;
-  const empty = runs.isSuccess && total === 0 && !workflow;
+  const empty = runs.isSuccess && total === 0 && !workflow && !tenant;
 
   return (
     <>
       <div className="phead">
         <div className="phead__title">
           <h1 className="disp h-l">Runs</h1>
-          <p>{runs.isSuccess ? `Latest ${plural(items.length, 'run')}${workflow ? ` of ${workflow}` : ''} · updates live` : 'Every run, newest first · updates live'}</p>
+          <p>
+            {runs.isSuccess
+              ? `Latest ${plural(items.length, 'run')}${workflow ? ` of ${workflow}` : ''}${tenant ? ` in tenant ${tenant}` : ''} · updates live`
+              : 'Every run, newest first · updates live'}
+          </p>
         </div>
         <div className="stats">
           <Stat value={byState.RUNNING ?? 0} label="running now" accent testId="stat-running" />
@@ -222,6 +264,34 @@ export function RunsPage() {
                 ))}
               </select>
             </label>
+            <label className="select">
+              Tenant
+              <select
+                value={tenant ?? ''}
+                onChange={(e) => {
+                  setTenant(e.target.value || null);
+                }}
+              >
+                <option value="">All tenants</option>
+                {tenants.map((t) => (
+                  <option key={t} value={t}>
+                    {t}
+                  </option>
+                ))}
+              </select>
+            </label>
+            {(tenant ?? workflow) && (
+              <button
+                type="button"
+                className="btn ghost"
+                onClick={() => {
+                  setTenant(null);
+                  setWorkflow(null);
+                }}
+              >
+                Clear
+              </button>
+            )}
           </div>
           {runs.isPending ? (
             <LoadingRows />
@@ -231,6 +301,8 @@ export function RunsPage() {
                 <thead>
                   <tr>
                     <th scope="col">Workflow</th>
+                    <th scope="col">Tenant</th>
+                    <th scope="col">Priority</th>
                     <th scope="col">State</th>
                     <th scope="col">Tasks</th>
                     <th scope="col" className="num">
@@ -246,11 +318,11 @@ export function RunsPage() {
                 </thead>
                 <tbody>
                   {visible.map((run) => (
-                    <RunRow key={run.id} run={run} now={now} />
+                    <RunRow key={run.id} run={run} now={now} palette={palette} />
                   ))}
                   {visible.length === 0 && (
                     <tr>
-                      <td colSpan={6} className="faint" style={{ cursor: 'default' }}>
+                      <td colSpan={8} className="faint" style={{ cursor: 'default' }}>
                         No {filter.toLowerCase()} runs on this page.
                       </td>
                     </tr>
@@ -263,7 +335,9 @@ export function RunsPage() {
             <div className="card-foot">
               <span>
                 {total === 0
-                  ? 'No runs for this workflow yet.'
+                  ? tenant
+                    ? `No runs in tenant ${tenant}${workflow ? ` for ${workflow}` : ''} yet.`
+                    : 'No runs for this workflow yet.'
                   : `Showing ${page * RUNS_PAGE_SIZE + 1}–${page * RUNS_PAGE_SIZE + items.length} of ${total}`}
               </span>
               <div className="actions">

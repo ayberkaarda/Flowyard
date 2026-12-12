@@ -86,6 +86,13 @@ flowyard:
     reaper-batch-size: ${FLOWYARD_SCHEDULER_REAPER_BATCH_SIZE:100}
     reaper-max-batches: ${FLOWYARD_SCHEDULER_REAPER_MAX_BATCHES:10}
 
+  # Fair scheduling (ADR 0010): the leader-only sampler behind GET /scheduling and the per-tenant gauges.
+  scheduling:
+    sample-interval: ${FLOWYARD_SCHEDULING_SAMPLE_INTERVAL:5s}
+    sample-retention: ${FLOWYARD_SCHEDULING_SAMPLE_RETENTION:1h}
+    ready-count-cap: ${FLOWYARD_SCHEDULING_READY_COUNT_CAP:10000}
+    metrics-max-tenants: ${FLOWYARD_SCHEDULING_METRICS_MAX_TENANTS:20}
+
   # Live event stream (GET /events): event outbox (triggers) -> snapshot-cursor reader -> in-memory fan-out ->
   # server-sent events (ADR 0005).
   events:

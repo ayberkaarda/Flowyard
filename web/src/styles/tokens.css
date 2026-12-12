@@ -79,6 +79,13 @@
   --fy-st-cancelled: #3F4651;
   --fy-st-cancelled-soft: #E8EAEE;
   --fy-st-cancelled-ink: #3F4651;
+  /* Tenants (fair scheduling): the five busiest get a colour, every other tenant is grey. */
+  --fy-t1: #3D5BD9;
+  --fy-t2: #E8742F;
+  --fy-t3: #0E9C8A;
+  --fy-t4: #7B5BD6;
+  --fy-t5: #C2338A;
+  --fy-t-idle: #CDD2DA;
 }
 
 [data-theme='dark'] {
@@ -124,6 +131,12 @@
   --fy-st-cancelled: #9AA1AD;
   --fy-st-cancelled-soft: #262A31;
   --fy-st-cancelled-ink: #9AA1AD;
+  --fy-t1: #5F7FEE;
+  --fy-t2: #E5762F;
+  --fy-t3: #23B09C;
+  --fy-t4: #9C84EE;
+  --fy-t5: #E0559A;
+  --fy-t-idle: #3A404B;
 }
 
 @media (prefers-reduced-motion: reduce) {

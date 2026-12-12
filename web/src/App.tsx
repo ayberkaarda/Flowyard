@@ -7,6 +7,7 @@ import { InternalsPage } from './pages/InternalsPage';
 import { NotFoundPage } from './pages/NotFoundPage';
 import { RegisterWorkflowPage } from './pages/RegisterWorkflowPage';
 import { RunsPage } from './pages/RunsPage';
+import { SchedulingPage } from './pages/SchedulingPage';
 import { SignInPage } from './pages/SignInPage';
 import { TriggerDetailPage } from './pages/TriggerDetailPage';
 import { TriggerFormPage } from './pages/TriggerFormPage';
@@ -44,6 +45,7 @@ export function App() {
         <Route path="triggers/new" element={<TriggerFormPage />} />
         <Route path="triggers/:triggerId" element={<TriggerDetailPage />} />
         <Route path="triggers/:triggerId/edit" element={<TriggerFormPage />} />
+        <Route path="scheduling" element={<SchedulingPage />} />
         <Route path="dead-letters" element={<DeadLettersPage />} />
         <Route path="internals" element={<InternalsPage />} />
         <Route path="*" element={<NotFoundPage />} />

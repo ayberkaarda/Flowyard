@@ -203,6 +203,17 @@ class AttemptAccountingIT extends ExecutionIT {
             }
 
             @Override
+            public FairClaim claimFair(String workerId, int limit, Duration l, int slack, int maxTenants,
+                    String startKey) {
+                long before = System.nanoTime();
+                FairClaim claimed = super.claimFair(workerId, limit, l, slack, maxTenants, startKey);
+                if (!claimed.tasks().isEmpty() && claimedAt[0] == 0) {
+                    claimedAt[0] = before;
+                }
+                return claimed;
+            }
+
+            @Override
             public boolean log(ClaimedTask task, String level, String message) {
                 // The database stalls: every write and renewal hangs far longer than the lease.
                 await();

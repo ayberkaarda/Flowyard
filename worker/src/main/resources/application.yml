@@ -37,6 +37,14 @@ flowyard:
     lease-duration: ${FLOWYARD_WORKER_LEASE_DURATION:30s}
     heartbeat-interval: ${FLOWYARD_WORKER_HEARTBEAT_INTERVAL:10s}
     shutdown-grace: ${FLOWYARD_WORKER_SHUTDOWN_GRACE:20s}
+    # Claim policy (ADR 0010): fair (weighted fair share of slots between tenants) or fifo (oldest first, the way
+    # back). Slack: fair candidates and tail rows beyond the limit; max-tenants: tenants one fair claim walks.
+    claim-policy: ${FLOWYARD_WORKER_CLAIM_POLICY:fair}
+    claim-slack: ${FLOWYARD_WORKER_CLAIM_SLACK:16}
+    claim-max-tenants: ${FLOWYARD_WORKER_CLAIM_MAX_TENANTS:32}
+    # After a fair claim that saw one open lane (one tenant, one priority) the plain statement takes the same rows;
+    # it is used until the next fair claim this long after, which is how late a newly arrived tenant can be seen.
+    claim-recheck: ${FLOWYARD_WORKER_CLAIM_RECHECK:100ms}
     # http.call reaches public addresses only. Comma-separated host names (matched exactly) and CIDR ranges that
     # may be called although they are loopback, private, link-local or otherwise internal. Empty by default.
     http:

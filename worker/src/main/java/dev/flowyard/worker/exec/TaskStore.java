@@ -55,15 +55,98 @@ public class TaskStore {
         this(jdbc, tx, new AttemptFailures(jdbc, new Random()));
     }
 
-    /** Claims up to {@code limit} READY tasks for {@code workerId} with a lease of {@code lease}. */
+    /**
+     * Claims up to {@code limit} READY tasks for {@code workerId} with a lease of {@code lease}, oldest first
+     * ({@link ExecutionSql#CLAIM}: the {@code fifo} policy, and the fair policy's backstop).
+     */
     public List<ClaimedTask> claim(String workerId, int limit, Duration lease) {
         return jdbc.sql(ExecutionSql.CLAIM)
                 .param("workerId", workerId)
                 .param("leaseMillis", lease.toMillis())
                 .param("limit", limit)
-                .query(ClaimedTask.class)
+                .query(CLAIMED)
                 .list();
     }
+
+    /**
+     * Claims up to {@code limit} READY tasks of one lane, oldest first ({@link ExecutionSql#CLAIM_LANE}): used while
+     * that lane is the only open one, where it takes the fair claim's rows.
+     */
+    public List<ClaimedTask> claimLane(String workerId, int limit, Duration lease, String tenant, int priority) {
+        return jdbc.sql(ExecutionSql.CLAIM_LANE_CALL)
+                .param("workerId", workerId)
+                .param("leaseMillis", lease.toMillis())
+                .param("limit", limit)
+                .param("tenant", tenant)
+                .param("priority", priority)
+                .query(CLAIMED)
+                .list();
+    }
+
+    /**
+     * What one fair claim returned: the claimed tasks and the statistics of its walk ({@link ExecutionSql#CLAIM_FAIR}).
+     * {@code openLanes}: walked lanes with an available row; {@code walkCapped}: more tenants exist beyond the walk;
+     * {@code tailFull}: more available rows may exist beyond the ranked ones (so a backstop can find some);
+     * {@code walkEnd}: the last tenant walked (null when nothing is READY).
+     */
+    public record FairClaim(List<ClaimedTask> tasks, int openLanes, boolean walkCapped, boolean tailFull,
+            String walkEnd) {
+
+        /** A claim of these tasks with statistics that change nothing in the loop (tests). */
+        public static FairClaim of(List<ClaimedTask> tasks) {
+            return new FairClaim(tasks, 2, false, false, null);
+        }
+    }
+
+    /**
+     * Claims up to {@code limit} READY tasks by weighted fair share between tenants ({@link ExecutionSql#CLAIM_FAIR},
+     * ADR 0010). {@code slack}: fair candidates beyond the limit and rows of the first-in, first-out tail beyond it;
+     * {@code maxTenants}: tenants walked; {@code startKey}: the tenant to start the walk at (empty for the first).
+     */
+    public FairClaim claimFair(String workerId, int limit, Duration lease, int slack, int maxTenants,
+            String startKey) {
+        List<ClaimedTask> tasks = new java.util.ArrayList<>();
+        Object[] stats = new Object[4];
+        // One call of the function that holds the statement with a generic plan (V16): with the default plan cache
+        // mode PostgreSQL kept choosing a custom plan for every execution, and planning the walk cost more than
+        // running it.
+        claimFairStatement(workerId, limit, lease, slack, maxTenants, startKey, tasks, stats);
+        return new FairClaim(tasks, stats[0] == null ? 0 : ((Number) stats[0]).intValue(),
+                Boolean.TRUE.equals(stats[1]), Boolean.TRUE.equals(stats[2]), (String) stats[3]);
+    }
+
+    private void claimFairStatement(String workerId, int limit, Duration lease, int slack, int maxTenants,
+            String startKey, List<ClaimedTask> tasks, Object[] stats) {
+        jdbc.sql(ExecutionSql.CLAIM_FAIR_CALL)
+                .param("workerId", workerId)
+                .param("leaseMillis", lease.toMillis())
+                .param("limit", limit)
+                .param("slack", slack)
+                .param("maxTenants", maxTenants)
+                .param("startKey", startKey == null ? "" : startKey)
+                .query((org.springframework.jdbc.core.RowCallbackHandler) rs -> {
+                    stats[0] = rs.getLong("open_lanes");
+                    stats[1] = rs.getBoolean("walk_capped");
+                    stats[2] = rs.getBoolean("tail_full");
+                    stats[3] = rs.getString("walk_end");
+                    if (rs.getObject("id") != null) {
+                        tasks.add(CLAIMED.mapRow(rs, tasks.size()));
+                    }
+                });
+    }
+
+    /** Rows of both claims; the scheduling columns only exist in the fair claim's result. */
+    private static final org.springframework.jdbc.core.RowMapper<ClaimedTask> CLAIMED = (rs, row) -> {
+        boolean fair = rs.getMetaData().getColumnCount() > 16;
+        Integer priority = fair ? rs.getInt("priority") : null;
+        return new ClaimedTask(rs.getObject("id", UUID.class), rs.getObject("run_id", UUID.class),
+                rs.getString("task_key"), rs.getString("handler"), rs.getInt("attempt"), rs.getInt("max_attempts"),
+                rs.getObject("lease_token", UUID.class), rs.getString("idempotency_key"), rs.getString("input"),
+                rs.getString("params"), rs.getLong("timeout_millis"), rs.getInt("releases"),
+                rs.getLong("queue_wait_millis"), rs.getString("trace_parent"), rs.getString("fan_out"),
+                rs.getString("fan_in"), fair ? rs.getString("tenant") : null, priority,
+                fair && rs.getBoolean("from_tail"));
+    };
 
     /** Extends the lease to {@code now() + lease}; {@code false} when the lease was lost. */
     public boolean heartbeat(ClaimedTask task, Duration lease) {

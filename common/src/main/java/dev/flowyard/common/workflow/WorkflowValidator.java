@@ -59,6 +59,7 @@ public final class WorkflowValidator {
             return violations;
         }
         checkName(definition.name(), "name", "workflow name", violations);
+        checkScheduling(definition.scheduling(), violations);
 
         List<TaskDefinition> tasks = definition.tasks();
         if (tasks == null || tasks.isEmpty()) {
@@ -285,6 +286,23 @@ public final class WorkflowValidator {
                     + "' takes its items from fan-out '" + from + "'; a fan-out source must be an ordinary task"));
         } else if (parents != null) {
             parents.get(task.key()).add(from);
+        }
+    }
+
+    /** The optional {@code scheduling} block (ADR 0010): a tenant key and a priority of 0 to 9. */
+    private static void checkScheduling(Scheduling scheduling, List<Violation> violations) {
+        if (scheduling == null) {
+            return;
+        }
+        if (scheduling.tenant() != null && !Scheduling.validTenant(scheduling.tenant())) {
+            violations.add(new Violation(Code.INVALID_FIELD, "scheduling.tenant", "tenant '"
+                    + (scheduling.tenant().length() > 100 ? scheduling.tenant().substring(0, 100) + "..."
+                            : scheduling.tenant())
+                    + "' must match " + NAME_PATTERN.pattern()));
+        }
+        if (scheduling.priority() != null && !Scheduling.validPriority(scheduling.priority())) {
+            violations.add(new Violation(Code.INVALID_FIELD, "scheduling.priority",
+                    "priority must be between " + Scheduling.MIN_PRIORITY + " and " + Scheduling.MAX_PRIORITY));
         }
     }
 

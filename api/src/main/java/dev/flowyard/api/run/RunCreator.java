@@ -18,6 +18,7 @@ import dev.flowyard.common.workflow.FanInSpec;
 import dev.flowyard.common.workflow.FanOut;
 import dev.flowyard.common.workflow.FanOutSpec;
 import dev.flowyard.common.workflow.IdempotencyKeys;
+import dev.flowyard.common.workflow.Scheduling;
 import dev.flowyard.common.workflow.TaskDefinition;
 import dev.flowyard.common.workflow.WorkflowDefinition;
 import dev.flowyard.common.workflow.WorkflowValidator;
@@ -114,6 +115,15 @@ public class RunCreator {
      * definition whose worst-case size no longer fits the current limits is refused.
      */
     public UUID create(String workflowName, Integer version, JsonNode params, Origin origin) {
+        return create(workflowName, version, params, origin, null);
+    }
+
+    /**
+     * As {@link #create(String, Integer, JsonNode, Origin)}, with the tenant and priority of {@code override} (the
+     * start request or the trigger; either field null to fall back) over the definition's {@code scheduling} block,
+     * then the workflow name and priority 5 (ADR 0010, decision 9). Run and task rows carry the resolved values.
+     */
+    public UUID create(String workflowName, Integer version, JsonNode params, Origin origin, Scheduling override) {
         if (params != null && !params.isNull() && !params.isObject()) {
             throw new BadRequestException("params must be a JSON object");
         }
@@ -129,13 +139,25 @@ public class RunCreator {
         WorkflowDefinition definition = clampFanOuts(json.readStored(stored.definition(), WorkflowDefinition.class)
                 .normalized(limits.maxFanOutItems()));
 
+        Scheduling scheduling = Scheduling.resolve(stored.name(), override, definition.scheduling());
+        if (!Scheduling.validTenant(scheduling.tenant())) {
+            throw new BadRequestException("tenant '" + scheduling.tenant() + "' must match "
+                    + Scheduling.TENANT_PATTERN.pattern());
+        }
+        if (!Scheduling.validPriority(scheduling.priority())) {
+            throw new BadRequestException("priority must be between " + Scheduling.MIN_PRIORITY + " and "
+                    + Scheduling.MAX_PRIORITY);
+        }
+
         UUID runId = UUID.randomUUID();
         history.begin();
         runs.insertRun(runId, stored.id(), RunState.RUNNING.name(),
-                params == null || params.isNull() ? "{}" : json.write(params));
+                params == null || params.isNull() ? "{}" : json.write(params), scheduling.tenant(),
+                scheduling.priority());
         Expansion expansion = expand(definition, runId, stored.name());
         // Workers continue the trace of this request: their task spans are children of the current span.
-        runs.insertTasks(runId, expansion.tasks(), Tracing.currentTraceParent());
+        runs.insertTasks(runId, expansion.tasks(), Tracing.currentTraceParent(), scheduling.tenant(),
+                scheduling.priority());
         runs.insertEdges(runId, expansion.edges());
         history.record(runId, expansion.tasks().stream().map(NewTask::key).toList(), json.write(origin.toJson()));
         return runId;
@@ -198,7 +220,7 @@ public class RunCreator {
         if (definition.tasks().stream().noneMatch(TaskDefinition::hasFanOut)) {
             return definition;
         }
-        return new WorkflowDefinition(definition.name(), clamp(definition.tasks()));
+        return new WorkflowDefinition(definition.name(), clamp(definition.tasks()), definition.scheduling());
     }
 
     private List<TaskDefinition> clamp(List<TaskDefinition> tasks) {
@@ -231,7 +253,7 @@ public class RunCreator {
             throw new BadRequestException("a run of workflow '" + definition.name() + "' can have up to "
                     + bounds.edges() + " dependencies; the limit (max-edges) is " + limits.maxEdges());
         }
-        return new WorkflowDefinition(definition.name(), clamped);
+        return new WorkflowDefinition(definition.name(), clamped, definition.scheduling());
     }
 
 }

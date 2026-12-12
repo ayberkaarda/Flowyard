@@ -96,29 +96,38 @@ public class RerunService {
                     FROM task_edge e WHERE e.run_id = r.id) AS edges
             FROM run r JOIN workflow_def d ON d.id = r.workflow_def_id WHERE r.id = :runId""";
 
+    /**
+     * The request hash. {@code tenant} and {@code priority} (ADR 0010) are part of the hashed object only when the
+     * request sets them, so a key stored before they existed still matches a retry of the same body.
+     */
     static final String HASH = """
-            SELECT sha256(convert_to(jsonb_build_object('fromTask', CAST(:fromTask AS text),
-                                                        'params', CAST(:params AS jsonb))::text, 'UTF8'))""";
+            SELECT sha256(convert_to((jsonb_build_object('fromTask', CAST(:fromTask AS text),
+                                                         'params', CAST(:params AS jsonb))
+                                      || jsonb_strip_nulls(jsonb_build_object('tenant', CAST(:tenant AS text),
+                                                                              'priority', CAST(:priority AS int)))
+                                     )::text, 'UTF8'))""";
 
     static final String LOOKUP = """
             SELECT run_id, request_hash FROM run_rerun WHERE source_run_id = :sourceRunId AND request_key = :key""";
 
     static final String INSERT_RUN = """
-            INSERT INTO run (id, workflow_def_id, state, params)
+            INSERT INTO run (id, workflow_def_id, state, params, tenant, priority)
             SELECT :runId, s.workflow_def_id, 'RUNNING',
-                   CASE WHEN CAST(:override AS jsonb) IS NULL THEN s.params ELSE s.params || CAST(:override AS jsonb) END
-            FROM run s WHERE s.id = :sourceRunId""";
+                   CASE WHEN CAST(:override AS jsonb) IS NULL THEN s.params ELSE s.params || CAST(:override AS jsonb) END,
+                   coalesce(CAST(:tenant AS text), s.tenant), coalesce(CAST(:priority AS smallint), s.priority)
+            FROM run s WHERE s.id = :sourceRunId
+            RETURNING tenant, priority""";
 
     /** Copied rows and recreated fan-out children, from their source rows. */
     static final String INSERT_FROM_SOURCE = """
             INSERT INTO task_instance
                 (run_id, task_key, handler, state, attempt, max_attempts, available_at, idempotency_key, input, output,
                  backoff_base_ms, backoff_cap_ms, timeout_ms, trace_parent, fan_out, fan_out_expanded_at, fan_in,
-                 fan_out_key, fan_out_index, copied_from_task_id)
+                 fan_out_key, fan_out_index, copied_from_task_id, tenant, priority)
             SELECT :runId, s.task_key, s.handler, p.state, 0, s.max_attempts, now(), p.idem, s.input,
                    CASE WHEN p.copy THEN s.output END, s.backoff_base_ms, s.backoff_cap_ms, s.timeout_ms,
                    CAST(:traceParent AS text), s.fan_out, CASE WHEN p.copy THEN s.fan_out_expanded_at END, s.fan_in,
-                   s.fan_out_key, s.fan_out_index, CASE WHEN p.copy THEN s.id END
+                   s.fan_out_key, s.fan_out_index, CASE WHEN p.copy THEN s.id END, :tenant, :priority
             FROM jsonb_to_recordset(CAST(:rows AS jsonb)) AS p(id uuid, state text, copy boolean, idem text)
             JOIN task_instance s ON s.id = p.id""";
 
@@ -215,23 +224,32 @@ public class RerunService {
      * {@code params} as exact JSON text, or null for absent, {@code null} and {@code {}}.
      */
     public Created create(UUID sourceRunId, String fromKey, String paramsJson, String key) {
+        return create(sourceRunId, fromKey, paramsJson, key, null, null);
+    }
+
+    /**
+     * As {@link #create(UUID, String, String, String)} with the request's {@code tenant} and {@code priority} (ADR
+     * 0010; null: the source run's).
+     */
+    public Created create(UUID sourceRunId, String fromKey, String paramsJson, String key, String tenant,
+            Integer priority) {
         requireEnabled();
         try {
             String params = paramsJson;
             if (key != null) {
-                Created earlier = lookup(sourceRunId, key, fromKey, params);
+                Created earlier = lookup(sourceRunId, key, fromKey, params, tenant, priority);
                 if (earlier != null) {
                     return earlier;
                 }
                 hooks.afterFirstLookup(sourceRunId, key);
             }
             try {
-                Created created = tx.execute(status -> createLocked(sourceRunId, fromKey, params, key));
+                Created created = tx.execute(status -> createLocked(sourceRunId, fromKey, params, key, tenant, priority));
                 metrics.rerun(created.duplicate() ? RerunResult.DUPLICATE : RerunResult.CREATED);
                 return created;
             } catch (DuplicateKeyException e) {
                 // The winner committed after the lookup under the lock: answer from its row.
-                Created earlier = lookup(sourceRunId, key, fromKey, params);
+                Created earlier = lookup(sourceRunId, key, fromKey, params, tenant, priority);
                 if (earlier != null) {
                     return earlier;
                 }
@@ -248,13 +266,15 @@ public class RerunService {
     }
 
     /** Step 1 (and 3): the key's earlier request; a duplicate, a 409 for another body, or null when unused. */
-    private Created lookup(UUID sourceRunId, String key, String fromKey, String params) {
+    private Created lookup(UUID sourceRunId, String key, String fromKey, String params, String tenant,
+            Integer priority) {
         Map<String, Object> row = jdbc.sql(LOOKUP).param("sourceRunId", sourceRunId).param("key", key)
                 .query().listOfRows().stream().findFirst().orElse(null);
         if (row == null) {
             return null;
         }
-        byte[] hash = jdbc.sql(HASH).param("fromTask", fromKey).param("params", params).query(byte[].class).single();
+        byte[] hash = jdbc.sql(HASH).param("fromTask", fromKey).param("params", params).param("tenant", tenant)
+                .param("priority", priority).query(byte[].class).single();
         if (Arrays.equals(hash, (byte[]) row.get("request_hash"))) {
             metrics.rerun(RerunResult.DUPLICATE);
             return new Created((UUID) row.get("run_id"), true);
@@ -263,7 +283,8 @@ public class RerunService {
         throw new ConflictException("the Idempotency-Key was used for a different re-run request");
     }
 
-    private Created createLocked(UUID sourceRunId, String fromKey, String params, String key) {
+    private Created createLocked(UUID sourceRunId, String fromKey, String params, String key, String tenant,
+            Integer priority) {
         jdbc.sql("SET LOCAL statement_timeout = '" + properties.statementTimeout().toMillis() + "ms'").update();
         if (key != null) {
             // Requests with one key queue here (up to the statement timeout) instead of all building the run and then
@@ -282,7 +303,7 @@ public class RerunService {
                     .query().listOfRows().stream().findFirst().orElse(null);
             if (row != null) {
                 byte[] hash = jdbc.sql(HASH).param("fromTask", fromKey).param("params", params)
-                        .query(byte[].class).single();
+                        .param("tenant", tenant).param("priority", priority).query(byte[].class).single();
                 if (Arrays.equals(hash, (byte[]) row.get("request_hash"))) {
                     return new Created((UUID) row.get("run_id"), true);
                 }
@@ -308,11 +329,11 @@ public class RerunService {
             throw new BadRequestException(planned.limitError());
         }
         UUID runId = UUID.randomUUID();
-        insert(runId, source, planned, params);
+        insert(runId, source, planned, params, tenant, priority);
         RerunPlanner.Result result = planned.result();
         jdbc.sql(INSERT_RERUN).param("runId", runId).param("sourceRunId", sourceRunId).param("fromKey", fromKey)
                 .param("fromId", planned.from().id()).param("key", key).param("fromTask", fromKey)
-                .param("params", params)
+                .param("params", params).param("tenant", tenant).param("priority", priority)
                 .param("copied", (int) result.count(RerunPlanner.Plan.COPY))
                 .param("rerun", (int) result.count(RerunPlanner.Plan.RERUN))
                 .param("run", (int) result.count(RerunPlanner.Plan.RUN))
@@ -322,10 +343,12 @@ public class RerunService {
     }
 
     /** The rows of the new run: definition rows built as for a new run, copies and recreated children from source. */
-    private void insert(UUID runId, Source source, Planned planned, String params) {
+    private void insert(UUID runId, Source source, Planned planned, String params, String tenant, Integer priority) {
         history.begin();
-        jdbc.sql(INSERT_RUN).param("runId", runId).param("sourceRunId", source.id()).param("override", params)
-                .update();
+        Map<String, Object> scheduling = jdbc.sql(INSERT_RUN).param("runId", runId).param("sourceRunId", source.id())
+                .param("override", params).param("tenant", tenant).param("priority", priority).query().singleRow();
+        String runTenant = (String) scheduling.get("tenant");
+        int runPriority = ((Number) scheduling.get("priority")).intValue();
         RerunPlanner.Result result = planned.result();
         WorkflowDefinition definition = source.definition();
         RunCreator.Expansion expansion = creator.expand(definition, runId, source.workflowName());
@@ -367,10 +390,11 @@ public class RerunService {
             fromSource.add(r);
         }
         String trace = dev.flowyard.api.observability.Tracing.currentTraceParent();
-        runs.insertTasks(runId, fresh, trace);
+        runs.insertTasks(runId, fresh, trace, runTenant, runPriority);
         if (!fromSource.isEmpty()) {
             jdbc.sql(INSERT_FROM_SOURCE).param("runId", runId).param("rows", json.write(fromSource))
-                    .param("traceParent", trace).update();
+                    .param("traceParent", trace).param("tenant", runTenant).param("priority", (short) runPriority)
+                    .update();
         }
         jdbc.sql(INSERT_EDGES).param("runId", runId).param("sourceRunId", source.id())
                 .param("keys", textArray(keys)).update();

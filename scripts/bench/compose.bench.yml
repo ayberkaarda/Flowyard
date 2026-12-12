@@ -20,3 +20,5 @@ services:
       FLOWYARD_DB_POOL_SIZE: "${FYBENCH_DB_POOL_SIZE:-17}"
       # Gate mode sets 200ms (no idle backoff), so a run starts without a random claim delay of up to 2 s.
       FLOWYARD_WORKER_MAX_POLL_INTERVAL: "${FYBENCH_WORKER_MAX_POLL_INTERVAL:-2s}"
+      # A/B of the claim policy on one build (ADR 0010): FYBENCH_WORKER_CLAIM_POLICY=fifo; ignored by older code.
+      FLOWYARD_WORKER_CLAIM_POLICY: "${FYBENCH_WORKER_CLAIM_POLICY:-fair}"

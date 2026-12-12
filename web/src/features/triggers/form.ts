@@ -1,5 +1,6 @@
 import { ApiError } from '../../api/client';
 import type { MissedRunPolicy, Trigger, TriggerInput, TriggerKind } from '../../api/triggers';
+import { priorityOf, tenantFieldError } from '../scheduling/resolve';
 
 /** The create/edit form as the user types it; everything is text until it is checked. */
 export interface FormState {
@@ -10,6 +11,10 @@ export interface FormState {
   /** '' = the latest version at fire time. */
   version: string;
   params: string;
+  /** '' = the definition's tenant. */
+  tenant: string;
+  /** '' = the definition's priority, else '0' to '9'. */
+  priority: string;
   enabled: boolean;
   expression: string;
   timezone: string;
@@ -27,6 +32,8 @@ export type Field =
   | 'workflow'
   | 'version'
   | 'params'
+  | 'tenant'
+  | 'priority'
   | 'expression'
   | 'timezone'
   | 'policy'
@@ -55,6 +62,8 @@ export function emptyForm(timezone: string, workflow = ''): FormState {
     workflow,
     version: '',
     params: '{}',
+    tenant: '',
+    priority: '',
     enabled: true,
     expression: '',
     timezone,
@@ -74,6 +83,8 @@ export function formFromTrigger(t: Trigger, timezone: string): FormState {
     workflow: t.workflow.name,
     version: t.workflow.version === null ? '' : String(t.workflow.version),
     params: JSON.stringify(t.params, null, 2),
+    tenant: t.tenant ?? '',
+    priority: t.priority === null ? '' : String(t.priority),
     enabled: t.enabled,
     expression: t.cron?.expression ?? '',
     timezone: t.cron?.timezone ?? timezone,
@@ -117,6 +128,9 @@ export function checkForm(state: FormState): { errors: FieldErrors; input: Trigg
   if (state.version !== '' && version === null) errors.version = 'Pick a version or the latest.';
   const params = parseParams(state.params);
   if ('error' in params) errors.params = params.error;
+  const tenantError = tenantFieldError(state.tenant);
+  if (tenantError) errors.tenant = tenantError;
+  if (state.priority !== '' && priorityOf(state.priority) === null) errors.priority = 'Pick a priority from 0 to 9, or the workflow\'s.';
 
   const base = {
     name: state.name,
@@ -125,6 +139,8 @@ export function checkForm(state: FormState): { errors: FieldErrors; input: Trigg
     description: state.description.trim() === '' ? null : state.description.trim(),
     workflow: { name: state.workflow, version },
     params: 'value' in params ? params.value : {},
+    tenant: state.tenant.trim() === '' ? null : state.tenant.trim(),
+    priority: priorityOf(state.priority),
   };
 
   if (state.kind === 'CRON') {
@@ -189,6 +205,8 @@ const FIELD_HINTS: [RegExp, Field][] = [
   [/rate-?limit/i, 'rateLimit'],
   [/body-?param/i, 'bodyParam'],
   [/mapping|pointer/i, 'mappings'],
+  [/\btenant\b/i, 'tenant'],
+  [/\bpriority\b/i, 'priority'],
   [/expression|cron|fires too often|never fires|interval/i, 'expression'],
   [/\bversion\b/i, 'version'],
   [/\bworkflow\b/i, 'workflow'],

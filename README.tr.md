@@ -49,6 +49,7 @@ Kayıt, çalışan bir yığına bağlı gerçek dashboard'u gösterir: bir work
 - **Çalıştırma iptali.** `POST /runs/{id}/cancel` çalıştırmayı ve bitmemiş bütün görevlerini tek transaction içinde iptal eder; süren bir deneme fencing ile dışarıda bırakılır ve sonucu atılır ([Cancel](docs/execution-model.md#cancel)).
 - **Canlı olay akışı.** Trigger'ların aynı transaction içinde yazdığı ve API'nin snapshot imleciyle okuduğu bir olay outbox tablosu, Server-Sent Events ile dağıtılır; istemci başına sınırlı kuyruklar, keepalive'lar ve okuyucu yeniden bağlandığında bir resync sinyali ([docs/api.md](docs/api.md#event-stream-get-events)).
 - **Dashboard.** Canlı DAG grafiği, çalıştırma listesi, deneme geçmişi ve canlı log içeren görev inceleyici, iş akışı sürümleri, reddedilen döngüleri gösteren tanım editörü, dead-letter sayfası, iptal ve yeniden kuyruğa alma eylemleri ve koyu temayla React uygulaması.
+- **Adil zamanlama.** Worker slotları kiracılar (tenant) arasında ağırlıklarına göre paylaşılır, böylece büyük bir çalıştırma diğerlerini aç bırakamaz; öncelik bir kiracının kendi işini sıralar, Scheduling sayfası havuzu kimin tuttuğunu gösterir ([docs/scheduling.md](docs/scheduling.md)).
 - **Operatör token'ı.** Tek bir bearer token, API'nin bütün route'larını ve dashboard girişini korur; sağlık kontrolleri açık kalır ([Authentication](docs/api.md#authentication)).
 
 Hedef dışı olanlar: rastgele kod yükleme veya sandbox (görev handler'ları worker kodunda kayıtlıdır) ve exactly-once teslim. Flowyard, idempotency anahtarlarıyla birlikte at-least-once teslim sağlar.
@@ -221,6 +222,16 @@ Deneyin: [Hızlı başlangıç](#hızlı-başlangıç)'taki gibi [`examples/fano
 ![Başarısız bir thumbnails çalıştırmasının 10 değişiklikten 5.'sindeki tekrarı: resize[1] 1. denemesinde başarısız olmuş ve 2. deneme için hazır, kardeşleri çalışıyor; okuma paneli başarısız denemeyi hatasıyla, görev çekmecesi resize[1]'i o değişiklikteki haliyle gösteriyor, kaydırıcı da başarısız denemeleri işaretliyor](docs/images/app/15-replay.png)
 
 Kaydırıcı, tuşlar, doğrudan bağlantılar, saklama süresi, yeniden çalıştırma planı, idempotency, ayarlar, metrikler ve sorun giderme: [docs/replay.md](docs/replay.md). Kayıt, sıralamanın kanıtı, sıralayıcı ve yeniden çalıştırma sözleşmesi: [ADR-0009](docs/adr/0009-run-replay.md).
+
+### Adil zamanlama (M5)
+
+Her çalıştırmanın bir kiracısı (varsayılan olarak iş akışı adı) ve 0 ile 9 arasında bir önceliği vardır. Bir worker'ın boş slotları olduğunda, bunları bekleyen işi olan kiracılara ağırlıklarına göre, her seferinde çalışan sayısının ağırlığına bölümü en düşük olan kiracıya olmak üzere verir; böylece 20.000 görevi aynı anda hazır yapan bir çalıştırma, başka bir kiracının 50 görevlik çalıştırmasını artık kendi arkasında bekletmez. Her claim bunu yalnızca görev satırlarından, aynı tek `SKIP LOCKED` ifadesi içinde hesaplar; dağıtıcı, paylaşılan sayaç ya da lidere bağımlılık yoktur ve kilitlenmemiş görev varken boş dönmez. Öncelik yalnızca bir kiracının kendi içindeki işi sıralar, bu yüzden bütün görevleri 9 yapmak diğer kiracılara karşı bir şey kazandırmaz. Kiracı ve öncelik başlatma isteğinde, bir tetikleyicide ya da iş akışı tanımının `scheduling` bloğunda verilir; ağırlıklar kiracı başına (1 ile 100) belirlenir. Önceden durdurma (preemption) yoktur: payının üstündeki bir kiracı, görevleri bittikçe slot kaybeder. `flowyard.worker.claim-policy=fifo` önceki claim'e döner. Dashboard'daki *Scheduling* sayfası kiracı başına çalışan slotları, her kiracının adil payıyla karşılaştırarak gösterir ve ağırlıklar yerinde düzenlenir; Grafana'da bir *Tenants* satırı vardır.
+
+Deneyin: farklı adlı iki iş akışı başlatın, biri [`examples/fanout-wide-200.json`](examples/fanout-wide-200.json) gibi geniş bir fan-out, diğeri küçük olsun; sonra dashboard'da *Scheduling*'i açıp bir kiracının ağırlığını artırın.
+
+![Scheduling sayfası: ağırlıkları 3, 2, 1, 1 ve 1 olan beş kiracı 8 worker slotunu paylaşıyor; yığılmış grafik 15 dakika boyunca kiracı başına çalışan görevleri, seçili kiracının adil payını kesikli çizgiyle gösteriyor; tablo her kiracının çalışan, hazır ve en eski bekleme sayılarını, gerçek payı adil paya karşı gösteren bir çubukla veriyor](docs/images/app/16-scheduling.png)
+
+Kiracılar, öncelik, adil pay, yapılandırma, uç noktalar, metrikler, Scheduling sayfası ve sınırlar: [docs/scheduling.md](docs/scheduling.md). Claim ifadesi, sınırları ve testler: [ADR-0010](docs/adr/0010-fair-scheduling.md).
 
 ### Yüksek erişilebilir kontrol düzlemi (M6)
 
@@ -432,11 +443,11 @@ Yığının tamamı için bir güvenlik incelemesi yapıldı ve bulguları düze
 | M2 | Tetikleyiciler: çalıştırma başlatan, kaçırılan çalıştırma politikalı cron zamanlamaları ve imzalı webhook'lar; her zamanlama dilimi ya da teslimat için en fazla bir çalıştırma (ADR-0008, [docs/triggers.md](docs/triggers.md)) | Tamamlandı |
 | M3 | Dinamik fan-out/fan-in: bir görevin çıktısından, onun başarı transaction'ı içinde oluşturulan alt görevler, fan-in verisi alan join'ler, grafiğin canlı büyümesi (ADR-0006) | Tamamlandı |
 | M4 | Çalıştırma tekrarı: nedensel sırada çalıştırma başına bir geçmiş, süren ve bitmiş çalıştırmaları oynatan bir kaydırıcı ve yukarı akış çıktılarını yeniden kullanan, herhangi bir görevden idempotent yeniden çalıştırma (ADR-0009, [docs/replay.md](docs/replay.md)) | Tamamlandı |
+| M5 | Adil zamanlama: worker slotlarının kiracı başına ağırlıklı adil paylaşımı, kiracı içinde öncelik, Scheduling sayfası ve adalet grafiği (ADR-0010, [docs/scheduling.md](docs/scheduling.md)) | Tamamlandı |
 | M6 | Yüksek erişilebilir kontrol düzlemi: birden çok API kopyası, PostgreSQL advisory lock ile lider seçimi, kopyalar arasında paylaşılan akış biletleri, failover demosu (ADR-0007) | Tamamlandı |
 | M7 | Kaos eylemleri: dashboard'dan bir worker'ı öldürmek ya da veritabanını durdurmak, kurtarma zaman çizelgesi ([docs/chaos.md](docs/chaos.md)) | Tamamlandı |
 | M9 | Claim planı görünümü: Internals sayfasında claim sorgusunun `EXPLAIN ANALYZE` çıktısı | Tamamlandı |
 | M1 | Kod olarak iş akışı: iş akışlarını JSON yerine kodla tanımlamak için bir DSL ya da SDK | Planlandı |
-| M5 | Worker havuzunu paylaşan iş akışları ya da kiracılar arasında adil zamanlama | Planlandı |
 | M8 | Çok dilli worker: Java dışındaki dillerde yazılmış görev handler'ları | Planlandı |
 
 ### Bilinen sınırlamalar
@@ -481,10 +492,11 @@ Belgeler İngilizcedir.
 | [docs/execution-model.md](docs/execution-model.md) | Claim, heartbeat'ler, deneme zaman aşımı, fencing, tamamlama ve terfi, yeniden deneme politikası, lease reaper, dead-letter kuyruğu, iptal, güvenlik taraması, kapanış, ayarlar, testler |
 | [docs/observability.md](docs/observability.md) | `observability` profili, yönetim portları, bütün metrikler, örnek PromQL sorguları, trace yapısı, tracing'i açıp kapatma |
 | [docs/benchmarks.md](docs/benchmarks.md) | İş hacmi, claim gecikmesi ve kurtarma rakamları, ADR-0004 öncesi ve sonrası, yöntem, iş hacminin worker sayısıyla neden artmadığı, çekinceler |
-| [docs/adr/](docs/adr/) | Mimari karar kayıtları: [0001](docs/adr/0001-postgres-skip-locked-queue.md) görev kuyruğu olarak PostgreSQL SKIP LOCKED, [0002](docs/adr/0002-lease-fencing-tokens.md) lease'ler, heartbeat'ler ve fencing token'lar, [0003](docs/adr/0003-sse-over-websockets.md) canlı dashboard için Server-Sent Events, [0004](docs/adr/0004-completion-without-run-lock.md) run kilidi olmadan görev tamamlama, [0005](docs/adr/0005-event-delivery-without-per-row-notify.md) satır başına `NOTIFY` olmadan olay teslimi, [0006](docs/adr/0006-dynamic-fan-out.md) dinamik fan-out ve fan-in, [0007](docs/adr/0007-highly-available-control-plane.md) yüksek erişilebilir kontrol düzlemi, [0008](docs/adr/0008-triggers.md) cron ve webhook tetikleyicileri, [0009](docs/adr/0009-run-replay.md) çalıştırma tekrarı ve bir düğümden yeniden çalıştırma |
+| [docs/adr/](docs/adr/) | Mimari karar kayıtları: [0001](docs/adr/0001-postgres-skip-locked-queue.md) görev kuyruğu olarak PostgreSQL SKIP LOCKED, [0002](docs/adr/0002-lease-fencing-tokens.md) lease'ler, heartbeat'ler ve fencing token'lar, [0003](docs/adr/0003-sse-over-websockets.md) canlı dashboard için Server-Sent Events, [0004](docs/adr/0004-completion-without-run-lock.md) run kilidi olmadan görev tamamlama, [0005](docs/adr/0005-event-delivery-without-per-row-notify.md) satır başına `NOTIFY` olmadan olay teslimi, [0006](docs/adr/0006-dynamic-fan-out.md) dinamik fan-out ve fan-in, [0007](docs/adr/0007-highly-available-control-plane.md) yüksek erişilebilir kontrol düzlemi, [0008](docs/adr/0008-triggers.md) cron ve webhook tetikleyicileri, [0009](docs/adr/0009-run-replay.md) çalıştırma tekrarı ve bir düğümden yeniden çalıştırma, [0010](docs/adr/0010-fair-scheduling.md) tenant'lar arasında adil zamanlama |
 | [docs/chaos.md](docs/chaos.md) | Kaos eylemleri: açma, worker öldürme ve veritabanını durdurma, olaylar ve zaman çizelgesi, kötüye kullanıma karşı önlemler, ayarlar, testler |
 | [docs/triggers.md](docs/triggers.md) | Cron ve webhook tetikleyicileri: cron sözdizimi, kaçırılan çalıştırma politikaları, saat dilimleri ve yaz saati, webhook eşlemeleri ve imzalama, sır ve şifreleme anahtarı yenileme, sınırlar, durum kodları |
 | [docs/replay.md](docs/replay.md) | Çalıştırma tekrarı ve bir düğümden yeniden çalıştırma: neyin kaydedildiği, sıranın anlamı, süren ve durulmuş çalıştırmalar, kaydırıcı, tuşlar ve doğrudan bağlantılar, saklama süresi ve kesme, yeniden çalıştırma planı, idempotency, sınırlar, ayarlar, metrikler, sorun giderme |
+| [docs/scheduling.md](docs/scheduling.md) | Adil zamanlama: kiracılar, öncelik ve ağırlıklar, adil payın işleyişi, kiracı içinde öncelik, ayarlar ve `fifo` politikası, uç noktalar, metrikler ve Grafana Tenants satırı, Scheduling sayfası, sınırlar |
 
 ## Katkı
 

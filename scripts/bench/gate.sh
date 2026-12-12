@@ -16,9 +16,14 @@ declare -A GVALS=()   # metric -> space separated values, one per repetition
 declare -A GKIND=()   # metric -> gate kind (see compare.sh)
 GORDER=()
 
-# Median of a metric's repetitions; "timeout" when any repetition timed out (a gate that must fail).
+# Median of a metric's repetitions; "timeout" when any repetition timed out and "empty" when any had no window to
+# measure (gates that must fail, not repetitions to drop).
 gmedian() { # metric
-  case " ${GVALS[$1]} " in *" timeout "*) echo timeout ;; *) printf '%s' "${GVALS[$1]}" | median ;; esac
+  case " ${GVALS[$1]} " in
+    *" timeout "*) echo timeout ;;
+    *" empty "*) echo empty ;;
+    *) printf '%s' "${GVALS[$1]}" | median ;;
+  esac
 }
 
 gadd() { # metric kind value
@@ -70,7 +75,7 @@ completion_quantiles() { # before-file after-file
 }
 
 # Samples pg_stat_activity every 100 ms while the run of workflow $1 exists and is not finished. One psql session,
-# committing every tick so it holds no snapshot. Prints "ticks|active samples|Lock %|LWLock %".
+# committing every tick so it holds no snapshot. Prints "ticks|active samples|Lock %|LWLock %|Lock + LWLock %".
 sample_waits() { # workflow name
   psql_script <<SQL
 CREATE TEMP TABLE bench_tick (tick int);
@@ -100,7 +105,9 @@ BEGIN
 END \$\$;
 SELECT (SELECT count(*) FROM bench_tick), count(*),
        coalesce(round(100.0 * count(*) FILTER (WHERE wait_type = 'Lock') / nullif(count(*), 0), 2)::text, 'n/a'),
-       coalesce(round(100.0 * count(*) FILTER (WHERE wait_type = 'LWLock') / nullif(count(*), 0), 2)::text, 'n/a')
+       coalesce(round(100.0 * count(*) FILTER (WHERE wait_type = 'LWLock') / nullif(count(*), 0), 2)::text, 'n/a'),
+       coalesce(round(100.0 * count(*) FILTER (WHERE wait_type IN ('Lock', 'LWLock')) / nullif(count(*), 0), 2)::text,
+                'n/a')
 FROM bench_sample;
 SQL
 }
@@ -153,12 +160,15 @@ gate_throughput() { # workers tasks rep probe(0|1)
   [ "$probe" = 1 ] || return 0
 
   wait "$spid" || log "the wait sampler failed"
-  local ticks active lock lwlock
-  IFS='|' read -r ticks active lock lwlock <<<"$(tail -1 "$sfile")"
+  local ticks active lock lwlock locks
+  IFS='|' read -r ticks active lock lwlock locks <<<"$(tail -1 "$sfile")"
+  # Gates: Lock share and Lock + LWLock share. The LWLock share alone is report only: at the commit ceiling it
+  # rises whenever Lock waits fall (ADR 0010, "Gate changes after a failed run").
   gadd "wait.lock_pct" share2 "${lock:-n/a}"
-  gadd "wait.lwlock_pct" share5 "${lwlock:-n/a}"
+  gadd "wait.lwlock_pct" info "${lwlock:-n/a}"
+  gadd "wait.lock_lwlock_pct" share5 "${locks:-n/a}"
   gadd "wait.samples" info "${active:-n/a}"
-  log "waits: $ticks ticks, $active active samples, Lock ${lock}%, LWLock ${lwlock}%"
+  log "waits: $ticks ticks, $active active samples, Lock ${lock}%, LWLock ${lwlock}%, Lock + LWLock ${locks}%"
 
   local hist="n/a|n/a|n/a" settle lag lastseq
   if has_history; then hist="$(history_check "$run" "$n")"; fi
@@ -436,6 +446,431 @@ gate_rare() { # rep
   gadd "rare.requeue_ms" rare "${res%%|*}"; log "rare rep $1: requeue ${res%%|*} ms (${res#*|CHECK|})"
 }
 
+# ---- Fair scheduling cases (ADR 0010, "Cost gates"). Everything above is unchanged; these cases run after the
+# throughput cases with the largest worker count. Gate kinds added here: "tps85" and "tps80" (branch median at least
+# 85 % / 80 % of the baseline), "pp3" (at most 3 percentage points below the baseline), and the absolute kinds
+# "max:LIMIT", "min:LIMIT" and "band:LO:HI", which this script evaluates itself in the report ("Absolute gates").
+
+has_fair() { [ "$(sql "SELECT to_regclass('public.scheduling_tenant') IS NOT NULL")" = t ]; }
+
+# Bucket counts of histogram $1 (e.g. flowyard_claim_duration_seconds) summed over every worker container.
+worker_buckets() { # metric
+  local cid
+  for cid in $(dc ps -q worker); do
+    docker exec "$cid" curl -fsS "http://localhost:${FYBENCH_WORKER_MGMT_PORT:-9465}/actuator/prometheus" 2>/dev/null |
+      grep "^${1}_bucket" || true
+  done | awk '{
+      if (match($0, /le="[^"]*"/)) {
+        le = substr($0, RSTART + 4, RLENGTH - 5); if (le == "+Inf") le = "1e308"
+        sum[le] += $NF
+      } }
+    END { for (le in sum) print le, sum[le] }' | sort -g
+}
+
+# A counter summed over every worker container (0 when absent, as on a baseline without it).
+worker_counter() { # metric
+  local cid
+  for cid in $(dc ps -q worker); do
+    docker exec "$cid" curl -fsS "http://localhost:${FYBENCH_WORKER_MGMT_PORT:-9465}/actuator/prometheus" 2>/dev/null |
+      grep "^${1} " || true
+  done | awk '{ s += $NF } END { printf "%.0f\n", s }'
+}
+
+# Snapshot of the claim histogram and the fair-claim counters into directory $1 (the busy window starts or ends).
+claim_snapshot() { # dir
+  mkdir -p "$1"
+  worker_buckets flowyard_claim_duration_seconds >"$1/claim"
+  worker_counter flowyard_claim_fallbacks_total >"$1/fallbacks"
+  worker_counter flowyard_claim_tail_rows_total >"$1/tail"
+}
+
+# Records the claim p50 / p99 (ms) between two snapshots of one case, and the fallback and tail counters.
+claim_report() { # case before-dir after-dir p99-kind
+  local p50 p99 count fb tail
+  IFS='|' read -r p50 p99 count <<<"$(completion_quantiles "$2/claim" "$3/claim")"
+  fb=$(( $(cat "$3/fallbacks") - $(cat "$2/fallbacks") ))
+  tail=$(( $(cat "$3/tail") - $(cat "$2/tail") ))
+  gadd "$1.claim_p50_ms" info "$p50"
+  gadd "$1.claim_p99_ms" "$4" "$p99"
+  gadd "$1.claims" info "$count"
+  gadd "$1.fallbacks" info "$fb"
+  gadd "$1.tail_rows" info "$tail"
+  log "$1: claim p50 $p50 ms, p99 $p99 ms over $count claims; fallbacks $fb, tail rows $tail"
+}
+
+# Lanes walked by one fair claim now (EXPLAIN ANALYZE of the claim plan endpoint); n/a without fair scheduling.
+lanes_walked() {
+  has_fair || { echo n/a; return; }
+  curl -fsS -H "Authorization: Bearer $FLOWYARD_API_TOKEN" "$API/internals/claim-plan?policy=fair" 2>/dev/null |
+    grep -o '"lanesWalked" *: *[0-9]*' | grep -o '[0-9]*$' || echo n/a
+}
+
+# A run of workflow $1 (registered with one task so the definition exists) with $3 READY tasks inserted directly:
+# handler $2 with input $4. The insert omits tenant and priority: on the branch the run takes the workflow name as
+# tenant and the tasks the run's values (the insert triggers of V15); on the baseline the columns do not exist.
+# Optional $5: a priority, set on the run (branch only). Prints the run id.
+fixture_run() { # workflow handler count input [priority]
+  register "$1" "{\"key\":\"seed\",\"handler\":\"echo\"}"
+  local cols="" vals=""
+  if [ -n "${5:-}" ] && has_fair; then cols=", priority"; vals=", $5"; fi
+  # One transaction: a committed RUNNING run without its tasks would be finished by the sweep as SUCCEEDED.
+  psql_script <<SQL | tail -1
+BEGIN;
+INSERT INTO run (id, workflow_def_id, state, params$cols)
+SELECT gen_random_uuid(), d.id, 'RUNNING', '{}'$vals FROM workflow_def d WHERE d.name = '$1'
+RETURNING id \gset
+INSERT INTO task_instance (run_id, task_key, handler, state, attempt, max_attempts, available_at, idempotency_key,
+                           input)
+SELECT :'id', 't' || g, '$2', 'READY', 0, 3, clock_timestamp(), :'id' || ':t' || g, '$4'::jsonb
+FROM generate_series(1, $3) g;
+COMMIT;
+SELECT :'id';
+SQL
+}
+
+cancel_run() { # run id
+  printf '{}' | api_post "/runs/$1/cancel" >/dev/null 2>&1 || true
+}
+
+wait_started() { # run id; waits for its first claim
+  local deadline=$((SECONDS + 60))
+  while [ "$SECONDS" -lt "$deadline" ]; do
+    [ "$(sql "SELECT count(*) > 0 FROM task_instance WHERE run_id = '$1' AND started_at IS NOT NULL")" = t ] && return 0
+    sleep 0.2
+  done
+  log "run $1 not started after 60 s"
+}
+
+# Large backlog: one run of BACKLOG_TASKS echo tasks.
+gate_backlog() { # rep
+  local name="gate-backlog-r$1" run before after tps
+  before="$(mktemp -d)"; after="$(mktemp -d)"
+  claim_snapshot "$before"
+  run="$(fixture_run "$name" echo "$BACKLOG_TASKS" '{}')"
+  wait_run "$run"
+  claim_snapshot "$after"
+  tps="$(sql "SELECT round((count(*) / extract(epoch FROM max(t.finished_at) - min(t.available_at)))::numeric, 1)
+              FROM task_instance t WHERE t.run_id = '$run'")"
+  gadd "backlog.throughput" tps "$tps"
+  log "backlog rep $1: $BACKLOG_TASKS tasks, $tps tasks/s"
+  claim_report backlog "$before" "$after" x2
+  rm -rf "$before" "$after"
+}
+
+# Spread over K workflows (K runs of SPREAD_TASKS / K echo tasks, one tenant each on the branch). $3: a held
+# REPEATABLE READ snapshot for the duration (1) or not (0). Prints nothing; records the case's metrics.
+gate_spread() { # case runs rep held
+  local case="$1" k="$2" rep="$3" held="$4" per ids=() id in_list tps i before after hpid="" lanes first
+  per=$(( (SPREAD_TASKS + k - 1) / k ))
+  for ((i = 0; i < k; i++)); do register "gate-$case-r$rep-$i" "$(independent_tasks "$per")"; done
+  if [ "$held" = 1 ]; then
+    dc exec -T postgres psql -U postgres -d flowyard -X -q -c \
+      "BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT count(*) FROM run; SELECT pg_sleep($RUN_TIMEOUT); COMMIT;" \
+      >/dev/null 2>&1 &
+    hpid=$!
+    sleep 1
+  fi
+  before="$(mktemp -d)"; after="$(mktemp -d)"
+  claim_snapshot "$before"
+  # Lanes walked: the largest of samples taken while the runs are created (run creation paces the case, so the
+  # backlog may be drained by the time the last run exists).
+  local sample
+  lanes=n/a
+  for ((i = 0; i < k; i++)); do
+    ids+=("$(new_run "gate-$case-r$rep-$i")")
+    if (( i % 8 == 7 )); then
+      sample="$(lanes_walked)"
+      if [ "$sample" != n/a ] && { [ "$lanes" = n/a ] || [ "$sample" -gt "$lanes" ]; }; then lanes="$sample"; fi
+    fi
+  done
+  for id in "${ids[@]}"; do wait_run "$id"; done
+  claim_snapshot "$after"
+  if [ -n "$hpid" ]; then
+    sql "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE query LIKE '%pg_sleep($RUN_TIMEOUT)%'
+         AND pid <> pg_backend_pid()" >/dev/null
+    wait "$hpid" 2>/dev/null || true
+  fi
+  in_list="'$(printf '%s' "${ids[*]}" | sed "s/ /','/g")'"
+  IFS='|' read -r tps first <<<"$(sql "
+    SELECT round((sum(n) / extract(epoch FROM max(fin) - min(cr)))::numeric, 1), round(max(fc)::numeric, 3)
+    FROM (SELECT count(*) AS n, max(t.finished_at) AS fin, r.created_at AS cr,
+                 extract(epoch FROM min(t.started_at) - r.created_at) AS fc
+          FROM run r JOIN task_instance t ON t.run_id = r.id WHERE r.id IN ($in_list) GROUP BY r.id) x")"
+  local kind p99kind
+  case "$case" in
+    spread) kind=tps85; p99kind=x2 ;;
+    many) kind=tps80; p99kind=info ;;
+    held) kind=tps80; p99kind="max:20" ;;
+  esac
+  gadd "$case.throughput" "$kind" "$tps"
+  [ "$case" = many ] && gadd "many.first_claim_max_s" "max:2" "$first"
+  gadd "$case.lanes_walked" info "$lanes"
+  log "$case rep $rep: $k runs x $per, $tps tasks/s, slowest first claim ${first}s, lanes walked $lanes"
+  claim_report "$case" "$before" "$after" "$p99kind"
+  if [ "$held" = 1 ]; then
+    gadd "held.buffers_per_claim" info "$(curl -fsS -H "Authorization: Bearer $FLOWYARD_API_TOKEN" \
+      "$API/internals/claim-plan$(has_fair && echo '?policy=fair')" 2>/dev/null |
+      grep -o '"Shared Hit Blocks" *: *[0-9]*' | head -1 | grep -o '[0-9]*$' || echo n/a)"
+  fi
+  rm -rf "$before" "$after"
+}
+
+SLEEP_INPUT='{"millis": 100}'
+
+# Slot-seconds of each run in the window [lo, hi] (SQL timestamps); "run|seconds" lines.
+slot_seconds() { # in-list lo hi
+  sql "SELECT t.run_id, round(sum(extract(epoch FROM least(t.finished_at, $3) - greatest(t.started_at, $2)))::numeric, 3)
+       FROM task_instance t WHERE t.run_id IN ($1) AND t.started_at < $3 AND t.finished_at > $2
+       GROUP BY t.run_id"
+}
+
+# Sets a weight on the tenant of run $1 (branch only).
+set_weight() { # run weight
+  has_fair || return 0
+  sql "INSERT INTO scheduling_tenant (tenant, weight) SELECT tenant, $2 FROM run WHERE id = '$1'
+       ON CONFLICT (tenant) DO UPDATE SET weight = EXCLUDED.weight" >/dev/null
+}
+
+wait_rest() { # in-list; waits until no task of these runs is open
+  local deadline=$((SECONDS + RUN_TIMEOUT))
+  while [ "$SECONDS" -lt "$deadline" ]; do
+    [ "$(sql "SELECT count(*) FROM task_instance WHERE run_id IN ($1) AND state IN ('READY', 'RUNNING', 'PENDING')")" = 0 ] && return 0
+    sleep 1
+  done
+  log "runs ($1) not at rest after ${RUN_TIMEOUT}s"
+}
+
+scaled() { awk -v n="$1" -v f="$FAIR_SCALE" 'BEGIN { v = int(n * f); print (v < 1) ? 1 : v }'; }
+
+# F1 starvation and F4 convergence.
+gate_f1() { # rep
+  local a b in_list first wait99 done conv
+  a="$(fixture_run "gate-f1a-r$1" sleep "$(scaled 20000)" "$SLEEP_INPUT")"
+  wait_started "$a"; sleep 5
+  b="$(fixture_run "gate-f1b-r$1" sleep "$(scaled 200)" "$SLEEP_INPUT")"
+  wait_run "$b"
+  cancel_run "$a"
+  IFS='|' read -r first wait99 done <<<"$(sql "
+    SELECT round(extract(epoch FROM min(t.started_at) - r.created_at)::numeric, 3),
+           round(percentile_cont(0.99) WITHIN GROUP (ORDER BY extract(epoch FROM t.started_at - t.available_at))::numeric, 3),
+           round(extract(epoch FROM max(t.finished_at) - r.created_at)::numeric, 3)
+    FROM task_instance t JOIN run r ON r.id = t.run_id WHERE r.id = '$b' GROUP BY r.created_at")"
+  # F4: the first 100 ms tick after B's creation at which B holds at least 90 % of its fair half of the slots.
+  conv="$(sql "
+    WITH r AS (SELECT created_at FROM run WHERE id = '$b'),
+         ticks AS (SELECT g AS ts FROM r, generate_series(r.created_at, r.created_at + interval '30 s', interval '100 ms') g)
+    SELECT coalesce(round(extract(epoch FROM min(k.ts) - (SELECT created_at FROM r))::numeric, 3)::text, 'timeout')
+    FROM ticks k
+    WHERE (SELECT count(*) FROM task_instance t WHERE t.run_id = '$b' AND t.started_at <= k.ts
+             AND (t.finished_at IS NULL OR t.finished_at > k.ts)) >= 0.9 * least($((WORKER_SLOTS / 2)), $(scaled 200))")"
+  gadd "f1.b_first_claim_s" "max:0.5" "$first"
+  gadd "f1.b_wait_p99_s" "max:2" "$wait99"
+  gadd "f1.b_finished_s" "max:3" "$done"
+  gadd "f4.convergence_s" "max:1.5" "$conv"
+  log "F1 rep $1: B first claim ${first}s, wait p99 ${wait99}s, finished ${done}s; F4 convergence ${conv}s"
+  wait_rest "'$a','$b'"
+}
+
+# A fairness window shorter than this (or negative: the tenants never were backlogged together, as on the baseline
+# or with a small --fair-scale) gives no share to judge. Its metrics read "empty", which fails a gate like "timeout".
+MIN_WINDOW_S=3
+window_ok() { # seconds
+  awk -v w="$1" -v m="$MIN_WINDOW_S" 'BEGIN { print (w ~ /^-?[0-9.]+$/ && w + 0 >= m) ? 1 : 0 }'
+}
+
+# Busy slot-seconds of the runs over the window [lo, hi] as a percentage of all slots (window length in seconds).
+utilisation() { # in-list lo hi seconds
+  slot_seconds "$1" "$2" "$3" | awk -F'|' -v w="$4" -v s="$WORKER_SLOTS" '{ b += $2 } END { printf "%.2f\n", 100 * b / (s * w) }'
+}
+
+# F2 weights and F6 utilisation; F3 four tenants. $2: weights, space separated.
+gate_weights() { # case rep weights...
+  local case="$1" rep="$2"; shift 2
+  local ids=() w i in_list lo hi n=$(( $# )) per
+  per="$(scaled "$([ "$case" = f2 ] && echo 6000 || echo 4000)")"
+  i=0
+  for w in "$@"; do
+    ids+=("$(fixture_run "gate-$case-r$rep-$i" sleep "$per" "$SLEEP_INPUT")")
+    set_weight "${ids[$i]}" "$w"
+    i=$((i + 1))
+  done
+  in_list="'$(printf '%s' "${ids[*]}" | sed "s/ /','/g")'"
+  wait_rest "$in_list"
+  # Window: from 2 s after the last tenant's first claim (the fixtures are created one after the other, so the
+  # first tenant runs alone on the whole pool for a while: all of them are backlogged only from the last one's first
+  # claim on) to 1 s before the first tenant stops being backlogged (its last claim).
+  IFS='|' read -r lo hi <<<"$(sql "
+    SELECT quote_literal(max(f) + interval '2 s') || '::timestamptz',
+           quote_literal(min(l) - interval '1 s') || '::timestamptz'
+    FROM (SELECT min(started_at) AS f, max(started_at) AS l FROM task_instance
+          WHERE run_id IN ($in_list) GROUP BY run_id) x")"
+  local secs total window util wok
+  secs="$(slot_seconds "$in_list" "$lo" "$hi")"
+  total="$(printf '%s\n' "$secs" | awk -F'|' '{ s += $2 } END { print s + 0 }')"
+  window="$(sql "SELECT extract(epoch FROM $hi - $lo)")"
+  wok="$(window_ok "$window")"
+  # F6 utilisation has its own window: from 2 s after the first claim to 1 s before the first tenant stops being
+  # backlogged (its last claim), the formula of the original gate. Every slot has work in it under either policy:
+  # on the branch both tenants share it, on the baseline (one FIFO) it is A's drain alone. It leaves out the lone
+  # tail of the tenant that finishes last, which costs what the plain claim costs and would dilute the difference.
+  local ulo uhi uwin
+  IFS='|' read -r ulo uhi <<<"$(sql "
+    SELECT quote_literal(min(f) + interval '2 s') || '::timestamptz',
+           quote_literal(min(l) - interval '1 s') || '::timestamptz'
+    FROM (SELECT min(started_at) AS f, max(started_at) AS l FROM task_instance
+          WHERE run_id IN ($in_list) GROUP BY run_id) x")"
+  uwin="$(sql "SELECT extract(epoch FROM $uhi - $ulo)")"
+  if [ "$(window_ok "$uwin")" = 1 ]; then util="$(utilisation "$in_list" "$ulo" "$uhi" "$uwin")"; else util=empty; fi
+  # Report only: the whole drain, 2 s after the first claim to 1 s before the last claim of all the runs.
+  local dlo dhi dwin drain=empty
+  IFS='|' read -r dlo dhi <<<"$(sql "
+    SELECT quote_literal(min(started_at) + interval '2 s') || '::timestamptz',
+           quote_literal(max(started_at) - interval '1 s') || '::timestamptz'
+    FROM task_instance WHERE run_id IN ($in_list)")"
+  dwin="$(sql "SELECT extract(epoch FROM $dhi - $dlo)")"
+  if [ "$(window_ok "$dwin")" = 1 ]; then drain="$(utilisation "$in_list" "$dlo" "$dhi" "$dwin")"; fi
+  if [ "$case" = f2 ]; then
+    local share
+    if [ "$wok" = 1 ]; then
+      share="$(printf '%s\n' "$secs" | awk -F'|' -v a="${ids[0]}" -v t="$total" '
+        $1 == a { s = $2 } END { if (t > 0) printf "%.3f\n", s / t; else print "empty" }')"
+    else
+      share=empty
+    fi
+    gadd "f2.a_share" "band:0.70:0.80" "$share"
+    gadd "f6.utilisation_pct" pp3 "$util"
+    gadd "f6.drain_utilisation_pct" info "$drain"
+    log "F2 rep $rep: A's share $share (weight 3 of 4) over ${window}s, utilisation ${util}% over ${uwin}s" \
+      "(whole drain ${drain}%)"
+  else
+    local jain=empty worst=empty
+    if [ "$wok" = 1 ]; then
+      IFS='|' read -r jain worst <<<"$(printf '%s\n' "$secs" | awk -F'|' -v t="$total" -v list="${ids[*]}" -v ws="$*" '
+        BEGIN { n = split(list, id, " "); split(ws, wt, " "); for (i = 1; i <= n; i++) { W += wt[i]; idx[id[i]] = i } }
+        { got[idx[$1]] = $2 }
+        END {
+          if (t <= 0) { print "empty|empty"; exit }
+          for (i = 1; i <= n; i++) { x = (got[i] / t) / (wt[i] / W); s += x; q += x * x; d = (x > 1 ? x - 1 : 1 - x); if (d > worst) worst = d }
+          printf "%.4f|%.3f\n", (s * s) / (n * q), worst }')"
+    fi
+    gadd "f3.jain" "min:0.98" "$jain"
+    gadd "f3.worst_deviation" "max:0.15" "$worst"
+    log "F3 rep $rep: Jain $jain, worst deviation from fair share $worst over ${window}s, utilisation ${util}%"
+  fi
+}
+
+# F5 priority inside one tenant (on the baseline the same runs in one FIFO, for contrast).
+gate_f5() { # rep
+  local name="gate-f5-r$1" a b wait99
+  a="$(fixture_run "$name" sleep "$(scaled 5000)" "$SLEEP_INPUT" 5)"
+  wait_started "$a"; sleep 3
+  b="$(psql_script <<SQL | tail -1
+INSERT INTO run (id, workflow_def_id, state, params$(has_fair && echo ', priority'))
+SELECT gen_random_uuid(), d.id, 'RUNNING', '{}'$(has_fair && echo ', 9') FROM workflow_def d WHERE d.name = '$name'
+RETURNING id \gset
+INSERT INTO task_instance (run_id, task_key, handler, state, attempt, max_attempts, available_at, idempotency_key, input)
+SELECT :'id', 'h' || g, 'sleep', 'READY', 0, 3, clock_timestamp(), :'id' || ':h' || g, '$SLEEP_INPUT'::jsonb
+FROM generate_series(1, $(scaled 100)) g;
+SELECT :'id';
+SQL
+)"
+  wait_run "$b"
+  cancel_run "$a"
+  wait99="$(sql "SELECT round(percentile_cont(0.99) WITHIN GROUP (ORDER BY extract(epoch FROM started_at - available_at))::numeric, 3)
+                 FROM task_instance WHERE run_id = '$b'")"
+  gadd "f5.high_wait_p99_s" "max:1" "$wait99"
+  log "F5 rep $1: priority 9 run's queue wait p99 ${wait99}s"
+  wait_rest "'$a','$b'"
+}
+
+# F7 small tenants at the head of a large backlog.
+gate_f7() { # rep
+  local a ids=() i in_list before after util first fb claims lo hi secs total window
+  a="$(fixture_run "gate-f7a-r$1" sleep "$(scaled 20000)" "$SLEEP_INPUT")"
+  wait_started "$a"
+  before="$(mktemp -d)"; after="$(mktemp -d)"
+  claim_snapshot "$before"
+  for ((i = 0; i < 50; i++)); do
+    ids+=("$(fixture_run "gate-f7s-r$1-$i" sleep 3 "$SLEEP_INPUT")")
+    sleep 0.2
+  done
+  in_list="'$(printf '%s' "${ids[*]}" | sed "s/ /','/g")'"
+  wait_rest "$in_list"
+  claim_snapshot "$after"
+  IFS='|' read -r lo hi <<<"$(sql "SELECT quote_literal(min(created_at)) || '::timestamptz',
+                                          quote_literal(max(created_at)) || '::timestamptz' FROM run WHERE id IN ($in_list)")"
+  cancel_run "$a"
+  secs="$(slot_seconds "$in_list,'$a'" "$lo" "$hi")"
+  total="$(printf '%s\n' "$secs" | awk -F'|' '{ s += $2 } END { print s + 0 }')"
+  window="$(sql "SELECT extract(epoch FROM $hi - $lo)")"
+  util="$(awk -v b="$total" -v w="$window" -v s="$WORKER_SLOTS" 'BEGIN { if (w <= 0) print "empty"; else printf "%.2f", 100 * b / (s * w) }')"
+  first="$(sql "SELECT round(max(fc)::numeric, 3) FROM (SELECT extract(epoch FROM min(t.started_at) - r.created_at) AS fc
+                FROM run r JOIN task_instance t ON t.run_id = r.id WHERE r.id IN ($in_list) GROUP BY r.id) x")"
+  fb=$(( $(cat "$after/fallbacks") - $(cat "$before/fallbacks") ))
+  IFS='|' read -r _ _ claims <<<"$(completion_quantiles "$before/claim" "$after/claim")"
+  gadd "f7.utilisation_pct" pp3 "$util"
+  gadd "f7.small_first_claim_max_s" "max:0.5" "$first"
+  gadd "f7.fallback_pct" "max:1" "$(awk -v f="$fb" -v c="$claims" 'BEGIN { if (c > 0) printf "%.2f", 100 * f / c; else print "n/a" }')"
+  log "F7 rep $1: utilisation ${util}%, slowest small first claim ${first}s, fallbacks $fb of $claims claims"
+  wait_rest "'$a'"
+  rm -rf "$before" "$after"
+}
+
+# FAIR_CASES (--fair-cases): the cases to run, default all of backlog spread many held f1 f2 f3 f5 f7.
+fair_case() { case " ${FAIR_CASES:-all} " in *" all "*|*" $1 "*) return 0 ;; *) return 1 ;; esac; }
+
+gate_fair_cases() {
+  local rep
+  for ((rep = 1; rep <= REPEAT; rep++)); do
+    fair_case backlog && gate_backlog "$rep"
+    fair_case spread && gate_spread spread "$SPREAD_RUNS" "$rep" 0
+    fair_case many && gate_spread many "$MANY_RUNS" "$rep" 0
+    fair_case held && gate_spread held "$SPREAD_RUNS" "$rep" 1
+  done
+  log "fairness scenarios (sleep 100 ms, $WORKER_SLOTS slots), $FAIR_REPEAT repetition(s)"
+  for ((rep = 1; rep <= FAIR_REPEAT; rep++)); do
+    fair_case f1 && gate_f1 "$rep"
+    fair_case f2 && gate_weights f2 "$rep" 3 1
+    fair_case f3 && gate_weights f3 "$rep" 1 1 2 4
+    fair_case f5 && gate_f5 "$rep"
+    fair_case f7 && gate_f7 "$rep"
+  done
+  return 0
+}
+
+# Evaluates the absolute gate kinds of the branch ("max:L", "min:L", "band:LO:HI"); one Markdown table.
+absolute_gates() {
+  local m k v verdict out="| Metric | Gate | Median | Verdict |
+|---|---|---:|---|"
+  for m in "${GORDER[@]}"; do
+    k="${GKIND[$m]}"
+    case "$k" in max:*|min:*|band:*) ;; *) continue ;; esac
+    v="$(gmedian "$m")"
+    verdict="$(awk -v v="$v" -v k="$k" 'BEGIN {
+      n = split(k, p, ":")
+      if (v !~ /^-?[0-9]+(\.[0-9]+)?$/) { print (v == "timeout" ? "FAIL (incomplete)" : v == "empty" ? "FAIL (empty window)" : "FAIL (n/a)"); exit }
+      if (p[1] == "max") ok = (v + 0 <= p[2] + 0)
+      else if (p[1] == "min") ok = (v + 0 >= p[2] + 0)
+      else ok = (v + 0 >= p[2] + 0 && v + 0 <= p[3] + 0)
+      print ok ? "PASS" : "FAIL" }')"
+    out+=$'\n'"| \`$m\` | $k | $v | $verdict |"
+  done
+  printf '%s\n' "$out"
+}
+
+# "full", or "partial: ..." naming the options that left cases out or scaled them down. compare.sh does not give an
+# overall PASS to a partial measurement.
+run_scope() {
+  local parts=()
+  [ "${RARE_ONLY:-0}" = 1 ] && parts+=("--rare-only")
+  [ "${FAIR_ONLY:-0}" = 1 ] && parts+=("--fair-only")
+  [ "$FAIR" = 1 ] || parts+=("--no-fair")
+  [ "$RARE" = 1 ] || [ "${FAIR_ONLY:-0}" = 1 ] || parts+=("--no-rare")
+  [ "${FAIR_CASES:-all}" = all ] || parts+=("--fair-cases $FAIR_CASES")
+  [ "$FAIR_SCALE" = 1 ] || parts+=("--fair-scale $FAIR_SCALE")
+  if [ "${#parts[@]}" -eq 0 ]; then echo full; else local IFS=,; echo "partial: ${parts[*]}"; fi
+}
+
 gate_main() {
   local w n rep probe_w probe_n max_n=0 started_workers
   for n in $GATE_TASKS; do
@@ -454,6 +889,7 @@ gate_main() {
 
   for w in $WORKERS; do
     [ "${RARE_ONLY:-0}" = 1 ] && break   # --rare-only: only the rare-path probes
+    [ "${FAIR_ONLY:-0}" = 1 ] && break   # --fair-only: only the fair scheduling cases
     log "scaling to $w worker(s)"
     dc up -d --wait --wait-timeout 300 --no-recreate --scale "worker=$w" postgres api worker >&2
     if [ "$WARMUP" -gt 0 ]; then
@@ -470,6 +906,13 @@ gate_main() {
     done
   done
 
+  if [ "$FAIR" = 1 ] && [ "${RARE_ONLY:-0}" != 1 ]; then
+    log "fair scheduling cases (ADR 0010) with $probe_w worker(s)$(has_fair || echo '; no scheduling_tenant: baseline, fair gates n/a')"
+    dc up -d --wait --wait-timeout 300 --no-recreate --scale "worker=$probe_w" postgres api worker >&2
+    WORKER_SLOTS=$((probe_w * CONCURRENCY))
+    gate_fair_cases
+  fi
+
   if [ "$RARE" = 1 ]; then
     log "rare paths: stopping the workers (fixtures must not be claimed)"
     dc up -d --wait --wait-timeout 300 --no-recreate --scale worker=0 postgres api worker >&2
@@ -477,10 +920,15 @@ gate_main() {
   fi
 
   # ---- report
-  local tsv="${OUT%.*}.tsv" m med table
+  local tsv="${OUT%.*}.tsv" m med table policy scope
+  # The claim policy the workers ran with: the fair claim needs scheduling_tenant (a baseline without it claims FIFO).
+  if has_fair; then policy="${FYBENCH_WORKER_CLAIM_POLICY:-fair}"; else policy="fifo (no scheduling_tenant)"; fi
+  scope="$(run_scope)"
   mkdir -p "$(dirname "$OUT")"
   {
     printf '# label\t%s\n' "$LABEL"
+    printf '# claim_policy\t%s\n' "$policy"
+    printf '# scope\t%s\n' "$scope"
     printf 'metric\tkind\tmedian\tvalues\n'
     for m in "${GORDER[@]}"; do
       med="$(gmedian "$m")"
@@ -510,6 +958,7 @@ gate_main() {
     echo "- Workers [$WORKERS] x concurrency $CONCURRENCY; throughput runs of [$GATE_TASKS] independent \`echo\` tasks;"
     echo "  $PARALLEL_RUNS concurrent runs splitting $PARALLEL_TASKS tasks; warm-up $WARMUP tasks per worker count."
     echo "- Worker idle poll backoff bounded at $MAX_POLL (FLOWYARD_WORKER_MAX_POLL_INTERVAL)."
+    echo "- Claim policy: $policy. Scope: $scope."
     echo "- $REPEAT repetition(s); every value is the median over them."
     echo "- Probe run ($probe_w workers, $probe_n tasks): wait sampler, completion timer, WAL, history check."
     echo "- Rare paths: wide promotion of $RARE_CHILDREN children, cancel and requeue of $RARE_TASKS-task runs;"
@@ -520,7 +969,17 @@ gate_main() {
     echo "$table"
     echo
     echo "Gate kinds: \`tps\` (branch median >= 90 % of baseline), \`rare\` (<= 125 %), \`share2\` / \`share5\` (Lock /"
-    echo "LWLock share at most +2 / +5 percentage points), \`max3\` / \`max1\` (branch value <= 3 s / < 1 s), \`info\` (report only)."
+    echo "Lock + LWLock share at most +2 / +5 percentage points), \`max3\` / \`max1\` (branch value <= 3 s / < 1 s),"
+    echo "\`info\` (report only)."
+    if [ "$FAIR" = 1 ]; then
+      echo "Fair scheduling (ADR 0010): \`tps85\` / \`tps80\` (>= 85 % / 80 % of baseline), \`x2\` (at most twice the"
+      echo "baseline), \`pp3\` (at most 3 percentage points below baseline), and the absolute kinds below, evaluated on"
+      echo "this measurement alone. \`empty\`: a fairness window under 3 s (fails like \`timeout\`)."
+      echo
+      echo "## Absolute gates"
+      echo
+      if has_fair; then absolute_gates; else echo "n/a: no \`scheduling_tenant\` (a baseline; the scenarios above are for contrast)."; fi
+    fi
   } >"$OUT"
   log "report written to $OUT, medians to $tsv"
 }

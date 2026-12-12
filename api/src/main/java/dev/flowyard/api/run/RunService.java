@@ -67,6 +67,13 @@ public class RunService {
         return creator.create(workflowName, version, params);
     }
 
+    /** As above, with the request's tenant and priority (either null to fall back, ADR 0010). */
+    @Transactional
+    public UUID create(String workflowName, Integer version, JsonNode params,
+            dev.flowyard.common.workflow.Scheduling override) {
+        return creator.create(workflowName, version, params, RunCreator.Origin.api(), override);
+    }
+
     /** Fan-out entries by key, in definition order. */
     public static Map<String, TaskDefinition> fanOuts(WorkflowDefinition definition) {
         Map<String, TaskDefinition> fanOuts = new LinkedHashMap<>();
@@ -207,8 +214,14 @@ public class RunService {
 
     @Transactional(readOnly = true)
     public RunPage list(String workflowName, UUID triggerId, UUID rerunOf, int page, int size) {
-        return new RunPage(runs.listRuns(workflowName, triggerId, rerunOf, size, (long) page * size), page, size,
-                runs.countRuns(workflowName, triggerId, rerunOf));
+        return list(workflowName, triggerId, rerunOf, null, page, size);
+    }
+
+    /** As above, optionally for one tenant (ADR 0010). */
+    @Transactional(readOnly = true)
+    public RunPage list(String workflowName, UUID triggerId, UUID rerunOf, String tenant, int page, int size) {
+        return new RunPage(runs.listRuns(workflowName, triggerId, rerunOf, tenant, size, (long) page * size), page,
+                size, runs.countRuns(workflowName, triggerId, rerunOf, tenant));
     }
 
     /** The re-run origin of the run (ADR 0009), or null. */
