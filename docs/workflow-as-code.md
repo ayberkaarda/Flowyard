@@ -174,6 +174,8 @@ Sources are chosen by extension: `.yaml`/`.yml`, `.json`, and `.ts`, `.mts`, `.j
 warning). There is deliberately no `--token` option, so the token never shows up in a process list or shell history.
 The token is only sent over `https` or to `localhost`, `127.0.0.0/8` and `::1` (decided from the URL, without a DNS
 lookup); set `FLOWYARD_ALLOW_HTTP=1` to send it over plain http on a network you trust. Redirects are not followed.
+A token with whitespace, control or non-ASCII characters is refused before anything is sent, and errors never quote
+request headers. `FLOWYARD_URL` may include a base path (`https://host/flowyard`).
 Without a token, no `Authorization` header is sent (for an API started with `FLOWYARD_ALLOW_ANONYMOUS`).
 
 **Output.** Problems are printed as `file:line:column CODE path: message`; for YAML and JSON sources the API's
@@ -184,7 +186,7 @@ violations are mapped back to the line of the value they name. `--json` prints m
 | 0 | Success |
 | 1 | The definition is invalid (compile errors or the API's `400`) |
 | 2 | Usage error (unknown option or command, missing file, unsupported source, Node too old for TypeScript) |
-| 3 | Connection failure, `401`, `403`, `404` or a server error |
+| 3 | Connection failure, `401`, `403`, `404`, a server error, or an answer that is not JSON |
 | 4 | `409` (a registration lost a version race; retrying is safe) or `413` (larger than `max-body-bytes`) |
 
 ## Editor support

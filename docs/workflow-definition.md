@@ -45,7 +45,8 @@ Unknown fields are rejected, so a typo such as `depends_on` fails loudly instead
 `scheduling` too. A member given twice (`"maxAttempts": 2, "maxAttempts": 4`), anywhere in the body including
 `input`, is refused rather than resolved to one of them, and the definition's own fields are not coerced: a string
 field takes a JSON string (`"key": 5` is refused), an integer field a JSON integer (`"3"`, `""` and `3.0` are
-refused). `null` means "absent" for every optional field. `input` is any JSON value and is not checked here.
+refused). `null` means "absent" for every optional field. `input` is any JSON value and is not checked here. Content after the definition is refused, and a body declared with
+a charset other than UTF-8 is decoded with it.
 
 ## JSON Schema
 
