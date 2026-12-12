@@ -8,10 +8,11 @@ extra["testcontainers.version"] = libs.versions.testcontainers.get()
 // The container tests run the worker's boot jar in a container.
 evaluationDependsOn(":worker")
 
-val workerClasses = files(project(":worker").extensions.getByType<SourceSetContainer>()["main"].output.classesDirs)
-
 dependencies {
     implementation(project(":common"))
+    // The worker API (ADR 0012) runs the worker's claim and outcome code: its plain library jar, used only through
+    // dev.flowyard.worker.exec (the API's component scan stays in dev.flowyard.api).
+    implementation(project(":worker"))
     implementation("org.springframework.boot:spring-boot-starter-web")
     implementation("org.springframework.boot:spring-boot-starter-actuator")
     implementation("org.springframework.boot:spring-boot-starter-jdbc")
@@ -31,8 +32,6 @@ dependencies {
     testImplementation("io.opentelemetry:opentelemetry-sdk-testing")
     // Reference JSON Schema validator for the schema conformance test (ADR 0011); test only.
     testImplementation("com.networknt:json-schema-validator:1.5.6")
-    // In-process claim loops for end-to-end tests: the worker's classes only (its application.yml stays out).
-    testImplementation(workerClasses)
     testRuntimeOnly("org.junit.platform:junit-platform-launcher")
 }
 
