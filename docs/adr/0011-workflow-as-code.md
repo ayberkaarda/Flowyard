@@ -1,6 +1,7 @@
 # ADR 0011: Workflow-as-code (a YAML profile, a JSON Schema and a TypeScript SDK)
 
-Status: Proposed (revised after one review; see [Review findings](#review-findings))
+Status: Accepted (revised after one review; see [Review findings](#review-findings)). Implemented except the
+dashboard behaviour, which follows its design; see [Deviations](#deviations).
 
 ## Context
 
@@ -1025,3 +1026,21 @@ Where the implementation differs from the text above, and why.
 
 | # | Where | Deviation | Reason |
 |---|---|---|---|
+| 1 | Test 0 | Observed, not inferred: a duplicate member before a record has all its components keeps the last value; one after it (all ten task components, or all three of `fanOut`) is a `500` ("the request could not be processed"); `"handler": true` binds as `"true"` and fails as `UNKNOWN_HANDLER`; `"maxAttempts": ""` binds as `null`. | Pinned in `DefinitionParsingIT` before the change. The `500` is a reason more to refuse duplicates. |
+| 2 | Strict parsing | Refused coercions read `<path>: invalid value for this field` (Jackson's `InvalidFormatException`) for strings given numbers or booleans, and `invalid value for this field` or `value has the wrong JSON type` for numeric or empty strings given to integers, rather than one wording. | `ProblemHandler.describe` renders the exception Jackson raises; both name the field, which is what the text asked. |
+| 3 | Schema | Patterns end with `(?![\s\S])` instead of `$`, in the committed schema itself, rather than running the Java test validator with whole-string semantics. | One pattern text then behaves the same under Java's `find`, ECMAScript and the editors (M9); the reference validator needs no configuration. |
+| 4 | Test 5 | The in-process S1/S2 check lives in `DefinitionSchemaConformanceIT` (it needs the application's mapper for the `DefinitionReader`), with the dry-run cases in the same class; corpus files carry their expected verdict in an `expect` member. | One class, one context; there is no SDK-side consumer of verdicts any more (cut M8a). |
+| 5 | Test 5 | The pattern enumeration is exhaustive to 6 tokens (3,457,437 strings with the random part, 9.6 s on the development machine), not 7. | Seven tokens extrapolate to about two minutes, beyond the 60 s budget; the ADR's fallback. |
+| 6 | YAML profile | A bracket-depth scan runs before parsing and refuses flow nesting beyond the limit (`TOO_DEEP`); brackets in plain scalars are counted, so it can only refuse more. | Open point: the parser library took 3.7 s on 1 MiB of `[`. With the scan every hostile input of test 13 ends well within 2 s. |
+| 7 | YAML profile | Only the first `YAML_SYNTAX` error of a document is reported, and an anchor's or tag's position is that of the value it is attached to. | Later syntax errors are usually consequences of the first; the parser gives the value's range, not the anchor's. |
+| 8 | Test 6 | Measured SnakeYAML readings: `y`, `n`, `0o17` and `1.2.3` are strings to it; `-.Inf` and `<<` as values, `\/` and backslash-tab fail to load. All stay refused. | Recorded in the corpus (`yaml11`); `\/` and backslash-tab failing in a common 1.1 reader confirms R5's reason. |
+| 9 | Emitter | A number literal with an exponent but no fraction or no sign is written in the profile's form with the same value (`1e5` as `1.0e+5`, `1E-7` as `1.0E-7`). | The profile refuses `1e5` (YAML 1.1 reads it as a string), so emitting the literal as it is would not read back. |
+| 10 | CLI | A TypeScript or JavaScript source is read through the workflow's `toJsonText()` and the CLI's own JSON reader, not `toValue()`. | The workflow may come from another copy of the SDK, whose value classes are not the CLI's (found by `check-examples`, where the examples import the built SDK). |
+| 11 | CLI | A missing source file exits with 2 (usage) like an unsupported extension. | It is the caller's mistake, not a connection or server failure. |
+| 12 | Builder | Extra codes: `INVALID_NUMBER` (an `exact()` literal that is not a JSON number within the double range), `UNSUPPORTED_VALUE` (`undefined` in an array, class instances). | Cases the text did not name. |
+| 13 | SDK | A third entry, `@flowyard/sdk/json` (the exact JSON model, reader, writer, equality and source map), besides the builder and `@flowyard/sdk/yaml`. | The dashboard needs the exact reader and `locate` without the builder (M5). |
+| 14 | SDK | `@typescript-eslint/no-unsafe-class-instance-assignment` is off in the SDK's lint configuration. | The rule overflows the stack on the recursive `Json` and `TemplateJson` types. |
+| 15 | Examples | `examples/ts/tsconfig.json` (not `examples/tsconfig.json`) type-checks the TypeScript twins. | Every `examples/*.json` is an example definition to the checks; a tsconfig there would be read as one. |
+| 16 | Repository | `.gitattributes` marks `schema/conformance/**` as `-text`. | The corpora are compared byte for byte (positions, byte order marks, UTF-16 input); line-ending conversion on checkout would change them. |
+| 17 | Source map | When the whole path matches in several ways, the deepest node every match passes through is used; the longest unambiguous prefix applies only when nothing matches the whole path. | The longest unique prefix could be a node of one reading only (`a` for a path that may mean the member `a.b`). |
+| 18 | Web | The web image is built from the repository root and `web/package.json` links the SDK already, before the dashboard uses it. | Owned by this step so that the dashboard step only adds pages; the smoke stack built and served it. |
