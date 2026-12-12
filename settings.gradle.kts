@@ -13,4 +13,4 @@ dependencyResolutionManagement {
 
 rootProject.name = "flowyard"
 
-include("common", "api", "worker")
+include("common", "api", "worker", "conformance")
