@@ -22,7 +22,8 @@ public class WorkerApiDatabase implements DisposableBean {
     private final JdbcClient jdbc;
     private final TransactionTemplate tx;
 
-    public WorkerApiDatabase(JdbcConnectionDetails connection, WorkerApiProperties properties) {
+    public WorkerApiDatabase(JdbcConnectionDetails connection, javax.sql.DataSource operatorPool,
+            WorkerApiProperties properties) {
         HikariConfig config = new HikariConfig();
         config.setPoolName("worker-api");
         config.setJdbcUrl(connection.getJdbcUrl());
@@ -30,6 +31,11 @@ public class WorkerApiDatabase implements DisposableBean {
         config.setPassword(connection.getPassword());
         if (connection.getDriverClassName() != null) {
             config.setDriverClassName(connection.getDriverClassName());
+        }
+        // The operator pool's driver properties (ssl, options, timeouts set through
+        // spring.datasource.hikari.data-source-properties) apply to this pool too.
+        if (operatorPool instanceof HikariDataSource hikari) {
+            config.setDataSourceProperties(hikari.getDataSourceProperties());
         }
         config.setMaximumPoolSize(properties.dbPoolSize());
         config.setMinimumIdle(Math.min(2, properties.dbPoolSize()));

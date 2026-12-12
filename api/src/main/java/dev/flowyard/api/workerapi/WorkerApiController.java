@@ -61,6 +61,14 @@ class WorkerApiController {
     private final WorkerApiProperties properties;
     private final WorkerApiMetrics metrics;
     private final ObjectMapper mapper;
+    /**
+     * Requests reading a body over {@link #LARGE_BODY_BYTES} (or of unknown length) at once on this replica: a parsed
+     * 4 MiB body can take tens of MB of heap, so their number is bounded and the next one is refused with 429.
+     */
+    private final java.util.concurrent.Semaphore largeBodies;
+
+    static final long LARGE_BODY_BYTES = 64 * 1024;
+    private static final String LARGE_BODY = WorkerApiController.class.getName() + ".largeBody";
 
     WorkerApiController(SessionService sessions, WorkerApiService service, WorkerApiProperties properties,
             WorkerApiMetrics metrics, WorkerApiConfig.WorkerApiJson json) {
@@ -69,13 +77,14 @@ class WorkerApiController {
         this.properties = properties;
         this.metrics = metrics;
         this.mapper = json.mapper();
+        this.largeBodies = new java.util.concurrent.Semaphore(properties.maxLargeBodies());
     }
 
     // ---- Sessions ----
 
     @PostMapping("/worker/v1/sessions")
     ResponseEntity<ObjectNode> register(HttpServletRequest request) throws IOException {
-        return timed("register", () -> {
+        return timed(request, "register", () -> {
             Credential credential = credential(request);
             Body body = body(request, properties.maxRequestBytes(),
                     Set.of("protocol", "instance", "incarnation", "kind", "version", "handlers", "concurrency"));
@@ -113,7 +122,7 @@ class WorkerApiController {
 
     @PostMapping("/worker/v1/sessions/end")
     ResponseEntity<Void> end(HttpServletRequest request) throws IOException {
-        return timed("end", () -> {
+        return timed(request, "end", () -> {
             Credential credential = credential(request);
             body(request, properties.maxRequestBytes(), Set.of()).allowEmpty();
             Session session = sessions.identify(sessionId(request), credential.name());
@@ -126,7 +135,7 @@ class WorkerApiController {
 
     @PostMapping("/worker/v1/claims")
     ResponseEntity<ObjectNode> claim(HttpServletRequest request) throws IOException {
-        return timed("claim", () -> {
+        return timed(request, "claim", () -> {
             Credential credential = credential(request);
             Body body = body(request, properties.maxRequestBytes(), Set.of("max", "reconcile", "held"));
             int max = body.integer("max", true);
@@ -154,7 +163,7 @@ class WorkerApiController {
 
     @PostMapping("/worker/v1/heartbeats")
     ResponseEntity<ObjectNode> heartbeat(HttpServletRequest request) throws IOException {
-        return timed("heartbeat", () -> {
+        return timed(request, "heartbeat", () -> {
             Credential credential = credential(request);
             Body body = body(request, properties.maxRequestBytes(), Set.of("leases"));
             Session session = sessions.identify(sessionId(request), credential.name());
@@ -176,7 +185,7 @@ class WorkerApiController {
 
     @PostMapping("/worker/v1/tasks/{taskId}/fan-in")
     ResponseEntity<ObjectNode> fanIn(@PathVariable UUID taskId, HttpServletRequest request) throws IOException {
-        return timed("fan_in", () -> {
+        return timed(request, "fan_in", () -> {
             Credential credential = credential(request);
             Body body = body(request, properties.maxRequestBytes(), Set.of("leaseToken"));
             Session session = sessions.identify(sessionId(request), credential.name());
@@ -186,7 +195,7 @@ class WorkerApiController {
 
     @PostMapping("/worker/v1/tasks/{taskId}/logs")
     ResponseEntity<ObjectNode> logs(@PathVariable UUID taskId, HttpServletRequest request) throws IOException {
-        return timed("logs", () -> {
+        return timed(request, "logs", () -> {
             Credential credential = credential(request);
             Body body = body(request, properties.maxRequestBytes(), Set.of("leaseToken", "attempt", "lines"));
             UUID token = body.uuid("leaseToken", true);
@@ -203,7 +212,7 @@ class WorkerApiController {
 
     @PostMapping("/worker/v1/tasks/{taskId}/complete")
     ResponseEntity<ObjectNode> complete(@PathVariable UUID taskId, HttpServletRequest request) throws IOException {
-        return timed("complete", () -> {
+        return timed(request, "complete", () -> {
             Credential credential = credential(request);
             Body body = body(request, properties.maxOutputBytes(), Set.of("leaseToken", "attempt", "output", "logs"));
             UUID token = body.uuid("leaseToken", true);
@@ -217,7 +226,7 @@ class WorkerApiController {
 
     @PostMapping("/worker/v1/tasks/{taskId}/fail")
     ResponseEntity<ObjectNode> fail(@PathVariable UUID taskId, HttpServletRequest request) throws IOException {
-        return timed("fail", () -> {
+        return timed(request, "fail", () -> {
             Credential credential = credential(request);
             Body body = body(request, properties.maxOutputBytes(),
                     Set.of("leaseToken", "attempt", "kind", "error", "logs"));
@@ -238,7 +247,7 @@ class WorkerApiController {
 
     @PostMapping("/worker/v1/tasks/{taskId}/release")
     ResponseEntity<ObjectNode> release(@PathVariable UUID taskId, HttpServletRequest request) throws IOException {
-        return timed("release", () -> {
+        return timed(request, "release", () -> {
             Credential credential = credential(request);
             Body body = body(request, properties.maxRequestBytes(), Set.of("leaseToken", "attempt", "reason"));
             UUID token = body.uuid("leaseToken", true);
@@ -293,7 +302,7 @@ class WorkerApiController {
     // ---- Helpers ----
 
     /** Runs a call, recording its duration and result; problems are recorded by their HTTP status class. */
-    private <T> ResponseEntity<T> timed(String call, Supplier<ResponseEntity<T>> body,
+    private <T> ResponseEntity<T> timed(HttpServletRequest request, String call, Supplier<ResponseEntity<T>> body,
             java.util.function.Function<ResponseEntity<T>, String> result) {
         long started = System.nanoTime();
         try {
@@ -306,6 +315,11 @@ class WorkerApiController {
         } catch (RuntimeException e) {
             metrics.request(call, "error", System.nanoTime() - started);
             throw e;
+        } finally {
+            if (Boolean.TRUE.equals(request.getAttribute(LARGE_BODY))) {
+                request.removeAttribute(LARGE_BODY);
+                largeBodies.release();
+            }
         }
     }
 
@@ -373,9 +387,20 @@ class WorkerApiController {
     private Body body(HttpServletRequest request, int limit, Set<String> allowed) {
         byte[] bytes;
         try {
-            if (request.getContentLengthLong() > limit) {
+            long declared = request.getContentLengthLong();
+            if (declared > limit) {
                 throw new Problem(HttpStatus.PAYLOAD_TOO_LARGE, WorkerProblems.TOO_LARGE,
                         "request body exceeds " + limit + " bytes");
+            }
+            if ((declared < 0 || declared > LARGE_BODY_BYTES) && limit > LARGE_BODY_BYTES
+                    && request.getAttribute(LARGE_BODY) == null) {
+                if (!largeBodies.tryAcquire()) {
+                    metrics.rejected("large_bodies");
+                    throw new Problem(HttpStatus.TOO_MANY_REQUESTS, WorkerProblems.RATE_LIMITED,
+                            "too many large request bodies at once on this server; retry", 1000L);
+                }
+                // Released when the call ends (timed).
+                request.setAttribute(LARGE_BODY, Boolean.TRUE);
             }
             try (InputStream in = request.getInputStream()) {
                 bytes = in.readNBytes(limit + 1);

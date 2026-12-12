@@ -35,7 +35,7 @@ public class CredentialRepository {
      * stalled database cannot hold the reload.
      */
     public List<Credential> all() {
-        return jdbc.sql("SELECT " + COLUMNS + " FROM worker_credential ORDER BY name LIMIT " + MAX_CREDENTIALS)
+        return jdbc.sql("SELECT " + COLUMNS + " FROM worker_credential ORDER BY name")
                 .query(Credential.class).list();
     }
 
@@ -48,12 +48,19 @@ public class CredentialRepository {
                 .query(Credential.class).optional();
     }
 
-    /** Inserts a credential; false when the name is taken (nothing changed). */
+    /**
+     * Inserts a credential while fewer than {@link #MAX_CREDENTIALS} exist; false when the name is taken or the table
+     * is full (nothing changed). Concurrent creates can overshoot the cap by a few; the snapshot loads every row, so
+     * none is ever dropped.
+     */
     public boolean insert(String name, byte[] digest, int maxLeases, String note, OffsetDateTime expiresAt) {
         return jdbc.sql("""
                 INSERT INTO worker_credential (name, secret_digest, max_leases, note, expires_at)
-                VALUES (:name, :digest, :maxLeases, :note, :expiresAt)
+                SELECT CAST(:name AS text), CAST(:digest AS bytea), CAST(:maxLeases AS int), CAST(:note AS text),
+                       CAST(:expiresAt AS timestamptz)
+                WHERE (SELECT count(*) FROM worker_credential) < :max
                 ON CONFLICT (name) DO NOTHING""")
+                .param("max", MAX_CREDENTIALS)
                 .param("name", name).param("digest", digest).param("maxLeases", maxLeases).param("note", note)
                 .param("expiresAt", expiresAt).update() == 1;
     }

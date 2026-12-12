@@ -55,16 +55,16 @@ class WorkerCredentialController {
         if (request.expiresAt() != null && !request.expiresAt().isAfter(OffsetDateTime.now())) {
             throw new BadRequestException("expiresAt must be in the future");
         }
-        if (credentials.count() >= CredentialRepository.MAX_CREDENTIALS) {
-            throw new ConflictException("at most " + CredentialRepository.MAX_CREDENTIALS
-                    + " worker credentials may exist (revoked ones included)");
-        }
         String token = WorkerTokens.generate(request.name());
         String secret = WorkerTokens.parse(token).secret();
         if (!credentials.insert(request.name(), WorkerTokens.digest(secret), maxLeases, request.note(),
                 request.expiresAt())) {
-            throw new ConflictException("worker credential '" + request.name() + "' already exists; rotation is a "
-                    + "new credential under another name");
+            if (credentials.find(request.name()).isPresent()) {
+                throw new ConflictException("worker credential '" + request.name() + "' already exists; rotation is "
+                        + "a new credential under another name");
+            }
+            throw new ConflictException("at most " + CredentialRepository.MAX_CREDENTIALS
+                    + " worker credentials may exist (revoked ones included)");
         }
         return new Created(request.name(), token, maxLeases, request.note(), request.expiresAt());
     }

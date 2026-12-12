@@ -56,6 +56,9 @@ class WorkerApiConfig {
             copy.enable(JsonParser.Feature.STRICT_DUPLICATE_DETECTION);
             copy.enable(DeserializationFeature.USE_BIG_DECIMAL_FOR_FLOATS);
             copy.setNodeFactory(JsonNodeFactory.withExactBigDecimals(true));
+            // Bounded nesting and number length: a body is untrusted input (its size is bounded by the controller).
+            copy.getFactory().setStreamReadConstraints(com.fasterxml.jackson.core.StreamReadConstraints.builder()
+                    .maxNestingDepth(64).maxNumberLength(1000).build());
             return new WorkerApiJson(copy);
         }
 
@@ -67,9 +70,8 @@ class WorkerApiConfig {
             connector.setProperty("address", properties.address());
             if (connector.getProtocolHandler() instanceof AbstractProtocol<?> protocol) {
                 protocol.setExecutor(new VirtualThreadExecutor("worker-api-"));
-                if (server.getTomcat().getMaxConnections() > 0) {
-                    protocol.setMaxConnections(server.getTomcat().getMaxConnections());
-                }
+                // Fewer than the operator connector's: every worker connection is an authenticated client.
+                protocol.setMaxConnections(properties.maxConnections());
                 if (server.getTomcat().getConnectionTimeout() != null) {
                     protocol.setConnectionTimeout((int) server.getTomcat().getConnectionTimeout().toMillis());
                 }
@@ -87,8 +89,9 @@ class WorkerApiConfig {
         }
 
         @Bean
-        WorkerApiDatabase workerApiDatabase(JdbcConnectionDetails connection, WorkerApiProperties properties) {
-            return new WorkerApiDatabase(connection, properties);
+        WorkerApiDatabase workerApiDatabase(JdbcConnectionDetails connection, javax.sql.DataSource operatorPool,
+                WorkerApiProperties properties) {
+            return new WorkerApiDatabase(connection, operatorPool, properties);
         }
 
         @Bean
@@ -101,10 +104,12 @@ class WorkerApiConfig {
          * snapshot's own daemon thread (not a ScheduledExecutorService bean, which would replace Spring's scheduler).
          */
         @Bean(destroyMethod = "close")
-        CredentialSnapshot credentialSnapshot(WorkerApiDatabase database, WorkerApiProperties properties) {
-            // A 2 s query timeout: a stalled database must not hold the reload (the previous snapshot stays).
+        CredentialSnapshot credentialSnapshot(javax.sql.DataSource operatorPool, WorkerApiProperties properties) {
+            // From the main pool, not the worker API's: workers saturating their own pool must not hold off the
+            // reload, which is how a revocation reaches this replica. A 2 s query timeout: a stalled database must not
+            // hold it either (the previous snapshot stays).
             org.springframework.jdbc.core.JdbcTemplate timed =
-                    new org.springframework.jdbc.core.JdbcTemplate(database.pool());
+                    new org.springframework.jdbc.core.JdbcTemplate(operatorPool);
             timed.setQueryTimeout(2);
             CredentialRepository repository = new CredentialRepository(
                     org.springframework.jdbc.core.simple.JdbcClient.create(timed));

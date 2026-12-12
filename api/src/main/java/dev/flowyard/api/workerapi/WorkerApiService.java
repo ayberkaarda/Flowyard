@@ -77,7 +77,11 @@ public class WorkerApiService {
     record Bound(ClaimedTask task, String state, boolean overdue, boolean overdueWithGrace) {
     }
 
+    /** Class id of the per-credential claim lock (the leader election uses 1179408708, ADR 0007). */
+    static final int CLAIM_LOCK_CLASS = 1179408712;
+
     private final JdbcClient jdbc;
+    private final org.springframework.transaction.support.TransactionTemplate tx;
     private final TaskStore store;
     private final OutcomeRecorder outcomes;
     private final WorkerApiProperties properties;
@@ -104,6 +108,7 @@ public class WorkerApiService {
     public WorkerApiService(WorkerApiDatabase database, WorkerApiProperties properties, ObjectMapper exactMapper,
             WorkerTelemetry telemetry) {
         this.jdbc = database.jdbc();
+        this.tx = database.tx();
         this.store = new TaskStore(database.jdbc(), database.tx());
         this.properties = properties;
         this.mapper = exactMapper;
@@ -125,32 +130,48 @@ public class WorkerApiService {
                         session.workerId(), released);
             }
         }
-        Map<String, Object> counts = jdbc.sql("""
-                SELECT count(*) FILTER (WHERE worker_id = :w) AS session_leases, count(*) AS credential_leases
-                FROM task_instance
-                WHERE state = 'RUNNING' AND worker_id LIKE :prefix""")
-                .param("w", session.workerId()).param("prefix", session.credential() + ":%")
-                .query().singleRow();
-        int free = Math.min(Math.min(max, properties.maxClaimBatch()),
-                Math.min(session.concurrency() - ((Number) counts.get("session_leases")).intValue(),
-                        maxLeases - ((Number) counts.get("credential_leases")).intValue()));
-        boolean capped = free < max;
-        if (free <= 0) {
-            return new ClaimResult(List.of(), List.of(), 0, false, true);
-        }
         ClaimStrategy strategy = strategies.computeIfAbsent(session.workerId(), id -> new ClaimStrategy(store, id,
                 properties.leaseDuration(), properties.claimPolicy(), properties.claimSlack(),
                 properties.claimMaxTenants(), properties.claimRecheck(), samples));
         long claimedAt = System.nanoTime();
-        ClaimStrategy.Claim claim;
-        ClaimSamples.Collected collected;
-        samples.begin();
-        try {
-            claim = strategy.claim(free, claimedAt);
-        } finally {
-            collected = samples.end();
+        boolean[] capped = {false};
+        ClaimSamples.Collected[] collected = {null};
+        // The caps are counted and the tasks claimed in one transaction that holds a lock per credential (on every
+        // replica alike), so concurrent claims of one credential or one session cannot both pass the same count. The
+        // claim statements join the transaction; their tasks are claimed when it commits.
+        List<ClaimedTask> tasks = tx.execute(status -> {
+            jdbc.sql("SELECT pg_advisory_xact_lock(" + CLAIM_LOCK_CLASS + ", hashtext(:c))")
+                    .param("c", session.credential()).query().listOfRows();
+            Map<String, Object> counts = jdbc.sql("""
+                    SELECT count(*) FILTER (WHERE worker_id = :w) AS session_leases, count(*) AS credential_leases
+                    FROM task_instance
+                    WHERE state = 'RUNNING' AND worker_id LIKE :prefix""")
+                    .param("w", session.workerId()).param("prefix", session.credential() + ":%")
+                    .query().singleRow();
+            int free = Math.min(Math.min(max, properties.maxClaimBatch()),
+                    Math.min(session.concurrency() - ((Number) counts.get("session_leases")).intValue(),
+                            maxLeases - ((Number) counts.get("credential_leases")).intValue()));
+            capped[0] = free < max;
+            if (free <= 0) {
+                return List.<ClaimedTask>of();
+            }
+            ClaimStrategy.Claim claim;
+            samples.begin();
+            try {
+                claim = strategy.claim(free, claimedAt);
+            } finally {
+                collected[0] = samples.end();
+            }
+            if (claim.unknownClaims()) {
+                // A follow-up statement failed and aborted the transaction: nothing of this claim commits.
+                status.setRollbackOnly();
+                return List.<ClaimedTask>of();
+            }
+            return claim.tasks();
+        });
+        if (collected[0] == null) {
+            return new ClaimResult(List.of(), List.of(), 0, false, capped[0]);
         }
-        List<ClaimedTask> tasks = claim.tasks();
         if (!tasks.isEmpty()) {
             writeStartLines(session, tasks);
         }
@@ -159,7 +180,8 @@ public class WorkerApiService {
         for (ClaimedTask task : tasks) {
             out.add(taskJson(task, elapsedMillis));
         }
-        return new ClaimResult(out, collected.millis(), collected.tailRows(), collected.fallback(), capped);
+        return new ClaimResult(out, collected[0].millis(), collected[0].tailRows(), collected[0].fallback(),
+                capped[0]);
     }
 
     /**
@@ -178,6 +200,7 @@ public class WorkerApiService {
         node.put("leaseToken", task.leaseToken().toString());
         node.put("leaseRemainingMillis", Math.max(0, properties.leaseDuration().toMillis() - elapsedMillis));
         node.put("timeoutRemainingMillis", Math.max(0, task.timeoutMillis() - elapsedMillis));
+        node.put("timeoutMillis", task.timeoutMillis());
         node.put("idempotencyKey", task.idempotencyKey());
         node.putRawValue("input", new com.fasterxml.jackson.databind.util.RawValue(
                 task.input() == null ? "null" : task.input()));

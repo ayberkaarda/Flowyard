@@ -28,6 +28,8 @@ import org.springframework.boot.context.properties.bind.DefaultValue;
  * @param requestsPerSecond         calls per credential and second, per replica (burst 2x)
  * @param maxAuthFailuresPerSecond  failed authentications per second and replica before they are delayed
  * @param maxAuthDelayed            failed authentications delayed at once before they are refused with 429
+ * @param maxLargeBodies            requests with a body over 64 KiB read at once on this replica (429 beyond)
+ * @param maxConnections            connections the worker connector accepts
  * @param bootstrapToken            a full worker credential inserted at startup when its name is free (compose, CI)
  * @param claimPolicy               the claim policy; the Java workers' default
  * @param claimSlack                fair claim slack; the Java workers' default
@@ -55,6 +57,8 @@ public record WorkerApiProperties(
         @DefaultValue("200") int requestsPerSecond,
         @DefaultValue("200") int maxAuthFailuresPerSecond,
         @DefaultValue("100") int maxAuthDelayed,
+        @DefaultValue("4") int maxLargeBodies,
+        @DefaultValue("512") int maxConnections,
         String bootstrapToken,
         @DefaultValue("fair") ClaimPolicy claimPolicy,
         @DefaultValue("16") int claimSlack,
@@ -85,6 +89,10 @@ public record WorkerApiProperties(
         if (maxLogLinesPerCall < 1 || maxLogMessageChars < 1 || maxLogLinesPerAttempt < 1 || maxLogLinesPerSecond < 1
                 || requestsPerSecond < 1 || maxAuthFailuresPerSecond < 1 || maxAuthDelayed < 0) {
             throw new IllegalArgumentException("flowyard.worker-api limits must be positive");
+        }
+        if (maxLargeBodies < 1 || maxConnections < 1) {
+            throw new IllegalArgumentException("flowyard.worker-api.max-large-bodies and max-connections must be "
+                    + "positive");
         }
         if (claimSlack < 0 || claimMaxTenants < 1) {
             throw new IllegalArgumentException("flowyard.worker-api claim settings are out of range");
