@@ -94,10 +94,10 @@ What must be kept:
    create a workflow, a new version or nothing, without writing. It is how the SDK checks the rules the schema
    cannot (handlers, limits, the graph) before registering.
 6. **The TypeScript SDK** lives in `sdk/ts` as the package `@flowyard/sdk`: a typed builder that produces the JSON
-   definition (zero runtime dependencies), the YAML profile and a YAML emitter (one dependency, `yaml`), a small
-   validator for the schema's keyword subset, and a CLI `flowyard` with `compile`, `validate`, `register` and
-   `export`. Its TypeScript types for the raw definition are generated from the schema. It is versioned in lockstep
-   with the API and not published to a registry in M1.
+   definition (zero runtime dependencies), the YAML profile and a YAML emitter (one dependency, `yaml`), and a CLI
+   `flowyard` with `compile`, `validate`, `register` and `export`. It does not validate against the schema itself:
+   types catch shape errors while writing, editors use the schema, and `validate` asks the API's dry run, the
+   authority. It is versioned in lockstep with the API, marked `"private": true` and not published in M1.
 7. **Examples in three notations.** Every `examples/*.json` gets a YAML and a TypeScript twin; CI proves that each
    twin compiles to a JSON value equal to the committed JSON, and a contract test proves the API stores them as the
    same version.
@@ -459,22 +459,21 @@ sdk/ts/
     builder/              workflow, task, fanOut, placeholders, handlers
     json/                 value model, exact JSON reader and writer, equality, paths
     yaml/                 profile (parse, scalar table, source map), emitter      entry "@flowyard/sdk/yaml"
-    schema/               keyword-subset validator, schema file                   entry "@flowyard/sdk/schema"
-    generated/definition.ts   raw definition types, generated from the schema (committed)
-    cli/                  main, commands (compile, validate, register, export), http
-  scripts/                gen-types, check-generated, check-examples, check-version
-  test/                   unit, conformance (reads schema/conformance), contract (needs a running API)
+    types.ts              hand-written raw definition types (WorkflowDefinitionJson, TaskJson, ...)
+    cli/                  main, commands (compile, validate, register, export), http, load (sources)
+  scripts/                check-examples, check-version
+  test/                   unit, types (tsc-only), conformance (reads schema/conformance/yaml), contract (needs a running API)
 schema/
-  workflow-definition.schema.json
-  conformance/definitions/   *.json + expectations.json (golden, written by the Java test)
-  conformance/yaml/          *.yaml + *.expected.json or *.error.json
+  workflow-definition.schema.json      also copied into the package at build time (files: schema/)
+  conformance/definitions/   *.json (read by the Java conformance test)
+  conformance/yaml/          *.yaml + *.expected.json or *.error.json (read by the SDK and by the Java 1.1 cross-check)
+examples/package.json      private; one dependency "@flowyard/sdk": "link:../sdk/ts" (see Examples)
 ```
 
 `sdk/ts` has its own `pnpm-lock.yaml`, like `web`. Runtime dependencies: exactly one, `yaml` (the eemeli/yaml
 parser: YAML 1.1 and 1.2, a parse tree with node styles and positions, no dependencies of its own), used by the
 `yaml` entry and the CLI only; the builder entry imports nothing outside the package. Development dependencies:
-`typescript`, `vitest`, `eslint` with the web's configuration, and a full JSON Schema validator for the
-cross-check.
+`typescript`, `vitest` and `eslint` with the web's configuration.
 
 ### Value model and exact numbers
 
@@ -522,8 +521,16 @@ export default workflow({ name: 'fanout-thumbnails', tasks: [list, resize, join,
   Since a `const` cannot refer to a later one, definitions built from references alone cannot have cycles.
 - The types make the structural fan-out rules unrepresentable: `fanOut` has no `dependsOn` option, and `from`
   accepts only ordinary task references.
-- `workflow()` runs the schema validator on its result and throws one error listing every violation with its path.
-  Graph, handler and limit rules stay with the API (`flowyard validate`).
+- `workflow()` checks only what the types cannot (the SDK's own rules: `UNLISTED_TASK`, placeholders, exact numbers,
+  lone surrogates) and throws one error listing every problem with its path. Ranges, patterns, graph, handler and
+  limit rules are the API's (`flowyard validate`, or `register`, which reports the same violations).
+- `Workflow` values carry a brand, `Symbol.for('flowyard.workflow')`, holding the format version (`1`). The CLI
+  recognises a workflow by the brand, not by `instanceof`, so a workflow built by a project-local copy of the SDK is
+  accepted by a CLI from another copy; a brand with a newer format version than the CLI knows is an error naming
+  both versions.
+- The raw definition types (`WorkflowDefinitionJson` and its parts) are written by hand next to the builder; a
+  type test (`test/types`) checks that every committed example JSON satisfies them, and the builder's output type
+  is `WorkflowDefinitionJson`.
 
 ### Typed handler inputs
 
@@ -536,11 +543,9 @@ export default workflow({ name: 'fanout-thumbnails', tasks: [list, resize, join,
 | `collect()` | `collect` | no input |
 | `handler(name, input?)` | any name | any JSON (custom handlers, `flowyard.handlers.additional`) |
 
-Inside a fan-out's `run`, every input field also accepts a placeholder (below). The types are written by hand to
-mirror the worker's input checks; a worker unit test runs the SDK's committed handler-input fixtures
-(`sdk/ts/test/fixtures/handler-inputs/`) through each built-in handler's input check, so a type that accepts what
-the handler refuses (or the reverse, for the listed cases) fails the backend build. Ranges (`millis` up to one
-hour) are documented, not typed.
+Inside a fan-out's `run`, every input field also accepts a placeholder (below). The types are minimal and written
+by hand from the handler table in workflow-definition.md, which they link to in their documentation comments;
+ranges (`millis` up to one hour) are documented, not typed. The worker remains the judge of inputs at run time.
 
 ### Fan-out helpers
 
@@ -552,35 +557,46 @@ hour) are documented, not typed.
   `literal()`: in TypeScript, `` `${item.name}` `` in backticks is interpolation, so a hand-written placeholder is
   almost always a mistake, and silently escaping it would turn an intended placeholder into text.
 - Placeholders outside a fan-out are a type error, and a build error when types are bypassed.
-- Idempotency key templates are strings checked by the schema validator (the placeholder sets, and `{taskKey}` or
-  `{index}` in a fan-out); `keys.runId`, `keys.workflow`, `keys.taskKey` and `keys.index` are the placeholder
-  strings for those who prefer names.
+- Idempotency key templates are strings, checked by the API (the placeholder sets, and `{taskKey}` or `{index}` in a
+  fan-out) and by editors through the schema; `keys.runId`, `keys.workflow`, `keys.taskKey` and `keys.index` are
+  the placeholder strings for those who prefer names.
 
 ### CLI
 
 ```
 flowyard compile  <source> [-o out.json] [--compact]          source to JSON on stdout or a file
-flowyard validate <source> [--offline]                         schema locally, then the dry run
+flowyard validate <source>                                     compile, then the dry run
 flowyard register <source> [--dry-run]                         POST /workflows; prints created/unchanged and the version
 flowyard export   <name> [--version n] [--format yaml|json]    a stored version (stored form) as YAML or JSON
 ```
 
 - **Sources** are chosen by extension: `.yaml`/`.yml` (the profile), `.json` (the exact JSON reader), `.ts`,
-  `.mts`, `.js`, `.mjs` (imported; the default export, or `--export <name>`, must be a `Workflow`). TypeScript is
-  loaded through Node's built-in type stripping (unflagged since Node 22.18 and 23.6), so the SDK needs no
-  bundler or loader; the price is that workflow files use erasable syntax only (no `enum`, no `namespace`), which
-  the `erasableSyntaxOnly` option enforces in an editor. Importing a module runs it: the CLI runs the user's own
-  code, as `node` would, and nothing else ever does (the dashboard accepts YAML and JSON only).
+  `.mts`, `.js`, `.mjs` (imported; the default export, or `--export <name>`, must be a branded `Workflow`).
+  TypeScript is loaded through Node's built-in type stripping (unflagged since Node 22.18 and 23.6), so the SDK
+  needs no bundler or loader; the price is that workflow files use erasable syntax only (no `enum`, no
+  `namespace`), which the `erasableSyntaxOnly` option enforces in an editor. On a Node without type stripping
+  (`process.features.typescript` absent or false) a `.ts` source fails with a message naming the Node version
+  needed; YAML, JSON and JavaScript sources work on any supported Node. Node's experimental warning for type
+  stripping is suppressed in the CLI's output. Importing a module runs it: the CLI runs the user's own code, as
+  `node` would, and nothing else ever does (the dashboard accepts YAML and JSON only).
+- **Resolving `@flowyard/sdk` from a source file** is ordinary Node resolution from the file's directory: the
+  project that holds the workflow files depends on the SDK (as `examples/package.json` does). Node does not strip
+  types under `node_modules`, so a linked SDK resolves to its built JavaScript (`exports` points at `dist/`); the
+  SDK is built before sources that import it are compiled.
 - **Connection**: `FLOWYARD_URL` (default `http://localhost:8080`) and the token from `FLOWYARD_TOKEN` or
-  `--token-file <path>`. There is no `--token` flag, so the token never appears in a process list or shell
-  history. The token is sent only to `https` URLs or to loopback addresses unless `FLOWYARD_ALLOW_HTTP=1` is set,
-  and redirects are not followed (`redirect: 'error'`), so a redirect cannot carry the token elsewhere.
+  `--token-file <path>` (one trailing line break is trimmed; on POSIX a file readable by group or others gets a
+  warning). There is no `--token` flag, so the token never appears in a process list or shell history. Without a
+  token the CLI sends no `Authorization` header, which is what a server started with `FLOWYARD_ALLOW_ANONYMOUS`
+  expects. The token is sent only to `https` URLs or to a loopback host unless `FLOWYARD_ALLOW_HTTP=1` is set;
+  loopback means the literal host `localhost`, an address in `127.0.0.0/8` or `::1`, decided from the URL without
+  a DNS lookup. Redirects are not followed (`redirect: 'error'`), so a redirect cannot carry the token elsewhere.
 - **Output**: violations as `file:line:column CODE path: message`, with positions from the source map (YAML), from
   the JSON reader (JSON) or none (TypeScript, where the build error already names the call); `--json` prints the
-  machine form. Exit codes: 0 success, 1 invalid definition (compile, schema or API violations), 2 usage, 3
-  connection, authentication or unexpected server error.
-- `validate` runs the schema validator, then the dry run unless `--offline`; `register --dry-run` is the dry run
-  with `register`'s output.
+  machine form.
+- **Exit codes**: 0 success; 1 invalid definition (compile errors, or the API's `400` violations); 2 usage; 3
+  connection failure, `401`, `403`, `404` of the route and any `5xx`; 4 `409` (a registration that lost the version
+  race after the API's retries; retrying is safe) and `413` (the compiled definition exceeds `max-body-bytes`).
+- `validate` compiles, then calls the dry run; `register --dry-run` is the same call with `register`'s output.
 
 ### Versioning
 
@@ -591,9 +607,12 @@ flowyard export   <name> [--version n] [--format yaml|json]    a stored version 
   `User-Agent: flowyard-cli/<version>`; there is no version handshake. An SDK newer than the API that emits a
   member the API does not know gets the API's `unknown field` `400`, which is the right failure: loud and naming
   the member.
-- Not published to a package registry in M1. The package is publish-ready (`files`, `exports`, `bin`, a `prepack`
-  build); it is used from the repository (`pnpm add <path>/sdk/ts`, or `pnpm pack` for a tarball). Publishing is an
-  open question below.
+- Not published in M1, and `"private": true` prevents an accidental publish. The package is otherwise
+  publish-ready (`files`, `exports`, `bin`, a `prepack` build); it is used from the repository
+  (`pnpm add <path>/sdk/ts`, or `pnpm pack` for a tarball, which `private` does not block). Before the docs present
+  `@flowyard/sdk` as an installable name, whether the `@flowyard` npm scope is free must be checked and the scope
+  reserved, or a name the project controls chosen: a dependency on a scope nobody here owns would fetch a
+  stranger's package.
 
 ## Examples
 
@@ -605,17 +624,23 @@ examples/
 ```
 
 The JSON files stay where they are and stay the reference: the README, the docs and `scripts/failover-demo.sh`
-link to them. The YAML twins are written by hand (comments, block style, the modeline); the TypeScript twins use
-the builder idiomatically (`fanout-wide-200.ts` generates its 200 items with `Array.from`, where the JSON lists
-them).
+link to them. They gain a root `"$schema": "../schema/workflow-definition.schema.json"` member for editors, which
+the API ignores. The YAML twins are written by hand (comments, block style, the modeline); the TypeScript twins use
+the builder idiomatically (`fanout-wide-200.ts` generates its 200 items, where the JSON lists them).
+
+The TypeScript twins import `@flowyard/sdk` like any user project: `examples/package.json` (private, no scripts)
+depends on `"@flowyard/sdk": "link:../sdk/ts"`, and `pnpm install` in `examples/` links the built SDK.
 
 `check-examples` (SDK, no API needed) requires, for every `examples/*.json`:
 
 1. a YAML twin and a TypeScript twin exist;
 2. each compiles without error to a value **equal** to the committed JSON (the equality defined above; exact
-   numbers, member order ignored);
-3. `emit` of the committed JSON compiles back to an equal value;
-4. the committed JSON passes the schema validator.
+   numbers, member order ignored, a root `$schema` ignored);
+3. `emit` of the committed JSON compiles back to an equal value.
+
+The committed JSON examples are part of the Java conformance corpus (they must pass the schema), and the `sdk` job
+also runs the CLI on a clean checkout (`pnpm install` and `build` in `sdk/ts`, `pnpm install` in `examples/`, then
+`flowyard compile examples/ts/fanout-thumbnails.ts`), so the resolution above is exercised the way a user meets it.
 
 The contract test (below) adds the API's own judgement: after the JSON is registered, the compiled YAML and
 TypeScript register as `unchanged` with the same version.
@@ -724,9 +749,6 @@ API (`api`, Testcontainers as usual):
    not have); the test checks the recorded YAML 1.1 reading against SnakeYAML, so the table's claims about YAML 1.1
    are measured, not assumed. (Implementations differ from the 1.1 spec's regular expressions in places, such as
    `1.2.3`; the profile refuses what either the spec or a common implementation reads as non-string.)
-7. **Handler-input fixtures** (`worker`): every valid fixture passes the built-in handler's input check, every
-   invalid one fails it.
-
 SDK (`sdk/ts`, vitest):
 
 8. **Profile conformance**: every case in `schema/conformance/yaml/` gives its expected JSON or its error code,
@@ -747,16 +769,19 @@ SDK (`sdk/ts`, vitest):
     document (`YAML_ALIAS` at the first anchor), 1 MiB of `[` and of `{`, 1 MiB of nested block mappings, 64 and
     65 levels (accept and `TOO_DEEP`), a 100,000-key mapping in `input` (accepted, it is legal), a 1,001-digit
     number (`NUMBER_TOO_LONG`), a 1 MiB + 1 byte source (`TOO_LARGE`), UTF-16 input (`INVALID_ENCODING`).
-14. **Schema validator**: agrees with the full validator dev dependency on the corpus and the mutations (except the
-    integer-literal case, where it is stricter, as specified), and with `expectations.json` on `accept` versus
-    `reject-local`.
 15. **Builder**: the type-level rules (a fan-out `from` a fan-out, `dependsOn` on a fan-out, placeholders outside a
-    fan-out) fail `tsc` in a type test file; `UNLISTED_TASK`; a plain `${` string in a fan-out input; `text` escapes
-    `${`; task order and absent options are preserved; `workflow()` lists every schema violation.
+    fan-out) fail `tsc` in a type test file; every committed example JSON satisfies `WorkflowDefinitionJson`;
+    `UNLISTED_TASK`; a plain `${` string in a fan-out input; `text` escapes `${`; task order and absent options are
+    preserved; no `null` is ever emitted; `workflow()` lists every problem; a workflow built by a second copy of the
+    SDK module is recognised by the brand, and a newer format version is refused.
 16. **Source map**: API violation paths (including `tasks`, `tasks[3].dependsOn` when absent, `scheduling.tenant`
     and `detail` paths) map to the expected YAML lines.
-17. **CLI**: argument errors (exit 2), the token rules (no `--token`; refusal for plain `http` to a non-loopback host
-    without the opt-in; no redirect followed; the token absent from every output), exit codes, `--json` output.
+17. **CLI** (against a local stub server): argument errors (exit 2); the token rules (no `--token`; the token file's
+    trailing line break trimmed; refusal for plain `http` to a non-loopback host without the opt-in, with
+    `localhost`, `127.0.0.2` and `[::1]` allowed and a host name resolving to `127.0.0.1` refused; no redirect
+    followed; the token absent from every output; no header without a token); every exit code, `409` and `413`
+    included; `--json` output; a `.ts` source on a Node without type stripping (simulated) fails with the version
+    message; no experimental warning in the output.
 18. **Contract** (against the running stack in `smoke`): for every example, register the JSON, then
     `register` the YAML and TypeScript twins: `unchanged`, same version; `validate` of a definition with a cycle and
     one with an unknown handler (server-only rules) fails with the API's codes mapped to YAML lines; `export`
@@ -784,7 +809,7 @@ All checked automatically in CI; M1 is done when every one passes on the merge c
 | A6 | The emitter round trip holds for 10,000 values | `sdk`: test 10 |
 | A7 | Every hostile input ends in its error within 2 s | `sdk`: test 13 |
 | A8 | Strict parsing and the dry run behave as specified | `backend`: tests 1 to 3 |
-| A9 | The SDK has exactly one runtime dependency and the builder entry imports none; the SDK and Gradle versions match | `sdk` |
+| A9 | The SDK has exactly one runtime dependency and the builder entry imports none; the SDK and Gradle versions match; `private` is true; a clean checkout compiles `examples/ts` | `sdk` |
 | A10 | `yaml` is not in the web's entry chunk; the Playwright spec passes | `web`, `e2e` |
 | A11 | No existing test changes its expectations except the ones listed under strict parsing; the benchmark is not run (no hot path changes) | `backend`, review of the diff |
 
@@ -811,11 +836,11 @@ All checked automatically in CI; M1 is done when every one passes on the merge c
 | D6 | Serve the schema from the API? | No: authentication and the `/workflows/{name}` namespace. Committed file, in the SDK package, editor association by file name or modeline. |
 | D7 | Loose JSON parsing (duplicates, coercion, `scheduling` members) | Made strict to match the schema, as a pinned and visible behaviour change. |
 | D8 | How does the SDK check server-only rules? | A dry run on `POST /workflows`, not a re-implementation of graph, handler or limit rules in TypeScript. |
-| D9 | SDK runtime dependencies | The builder none; the YAML entry and the CLI exactly one (`yaml`). The schema validator is in-house for a fixed keyword subset. |
-| D10 | Loading TypeScript sources | Node's built-in type stripping (Node 22.18 or later); no bundler. |
+| D9 | SDK runtime dependencies | The builder none; the YAML entry and the CLI exactly one (`yaml`). No schema validator in the SDK: the dry run is the authority, editors use the schema. |
+| D10 | Loading TypeScript sources | Node's built-in type stripping, `engines` `>=22.18`; the `sdk` job runs on Node 22.18.0 (the floor) and 24 (current LTS); a clear error on a Node without it. No bundler or loader. |
 | D11 | Exact numbers | Literals kept as text end to end in the compiler; the builder refuses numbers it cannot represent and offers `exact()`. |
 | D12 | Versioning | Lockstep with the repository version; additive changes within a schema major; no handshake. |
-| D13 | Publishing | Not in M1. |
+| D13 | Publishing | Not in M1; `"private": true`; the `@flowyard` npm scope is checked and reserved (or another name chosen) before docs present the package name as installable. |
 | D14 | Dashboard scope | YAML on Register (with Check) and on the Workflows view; no TypeScript view, no code execution. |
 | D15 | Examples | JSON stays the reference; YAML and TypeScript twins proven equal in CI and by the API. |
 
