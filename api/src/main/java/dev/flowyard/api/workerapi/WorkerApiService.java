@@ -82,6 +82,8 @@ public class WorkerApiService {
      * re-run keys 1179408722).
      */
     static final int CLAIM_LOCK_CLASS = 1179408730;
+    /** How long a claim waits for this JVM's lock of its credential (holding no connection meanwhile). */
+    static final Duration CLAIM_LOCK_WAIT = Duration.ofSeconds(2);
 
     private final JdbcClient jdbc;
     private final org.springframework.transaction.support.TransactionTemplate tx;
@@ -106,6 +108,7 @@ public class WorkerApiService {
                 }
             });
     private final Set<UUID> fanInReads = ConcurrentHashMap.newKeySet();
+    private final Map<String, java.util.concurrent.locks.ReentrantLock> credentialLocks = new ConcurrentHashMap<>();
     private final Map<String, WorkerAuthFilter.TokenBucket> logRates = new ConcurrentHashMap<>();
 
     public WorkerApiService(WorkerApiDatabase database, WorkerApiProperties properties, ObjectMapper exactMapper,
@@ -136,6 +139,30 @@ public class WorkerApiService {
         ClaimStrategy strategy = strategies.computeIfAbsent(session.workerId(), id -> new ClaimStrategy(store, id,
                 properties.leaseDuration(), properties.claimPolicy(), properties.claimSlack(),
                 properties.claimMaxTenants(), properties.claimRecheck(), samples));
+        // One claim per credential at a time: in this JVM first, so a waiting claim holds no connection of the worker
+        // pool (heartbeats and completes of the same replica keep theirs), then across replicas with a database
+        // try-lock; a claim that misses either gets an empty, capped answer and the worker backs off.
+        java.util.concurrent.locks.ReentrantLock local = credentialLocks.computeIfAbsent(session.credential(),
+                c -> new java.util.concurrent.locks.ReentrantLock());
+        boolean locked;
+        try {
+            locked = local.tryLock(CLAIM_LOCK_WAIT.toMillis(), java.util.concurrent.TimeUnit.MILLISECONDS);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            locked = false;
+        }
+        if (!locked) {
+            return new ClaimResult(List.of(), List.of(), 0, false, true);
+        }
+        try {
+            return claimLocked(session, maxLeases, max, strategy);
+        } finally {
+            local.unlock();
+        }
+    }
+
+    /** {@link #claim} once this JVM's lock of the credential is held. */
+    private ClaimResult claimLocked(Session session, int maxLeases, int max, ClaimStrategy strategy) {
         long claimedAt = System.nanoTime();
         boolean[] capped = {false};
         ClaimSamples.Collected[] collected = {null};
@@ -143,8 +170,13 @@ public class WorkerApiService {
         // replica alike), so concurrent claims of one credential or one session cannot both pass the same count. The
         // claim statements join the transaction; their tasks are claimed when it commits.
         List<ClaimedTask> tasks = tx.execute(status -> {
-            jdbc.sql("SELECT pg_advisory_xact_lock(" + CLAIM_LOCK_CLASS + ", hashtext(:c))")
-                    .param("c", session.credential()).query().listOfRows();
+            Boolean locked = jdbc.sql("SELECT pg_try_advisory_xact_lock(" + CLAIM_LOCK_CLASS + ", hashtext(:c))")
+                    .param("c", session.credential()).query(Boolean.class).single();
+            if (!Boolean.TRUE.equals(locked)) {
+                // Another replica is claiming for this credential: answer empty rather than wait on a connection.
+                capped[0] = true;
+                return List.<ClaimedTask>of();
+            }
             Map<String, Object> counts = jdbc.sql("""
                     SELECT count(*) FILTER (WHERE worker_id = :w) AS session_leases, count(*) AS credential_leases
                     FROM task_instance
