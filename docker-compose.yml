@@ -58,6 +58,14 @@ services:
       FLOWYARD_HISTORY_RETENTION: ${FLOWYARD_HISTORY_RETENTION:-30d}
       FLOWYARD_HISTORY_MAX_ENTRIES_PER_RUN: ${FLOWYARD_HISTORY_MAX_ENTRIES_PER_RUN:-200000}
       FLOWYARD_RERUN_ENABLED: ${FLOWYARD_RERUN_ENABLED:-true}
+      # Worker API for remote workers (ADR 0012, docs/polyglot-worker.md): off unless FLOWYARD_WORKER_API_ENABLED=true.
+      # Bound inside the container and only exposed to the compose network, never published. The bootstrap credential
+      # is a public development value: change it before the worker port is reachable by anyone else.
+      FLOWYARD_WORKER_API_ENABLED: ${FLOWYARD_WORKER_API_ENABLED:-false}
+      FLOWYARD_WORKER_API_ADDRESS: "0.0.0.0"
+      FLOWYARD_WORKER_API_BOOTSTRAP_TOKEN: ${FLOWYARD_WORKER_API_BOOTSTRAP_TOKEN:-fyw_compose_flowyard-local-dev-worker-token-change-me}
+      # The polyglot profile narrows the handler set to what every worker runs: echo,sleep,fail.randomly,collect.
+      FLOWYARD_HANDLERS_KNOWN: ${FLOWYARD_HANDLERS_KNOWN:-}
       <<: *telemetry
       # Prometheus scrape (GET /actuator/prometheus), no authentication: never publish this port.
       FLOWYARD_MANAGEMENT_PORT: "9464"
@@ -66,6 +74,7 @@ services:
       - "127.0.0.1:8080:8080"
     expose:
       - "9464"
+      - "8082"
     depends_on:
       postgres:
         condition: service_healthy
@@ -116,6 +125,27 @@ services:
       timeout: 3s
       start_period: 40s
       retries: 20
+
+  # The Go worker (ADR 0012): docker compose --profile polyglot, with the worker API enabled and the handler set narrowed
+  # (scripts/polyglot.sh). It speaks the worker API, never the database.
+  worker-go:
+    profiles: [polyglot]
+    build:
+      context: ./worker-go
+    restart: unless-stopped
+    environment:
+      FLOWYARD_WORKER_API_URL: http://api:8082
+      # Plain http on the private compose network only; anywhere else TLS at a reverse proxy.
+      FLOWYARD_WORKER_API_INSECURE: "true"
+      FLOWYARD_WORKER_CREDENTIAL: ${FLOWYARD_WORKER_API_BOOTSTRAP_TOKEN:-fyw_compose_flowyard-local-dev-worker-token-change-me}
+      FLOWYARD_WORKER_CONCURRENCY: "8"
+      FLOWYARD_MANAGEMENT_PORT: "9466"
+    stop_grace_period: 35s
+    expose:
+      - "9466"
+    depends_on:
+      api:
+        condition: service_healthy
 
   web:
     build:
