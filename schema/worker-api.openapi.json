@@ -1298,7 +1298,8 @@
           },
           "timeoutRemainingMillis": {
             "type": "integer",
-            "minimum": 0
+            "minimum": 0,
+            "description": "Milliseconds left until the attempt's deadline, measured on the server just before the response."
           },
           "idempotencyKey": {
             "type": [
@@ -1334,6 +1335,11 @@
           "queueWaitMillis": {
             "type": "integer",
             "minimum": 0
+          },
+          "timeoutMillis": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "The task's full attempt timeout, for messages; the deadline is timeoutRemainingMillis."
           }
         },
         "required": [
@@ -1346,6 +1352,7 @@
           "leaseToken",
           "leaseRemainingMillis",
           "timeoutRemainingMillis",
+          "timeoutMillis",
           "idempotencyKey",
           "input",
           "params",

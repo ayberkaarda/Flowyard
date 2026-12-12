@@ -334,6 +334,7 @@ func (r *Runner) start(parent context.Context, task client.Task, sent, received 
 			r.mu.Lock()
 			delete(r.held, task.TaskID)
 			r.mu.Unlock()
+			lastFlush.Delete(task.TaskID)
 			<-r.slots
 		}()
 		outcome := r.execute(ctx, run, deadline)
@@ -403,8 +404,7 @@ func (r *Runner) execute(ctx context.Context, run *running, deadline time.Time) 
 					return r.stopped(run, context.Cause(ctx))
 				}
 				if errors.Is(res.err, context.DeadlineExceeded) || !r.clock.Now().Before(deadline) {
-					return r.fail(run, "timeout", fmt.Sprintf("attempt timed out after %d ms",
-						task.TimeoutRemainingMillis))
+					return r.fail(run, "timeout", timeoutMessage(task))
 				}
 				return r.fail(run, "handler_error", res.err.Error())
 			}
@@ -414,8 +414,7 @@ func (r *Runner) execute(ctx context.Context, run *running, deadline time.Time) 
 			cause := context.Cause(ctx)
 			var outcome string
 			if cause == nil {
-				outcome = r.fail(run, "timeout", fmt.Sprintf("attempt timed out after %d ms",
-					task.TimeoutRemainingMillis))
+				outcome = r.fail(run, "timeout", timeoutMessage(task))
 			} else {
 				outcome = r.stopped(run, cause)
 			}
@@ -439,6 +438,15 @@ func (r *Runner) execute(ctx context.Context, run *running, deadline time.Time) 
 			r.maybeFlush(run, false)
 		}
 	}
+}
+
+// timeoutMessage is the Java worker's and the API's message: the task's full timeout.
+func timeoutMessage(task *client.Task) string {
+	ms := task.TimeoutMillis
+	if ms <= 0 {
+		ms = task.TimeoutRemainingMillis
+	}
+	return fmt.Sprintf("attempt timed out after %d ms", ms)
 }
 
 // stopped is the outcome of a task stopped from outside: shutdown releases it, everything else drops it.

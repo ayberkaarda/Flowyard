@@ -74,6 +74,7 @@ type Task struct {
 	LeaseToken             string          `json:"leaseToken"`
 	LeaseRemainingMillis   int64           `json:"leaseRemainingMillis"`
 	TimeoutRemainingMillis int64           `json:"timeoutRemainingMillis"`
+	TimeoutMillis          int64           `json:"timeoutMillis"`
 	IdempotencyKey         *string         `json:"idempotencyKey"`
 	Input                  json.RawMessage `json:"input"`
 	Params                 json.RawMessage `json:"params"`
