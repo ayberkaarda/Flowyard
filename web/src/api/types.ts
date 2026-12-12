@@ -151,6 +151,19 @@ export interface WorkflowVersion {
   version: number;
   createdAt: string;
   definition: WorkflowDefinition;
+  /** The definition's JSON exactly as the API sent it (numbers keep their literals); null when it could not be cut out. */
+  definitionText?: string | null;
+}
+
+/** What `POST /workflows?dryRun=true` says a registration would do. */
+export type DryRunOutcome = 'new-workflow' | 'new-version' | 'unchanged';
+
+export interface DryRunResult {
+  name: string;
+  outcome: DryRunOutcome;
+  version: number;
+  /** The stored form the registration would produce, as the API sent it. */
+  definitionText: string | null;
 }
 
 export interface WorkflowDetail {
