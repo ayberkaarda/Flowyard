@@ -280,8 +280,9 @@ class WorkerApiController {
                 problem.retryAfterMillis()));
     }
 
-    @ExceptionHandler(DataAccessException.class)
-    ResponseEntity<Map<String, Object>> database(DataAccessException e) {
+    /** The database failed or no connection of the worker API's pool was free in time: retry. */
+    @ExceptionHandler({DataAccessException.class, org.springframework.transaction.TransactionException.class})
+    ResponseEntity<Map<String, Object>> database(RuntimeException e) {
         log.warn("Worker API call failed in the database: {}", e.getMessage());
         return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE)
                 .contentType(org.springframework.http.MediaType.APPLICATION_PROBLEM_JSON)
