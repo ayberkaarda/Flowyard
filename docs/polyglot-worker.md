@@ -84,7 +84,9 @@ curl -s -X POST -H "Authorization: Bearer $FLOWYARD_API_TOKEN" \
   workers before revoking when that matters.
 - **Limits:** `maxLeases` live leases per credential (set at creation, default 256); a session holds at most its
   `concurrency`; 200 requests per second per credential and replica; 1,000 task log lines per second per credential
-  and replica; 10,000 log lines per attempt. Failed authentications beyond 200 per second and replica are answered
+  and replica; 10,000 log lines per attempt; at most 4 requests with a body over 64 KiB read at once per replica
+  (`429` beyond); 512 connections on the worker port. A credential's claims are serialised (one lock per credential
+  in the database), so the caps hold across sessions and replicas. Failed authentications beyond 200 per second and replica are answered
   after a delay (never a valid token).
 - **Bootstrap:** `FLOWYARD_WORKER_API_BOOTSTRAP_TOKEN` (a full token) is inserted at startup when its name is free;
   it never replaces a stored digest or clears a revocation. The compose default (`compose`) is public knowledge:
@@ -105,7 +107,8 @@ origin. Mutual TLS, if wanted, belongs to the proxy. Proxies need no special tim
 
 The worker API has its own database pool (`flowyard.worker-api.db-pool-size`, default 8, 2 s to get a connection, then
 `503`), so remote workers cannot starve the operator API, the event stream or the leader's loops. Each replica uses 8
-more connections with the worker API on. With several API replicas, workers may use any of them: no call needs the
+more connections with the worker API on. Credentials are reloaded through the main pool, so a saturated worker pool
+does not hold off a revocation. With several API replicas, workers may use any of them: no call needs the
 leader.
 
 ## Mixed fleets and the handler set
@@ -228,7 +231,8 @@ Go worker (environment):
 API (`flowyard.worker-api.*`, environment `FLOWYARD_WORKER_API_*`): `enabled` (false), `port` (8082), `address`
 (127.0.0.1), `db-pool-size` (8), `lease-duration` (30s), `heartbeat-interval` (10s), `poll-interval` (200ms),
 `max-poll-interval` (2s), `bootstrap-token`, and the limits above (`requests-per-second`, `max-log-lines-per-second`,
-`max-log-lines-per-attempt`, `max-auth-failures-per-second`, `max-output-bytes` 4 MiB, `max-request-bytes` 1 MiB).
+`max-log-lines-per-attempt`, `max-auth-failures-per-second`, `max-auth-delayed`, `max-large-bodies` 4, `max-connections`
+512, `max-output-bytes` 4 MiB, `max-request-bytes` 1 MiB).
 
 ## What is not there yet
 
