@@ -1,5 +1,5 @@
 import type { JsonValue, Problem as CompileProblem, SourceNode } from '@flowyard/sdk/json';
-import { useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useNavigate } from 'react-router';
 import { ApiError, NetworkError } from '../api/client';
 import { describeError } from '../api/errors';
@@ -8,14 +8,14 @@ import type { DryRunResult, Problem } from '../api/types';
 import { Icon } from '../components/icons';
 import { useToast } from '../components/toastContext';
 import { storedValue } from '../features/definition/exportDefinition';
-import { FORMAT_LABEL, useDefinitionFormat, type DefinitionFormat } from '../features/definition/format';
+import { readFormat, writeFormat, type DefinitionFormat } from '../features/definition/format';
 import { FormatSwitch } from '../features/definition/FormatSwitch';
-import { compileDefinition, convertDefinition, type Compiled } from '../features/definition/text';
+import { compileDefinition, convertDefinition, SdkLoadError, type Compiled } from '../features/definition/text';
 import { DefinitionEditor, type EditorHandle } from '../features/register/DefinitionEditor';
 import { apiFindings, compileFindings, detailFinding, lineMarks, marksHint, type Finding } from '../features/register/marks';
 import { CheckedPanel, CheckFailedPanel, CheckingPanel, Guidance, RejectionPanel, type Rejection } from '../features/register/panels';
 import { SAMPLES } from '../features/register/samples';
-import { compileHeadline } from '../features/register/wording';
+import { compileHeadline, outcomeTitle } from '../features/register/wording';
 import { headlineFor } from '../features/register/violations';
 
 /** What the right-hand card shows. */
@@ -42,22 +42,47 @@ function apiRejection(error: ApiError, compiled: { value: JsonValue; source: Sou
   return { origin, status: error.status, contentType: error.contentType, problem, findings, text, headline: headlineFor(problem, violations, error.status), format };
 }
 
+/** Answers that say "not now" rather than "not this text": the same text may simply be sent again. */
+const RETRYABLE = new Set([408, 409, 425, 429]);
+
+/** The key of the Try again toast, cleared whenever what it would send is no longer what the editor shows. */
+const RETRY_TOAST = 'register-retry';
+
 export function RegisterWorkflowPage() {
-  const [format, setFormat] = useDefinitionFormat();
+  // The page keeps its own format: another tab's choice must never relabel this editor's text without converting it.
+  const [format, setFormatState] = useState<DefinitionFormat>(readFormat);
   const [text, setText] = useState('');
   const [panel, setPanel] = useState<Panel>({ kind: 'idle' });
   const [offer, setOffer] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [announcement, setAnnouncement] = useState('');
   const editor = useRef<EditorHandle>(null);
   const check = useCheckWorkflow();
   const register = useRegisterWorkflow();
   const navigate = useNavigate();
   const toast = useToast();
+  const textRef = useRef(text);
+  useEffect(() => {
+    textRef.current = text;
+  }, [text]);
+
+  // Leaving the page takes its Try again along: nothing is ever registered from another page.
+  useEffect(
+    () => () => {
+      toast.clear(RETRY_TOAST);
+    },
+    [toast],
+  );
+
+  const setFormat = (next: DefinitionFormat) => {
+    setFormatState(next);
+    writeFormat(next);
+  };
 
   const rejection = panel.kind === 'rejected' ? panel.rejection : null;
   const current = rejection !== null && rejection.text === text && rejection.format === format;
-  // A refused text stays refused until it changes; a lost version race (409) may simply be sent again.
-  const refused = current && rejection.status !== 409;
+  // A refused text stays refused until it changes; an answer that means "not now" may be sent again as it is.
+  const refused = current && !RETRYABLE.has(rejection.status ?? 0);
   const marks = useMemo(() => (rejection && current ? lineMarks(text, rejection.findings) : []), [rejection, current, text]);
   const checked = panel.kind === 'checked' ? panel : null;
   const fresh = checked !== null && checked.text === text && checked.format === format;
@@ -78,9 +103,22 @@ export function RegisterWorkflowPage() {
         ? 'Empty'
         : `${lineCount === 1 ? '1 line' : `${lineCount} lines`}${format === 'yaml' ? ' · compiled in the browser' : ''}`;
 
-  const edit = (next: string) => {
+  /** Any change to the text: the offer and a pending Try again belong to the text they were made for. */
+  const replaceText = (next: string) => {
     setText(next);
+    toast.clear(RETRY_TOAST);
+  };
+
+  const edit = (next: string) => {
+    replaceText(next);
     if (next.trim() === '' || next.trimStart().startsWith('{')) setOffer(false);
+  };
+
+  const failedToCompile = (error: unknown) => {
+    toast.show({
+      tone: 'error',
+      message: error instanceof SdkLoadError ? "The YAML compiler didn't load. Check the connection and try again." : `The definition couldn't be compiled: ${describeError(error)}`,
+    });
   };
 
   /** Compiles the text; a refusal is shown and null returned. */
@@ -90,9 +128,10 @@ export function RegisterWorkflowPage() {
       const compiled = await compileDefinition(text, format);
       if (compiled.ok) return compiled;
       setPanel({ kind: 'rejected', rejection: browserRejection(text, format, compiled.problems) });
+      setAnnouncement('');
       return null;
     } catch (error) {
-      toast.show({ tone: 'error', message: `The ${FORMAT_LABEL[format]} compiler didn't load. ${describeError(error)}` });
+      failedToCompile(error);
       return null;
     } finally {
       setBusy(false);
@@ -100,15 +139,20 @@ export function RegisterWorkflowPage() {
   };
 
   const runCheck = async () => {
+    toast.clear(RETRY_TOAST);
     const compiled = await compile();
     if (!compiled) return;
     const sent = { text, format };
     setPanel({ kind: 'checking' });
+    setAnnouncement('Checking the definition.');
     check.mutate(compiled.json, {
       onSuccess: (result) => {
         setPanel({ kind: 'checked', result, stored: storedValue(result.definitionText, undefined), ...sent, at: new Date() });
+        setAnnouncement(`Passed the check. ${outcomeTitle(result)}`);
       },
       onError: (error) => {
+        // Refusals and failures are announced by their own alert.
+        setAnnouncement('');
         if (error instanceof ApiError && error.status < 500) {
           setPanel({ kind: 'rejected', rejection: apiRejection(error, compiled, sent.text, sent.format, 'check') });
         } else {
@@ -118,8 +162,9 @@ export function RegisterWorkflowPage() {
     });
   };
 
-  /** Sends a compiled definition; Try again on a failed send repeats exactly what was sent. */
+  /** Sends a compiled definition; Try again repeats exactly what was sent, and only while the editor still shows it. */
   const sendRegistration = (compiled: Compiled, sent: { text: string; format: DefinitionFormat }) => {
+    toast.clear(RETRY_TOAST);
     register.mutate(compiled.json, {
       onSuccess: (wf) => {
         setPanel({ kind: 'idle' });
@@ -133,6 +178,7 @@ export function RegisterWorkflowPage() {
           const message = error instanceof NetworkError ? "Couldn't reach the API. Nothing was registered." : describeError(error);
           toast.show({
             tone: 'error',
+            key: RETRY_TOAST,
             message,
             action: {
               label: 'Try again',
@@ -157,19 +203,22 @@ export function RegisterWorkflowPage() {
       setFormat(next);
       return;
     }
-    // A filled editor converts exactly, or keeps its text and format and says why not.
+    // A filled editor converts exactly, or keeps its text and format and says why not. The editor is read-only
+    // meanwhile, and the result is applied only to the text it was made from.
+    const source = text;
     setBusy(true);
     try {
-      const converted = await convertDefinition(text, format, next);
+      const converted = await convertDefinition(source, format, next);
+      if (textRef.current !== source) return;
       if (converted.ok) {
-        setText(converted.text);
+        replaceText(converted.text);
         setFormat(next);
         setPanel({ kind: 'idle' });
       } else {
-        setPanel({ kind: 'rejected', rejection: browserRejection(text, format, converted.problems) });
+        setPanel({ kind: 'rejected', rejection: browserRejection(source, format, converted.problems) });
       }
     } catch (error) {
-      toast.show({ tone: 'error', message: `The YAML compiler didn't load. ${describeError(error)}` });
+      failedToCompile(error);
     } finally {
       setBusy(false);
     }
@@ -211,6 +260,7 @@ export function RegisterWorkflowPage() {
                   onClick={() => {
                     setOffer(false);
                     setFormat('yaml');
+                    setPanel({ kind: 'idle' });
                   }}
                 >
                   Switch to YAML
@@ -232,7 +282,7 @@ export function RegisterWorkflowPage() {
             onChange={edit}
             format={format}
             marks={marks}
-            readOnly={registering}
+            readOnly={registering || busy}
             handle={editor}
             onPaste={(pasted) => {
               if (format === 'json' && empty && pasted.trim() !== '' && !pasted.trimStart().startsWith('{')) setOffer(true);
@@ -244,7 +294,7 @@ export function RegisterWorkflowPage() {
               className="btn ghost reg-actions__sample"
               disabled={registering}
               onClick={() => {
-                setText(SAMPLES[format]);
+                replaceText(SAMPLES[format]);
                 setOffer(false);
                 setPanel({ kind: 'idle' });
               }}
@@ -261,6 +311,9 @@ export function RegisterWorkflowPage() {
             </button>
           </div>
         </section>
+        <span className="sr-only" role="status" aria-live="polite">
+          {announcement}
+        </span>
         {panel.kind === 'checking' ? (
           <CheckingPanel />
         ) : panel.kind === 'checked' ? (

@@ -1,3 +1,4 @@
+import type { DryRunResult } from '../../api/types';
 import type { DefinitionFormat } from '../definition/format';
 import type { Finding } from './marks';
 
@@ -80,3 +81,10 @@ export function readings(finding: Finding): Readings | null {
 }
 
 export const AMBIGUOUS_HINT = 'Flowyard only accepts YAML that every reader sees the same way. It refuses rather than guesses, and never rewrites a value.';
+
+/** What registering would do, as the Check result's headline says it. */
+export function outcomeTitle(result: DryRunResult): string {
+  if (result.outcome === 'new-workflow') return `Registering creates ${result.name}.`;
+  if (result.outcome === 'unchanged') return 'Nothing would change.';
+  return `Registering makes version ${String(result.version)}.`;
+}

@@ -13,7 +13,7 @@ import { useYamlSdk } from '../definition/useYamlSdk';
 import { CycleFigure } from './CycleFigure';
 import { caseHint, type Finding } from './marks';
 import { fanOutHint, parseCycle } from './violations';
-import { AMBIGUOUS_HINT, readings } from './wording';
+import { AMBIGUOUS_HINT, outcomeTitle, readings } from './wording';
 
 /** A refused definition: found in the browser (status null) or answered by the API. */
 export interface Rejection {
@@ -93,9 +93,6 @@ export function Guidance() {
 export function CheckingPanel() {
   return (
     <section className={CARD} aria-label="Checking" aria-busy="true">
-      <span className="sr-only" role="status">
-        Checking the definition
-      </span>
       <div className="row-gap">
         <span className="sk" style={{ width: 150, height: 26, borderRadius: 999 }} />
         <span className="sk" style={{ width: 190, height: 14 }} />
@@ -112,24 +109,16 @@ export function CheckingPanel() {
   );
 }
 
-function outcomeWords(result: DryRunResult): { title: string; body: ReactNode } {
-  if (result.outcome === 'new-workflow') {
-    return { title: `Registering creates ${result.name}.`, body: 'No workflow has this name yet. It starts at version 1.' };
-  }
+function outcomeBody(result: DryRunResult): ReactNode {
+  if (result.outcome === 'new-workflow') return 'No workflow has this name yet. It starts at version 1.';
   if (result.outcome === 'unchanged') {
-    return {
-      title: 'Nothing would change.',
-      body: `v${result.version} already has this stored form. Registering returns v${result.version} and stores nothing.`,
-    };
+    return `v${String(result.version)} already has this stored form. Registering returns v${String(result.version)} and stores nothing.`;
   }
-  return {
-    title: `Registering makes version ${result.version}.`,
-    body: (
-      <>
-        <b>{result.name}</b> is at v{result.version - 1} and this definition differs from it. Runs already started keep their version.
-      </>
-    ),
-  };
+  return (
+    <>
+      <b>{result.name}</b> is at v{result.version - 1} and this definition differs from it. Runs already started keep their version.
+    </>
+  );
 }
 
 function StoredForm({ name, stored, format }: { name: string; stored: JsonValue; format: DefinitionFormat }) {
@@ -197,7 +186,6 @@ export function CheckedPanel({
   stale: boolean;
   onCheckAgain: () => void;
 }) {
-  const words = outcomeWords(result);
   const time = clock(at).slice(0, 5);
   const verdict = (
     <>
@@ -208,8 +196,8 @@ export function CheckedPanel({
       <div className="check-verdict">
         <span className={result.outcome === 'unchanged' ? 'vbig vbig--mute disp' : 'vbig disp'}>v{result.version}</span>
         <div className="check-verdict__text">
-          <h2 className="disp check-verdict__title">{words.title}</h2>
-          <p className="muted check-verdict__body">{stale ? `Checked at ${time}, before the last edit.` : words.body}</p>
+          <h2 className="disp check-verdict__title">{outcomeTitle(result)}</h2>
+          <p className="muted check-verdict__body">{stale ? `Checked at ${time}, before the last edit.` : outcomeBody(result)}</p>
         </div>
       </div>
     </>

@@ -10,11 +10,19 @@ type YamlSdk = typeof import('@flowyard/sdk/yaml');
 
 let yamlSdk: Promise<YamlSdk> | null = null;
 
+/** The YAML half of the SDK could not be fetched (a network failure or a new deployment's missing chunk). */
+export class SdkLoadError extends Error {
+  constructor(cause: unknown) {
+    super("The YAML compiler didn't load.", { cause });
+    this.name = 'SdkLoadError';
+  }
+}
+
 /** The YAML half of the SDK, loaded on first use so the `yaml` library stays out of the entry chunk. */
 export function loadYamlSdk(): Promise<YamlSdk> {
   yamlSdk ??= import('@flowyard/sdk/yaml').catch((error: unknown) => {
     yamlSdk = null;
-    throw error;
+    throw new SdkLoadError(error);
   });
   return yamlSdk;
 }
