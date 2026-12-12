@@ -152,6 +152,9 @@ class WorkerApiController {
                 throw invalid("held lists more tasks than the session's concurrency");
             }
             ClaimResult result = service.claim(session, credential.maxLeases(), max, reconcile, held);
+            if (!result.tasks().isEmpty()) {
+                WorkerAuthFilter.productive(request);
+            }
             ObjectNode out = mapper.createObjectNode();
             ArrayNode tasks = out.putArray("tasks");
             result.tasks().forEach(tasks::add);
@@ -235,7 +238,8 @@ class WorkerApiController {
             JsonNode output = body.node.get("output");
             List<LogLine> lines = lines(body, "logs", false);
             Session session = sessions.identify(sessionId(request), credential.name());
-            return ResponseEntity.ok(json(service.complete(session, taskId, token, attempt, output, lines)));
+            return ResponseEntity.ok(outcome(request,
+                    service.complete(session, taskId, token, attempt, output, lines)));
         }, r -> r.getBody() == null ? "error" : r.getBody().path("result").asText());
     }
 
@@ -256,7 +260,8 @@ class WorkerApiController {
             String error = body.text("error", null, true);
             List<LogLine> lines = lines(body, "logs", false);
             Session session = sessions.identify(sessionId(request), credential.name());
-            return ResponseEntity.ok(json(service.fail(session, taskId, token, attempt, kind, error, lines)));
+            return ResponseEntity.ok(outcome(request,
+                    service.fail(session, taskId, token, attempt, kind, error, lines)));
         }, r -> r.getBody() == null ? "error" : r.getBody().path("result").asText());
     }
 
@@ -360,6 +365,17 @@ class WorkerApiController {
         } catch (IllegalArgumentException e) {
             throw new Problem(HttpStatus.NOT_FOUND, WorkerProblems.SESSION_UNKNOWN, "no such session");
         }
+    }
+
+    /** The answer to an outcome call; one that ended the attempt does not count against the request rate. */
+    private ObjectNode outcome(HttpServletRequest request, TaskResult result) {
+        boolean ended = WorkerApiService.SUCCEEDED.equals(result.result()) && !Boolean.TRUE.equals(result.replayed())
+                || WorkerApiService.RETRY_SCHEDULED.equals(result.result())
+                || WorkerApiService.DEAD.equals(result.result());
+        if (ended) {
+            WorkerAuthFilter.productive(request);
+        }
+        return json(result);
     }
 
     private ObjectNode json(TaskResult result) {

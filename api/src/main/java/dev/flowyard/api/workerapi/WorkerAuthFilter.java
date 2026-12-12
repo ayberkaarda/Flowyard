@@ -23,7 +23,10 @@ import org.springframework.web.filter.OncePerRequestFilter;
 /**
  * Authenticates every request of the worker port with a worker credential (ADR 0012), whatever
  * {@code flowyard.security.allow-anonymous} says: the check is a lookup in the {@link CredentialSnapshot}. A valid
- * credential is then held to its request rate (per credential and replica, burst 2x). Failed checks are counted per
+ * credential is then held to its request rate per replica: {@code requests-per-second} plus one per lease it may hold
+ * ({@code maxLeases}), burst 2x. The rate is for calls that get nothing done: a call that handed out tasks or recorded
+ * an outcome gives its token back ({@link #productive}), since such calls are bounded by the tasks there are and by the
+ * leases the credential may hold, and a fleet of short tasks must not be slowed by the number of its calls. Failed checks are counted per
  * replica: beyond {@code max-auth-failures-per-second} their {@code 401} is delayed by up to one second, and beyond
  * {@code max-auth-delayed} delayed answers at once they are refused with {@code 429}. A valid token is never delayed
  * or refused by that throttle.
@@ -32,6 +35,8 @@ public class WorkerAuthFilter extends OncePerRequestFilter {
 
     /** Request attribute holding the authenticated {@link Credential}. */
     public static final String CREDENTIAL = WorkerAuthFilter.class.getName() + ".credential";
+
+    private static final String RATE = WorkerAuthFilter.class.getName() + ".rate";
 
     private static final Logger log = LoggerFactory.getLogger(WorkerAuthFilter.class);
     private static final String BEARER = "Bearer ";
@@ -76,8 +81,8 @@ public class WorkerAuthFilter extends OncePerRequestFilter {
             refuse(request, response);
             return;
         }
-        TokenBucket rate = rates.computeIfAbsent(credential.name(),
-                n -> new TokenBucket(properties.requestsPerSecond(), 2.0 * properties.requestsPerSecond()));
+        double perSecond = (double) properties.requestsPerSecond() + credential.maxLeases();
+        TokenBucket rate = rates.computeIfAbsent(credential.name(), n -> new TokenBucket(perSecond, 2 * perSecond));
         long wait = rate.tryTake();
         if (wait > 0) {
             metrics.rejected("rate_limited");
@@ -86,7 +91,15 @@ public class WorkerAuthFilter extends OncePerRequestFilter {
             return;
         }
         request.setAttribute(CREDENTIAL, credential);
+        request.setAttribute(RATE, rate);
         chain.doFilter(request, response);
+    }
+
+    /** Gives the request's token back: the call claimed tasks or recorded an outcome. */
+    static void productive(HttpServletRequest request) {
+        if (request.getAttribute(RATE) instanceof TokenBucket rate) {
+            rate.giveBack();
+        }
     }
 
     private static String bearer(HttpServletRequest request) {
@@ -161,6 +174,10 @@ public class WorkerAuthFilter extends OncePerRequestFilter {
                 return 0;
             }
             return Math.max(1, (long) Math.ceil((1 - tokens) / rate * 1000));
+        }
+
+        synchronized void giveBack() {
+            tokens = Math.min(burst, tokens + 1);
         }
 
         /** Takes {@code n} tokens if available (0), else the millis until they would be. */

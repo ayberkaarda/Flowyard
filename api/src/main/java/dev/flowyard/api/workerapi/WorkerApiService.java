@@ -622,6 +622,7 @@ public class WorkerApiService {
         long wait = logRates.computeIfAbsent(session.credential(), c -> new WorkerAuthFilter.TokenBucket(
                 properties.maxLogLinesPerSecond(), 2.0 * properties.maxLogLinesPerSecond())).tryTake(lines.size());
         if (wait > 0) {
+            metrics.rejected("log_rate");
             throw new Problem(HttpStatus.TOO_MANY_REQUESTS, WorkerProblems.RATE_LIMITED,
                     "over the credential's task log line rate", wait);
         }
