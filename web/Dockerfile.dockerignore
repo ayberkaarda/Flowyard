@@ -10,3 +10,11 @@ sdk/ts/schema/
 web/e2e/
 web/playwright-report/
 web/test-results/
+# Local and secret files never enter the context: env files, npm credentials, logs, coverage and caches.
+**/.env*
+**/*.local
+**/.npmrc
+**/*.log
+**/coverage/
+**/.vite/
+**/*.tsbuildinfo
