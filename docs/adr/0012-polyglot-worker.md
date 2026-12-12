@@ -80,8 +80,8 @@ What must be kept:
    in a URL path. Every call is safe to repeat (see [Idempotency](#idempotency)).
 6. **Dedicated worker credentials**, stored as digests, created, listed and revoked through operator routes, valid
    on the worker port only, with a bootstrap credential for compose and CI that never overwrites the stored row. The
-   API checks them against an in-memory snapshot refreshed every 5 s, behind a pre-authentication throttle per
-   remote address. Worker authentication is enforced whatever `flowyard.security.allow-anonymous` says.
+   API checks them against an in-memory snapshot refreshed every 5 s and throttles failed checks only, never a valid
+   token. Worker authentication is enforced whatever `flowyard.security.allow-anonymous` says.
 7. **The polyglot worker is written in Go** (`worker-go/`) and implements `echo`, `sleep`, `fail.randomly` and
    `collect` with the Java semantics. A remote worker must cover the API's whole handler set at registration; the
    `polyglot` compose profile and the conformance suite set `FLOWYARD_HANDLERS_KNOWN=echo,sleep,fail.randomly,collect`
@@ -109,20 +109,31 @@ A route group in the existing `api` service, served on a separate connector:
   fifth deployable with its own database roles, pool sizing and HA story, for no gain in correctness.
 - **Filters and ports.** Spring Boot gets a second Tomcat connector (`WebServerFactoryCustomizer`), with the
   virtual-thread executor set explicitly on it (the protocol-handler customizers of Spring Boot target the main
-  connector only). Filter order:
-  1. `PortRouteFilter` (highest precedence): any `/worker/v1` path on the operator port, and any other path on the
+  connector only), and the main connector's `server.tomcat.*` limits copied to it (max swallow size, max HTTP
+  request header size, connection timeout, max connections). Filters, with explicit orders (today's
+  `ApiTokenFilter` moves from `HIGHEST_PRECEDENCE` to `HIGHEST_PRECEDENCE + 10`):
+  1. `PortRouteFilter` (`HIGHEST_PRECEDENCE`): any `/worker/v1` path on the operator port, and any other path on the
      worker port (including `/error` and `/actuator/**`), is answered `404` before anything else runs;
-  2. `ApiTokenFilter` (as today) skips requests that arrived on the worker port;
-  3. `WorkerAuthFilter` runs only on the worker port: the pre-authentication throttle, then the credential check.
+  2. `ApiTokenFilter` (`HIGHEST_PRECEDENCE + 10`) skips requests that arrived on the worker port;
+  3. `WorkerAuthFilter` (`HIGHEST_PRECEDENCE + 20`) runs only on the worker port: the credential check, then the
+     failure throttle (see [Credentials](#credentials)).
   `WorkerAuthFilter` is registered whenever the worker API is enabled, independently of
   `flowyard.security.allow-anonymous`: a development setting for the operator API never opens the worker port.
-  Errors on the worker port are rendered by the worker API's own handler, never by `/error`.
+  Rules for the error path: the worker filters and the worker API's exception handler write their own
+  `problem+json` responses and never call `sendError`; `PortRouteFilter` is registered for the `REQUEST` and `ERROR`
+  dispatcher types, so an error raised by Tomcat itself on the worker port is still answered `404`/problem and never
+  rendered by `/error`.
 - **A separate database pool** (`flowyard.worker-api.db-pool-size`, default 8, `connection-timeout` 2 s) is a
   bulkhead: remote workers saturating it cannot starve operator routes, the event reader or the leader's loops,
   which keep the existing pool. A connection that cannot be had in 2 s is `503 UNAVAILABLE` with `Retry-After`,
-  not a request queued for the default 30 s. The existing `DataSource` becomes `@Primary` (several beans inject a
-  `DataSource` by type); the worker API's is a named bean. `IsolationGuard` checks both at startup (READ COMMITTED
-  is required by ADR 0004). Each replica uses 8 more connections with the worker API on.
+  not a request queued for the default 30 s. The pool is **not a `DataSource` bean**: a holder bean
+  (`WorkerApiDatabase`) owns its `HikariDataSource`, `JdbcClient` and `TransactionTemplate`. A second `DataSource`
+  bean would switch off Spring Boot's pooled datasource auto-configuration (`@ConditionalOnMissingBean`) and with
+  it `JdbcConnectionDetails`, which four API beans inject (the outbox reader, history, leader election, the database
+  staller); the holder leaves the operator pool exactly as Boot builds it today, with no `@Primary`. Test 1 confirms
+  against Spring Boot 3.5 that the auto-configured `DataSource` and `JdbcConnectionDetails` are unchanged with the
+  worker API on. `IsolationGuard` checks the holder's `JdbcClient` at startup like the main pool (READ COMMITTED is
+  required by ADR 0004). Each replica uses 8 more connections with the worker API on.
 - **No leader.** Every statement is row-local and fenced; any replica serves any call. The reaper and the sweep stay
   leader-only and treat remote leases like any other.
 - **Shutdown**: the worker connector stops accepting requests; in-flight calls finish (graceful shutdown). Claims
@@ -188,7 +199,7 @@ call gets the same kind of answer as the first. HTTP errors are reserved for the
 | `409` | `OUTCOME_CONFLICT` | A repeated `complete` with an output that differs from the one already recorded. |
 | `413` | `TOO_LARGE` | Body over the endpoint's limit, refused before parsing. |
 | `426` | `PROTOCOL_VERSION` | Registration with a `protocol` the server does not speak. |
-| `429` | `RATE_LIMITED` | Over a rate (per credential, or failed authentications per address); `Retry-After` and `retryAfterMillis`. |
+| `429` | `RATE_LIMITED` | Over a per-credential rate, or failed authentications beyond the delayed-response cap; `Retry-After` and `retryAfterMillis`. |
 | `503` | `UNAVAILABLE` | No database connection within 2 s, the database failed, or the API is shutting down; `Retry-After`. |
 
 ### Sessions
@@ -514,12 +525,16 @@ no separate fairness scenario runs in CI.
 - **Lookups without database reads.** Each replica holds a snapshot of all credentials (name, digest, limits,
   expiry, revocation), reloaded every 5 s with one statement and a 2 s statement timeout; the table is capped at
   1,000 credentials. An unknown name is a map miss, not a query, so random tokens cost no database work and nothing
-  grows. Revocation and expiry take effect on every replica within 5 s. `last_used_at` is written at most once per
-  minute per credential and replica.
-- **Pre-authentication throttle.** Before the lookup, a token bucket per remote address (and one per replica) limits
-  failed authentications (`max-auth-failures-per-second`, 5 per address, 200 per replica, bucket keys bounded to
-  10,000 addresses, least recently used evicted); over it the answer is `429` without looking at the token. This is
-  the pattern `WebhookThrottle` already uses for webhook ingress.
+  grows. Revocation takes effect on every replica within 5 s; `expires_at` is compared with the clock on every
+  request, so expiry is exact. `last_used_at` is written at most once per minute per credential and replica.
+- **Authenticate first, throttle failures only.** The check is a map lookup and a SHA-256, so there is no database
+  cost to protect and, with 256-bit secrets, no brute force to slow down. A valid token is always accepted. A failed
+  check is answered `401`, and failures are counted in one token bucket per replica
+  (`max-auth-failures-per-second`, 200): beyond it a failed check waits up to 1 s before its `401` is sent (bounded
+  delay on a virtual thread, at most `max-auth-delayed` 100 delayed responses at once, then `429`), which slows a
+  flood of bad tokens without ever refusing a good one. There is no per-address key: behind the TLS proxy every
+  worker has the proxy's address, and one client sending bad tokens must not block the others. The bucket code
+  follows `WebhookThrottle` (keyed there by trigger, here by replica).
 - **Operator routes** (operator port, operator token): `POST /worker-credentials` with
   `{"name", "expiresAt"?, "maxLeases"?, "note"?}` returns the token once (`201`, never shown again);
   `GET /worker-credentials` lists names, `maxLeases`, `createdAt`, `expiresAt`, `revokedAt`, `lastUsedAt`, live
@@ -546,7 +561,7 @@ definitions, other tasks' logs, the event stream, metrics or anything else.
 | Requests per credential | 200 per second, burst 400, per replica | `flowyard.worker-api.requests-per-second` (one global default). |
 | Log lines per credential | 1,000 per second, per replica | `flowyard.worker-api.max-log-lines-per-second`. |
 | Log lines per attempt | 10,000 | `flowyard.worker-api.max-log-lines-per-attempt`. |
-| Failed authentications | 5 per second per address, 200 per replica | `flowyard.worker-api.max-auth-failures-per-second`. |
+| Failed authentications | 200 per second per replica, then delayed (valid tokens never affected) | `flowyard.worker-api.max-auth-failures-per-second`. |
 
 Narrower scopes (credentials restricted to tenants or handlers) need the claim to filter, which is the routing change
 deferred above.
@@ -590,7 +605,7 @@ strictly less power. What a compromised credential or a buggy worker can and can
 | Sit on leases until they expire, delaying tasks. | `maxLeases` x (`timeout_ms` + one lease) per task, and each expiry spends an attempt. |
 | Release tasks without spending attempts. | Three releases since the last counted attempt, each delayed. |
 | Write task logs for tasks it holds. | Only while `RUNNING`; 10,000 lines per attempt; the line rate. |
-| Send requests. | Body limits before parsing, rate limits, the pre-authentication throttle, the worker API's own pool with a 2 s acquire timeout. |
+| Send requests. | Body limits before parsing, rate limits, the failure throttle, the worker API's own pool with a 2 s acquire timeout. |
 
 It cannot: touch a task it does not hold or a finished one (R1, R2), use another credential's tokens or sessions
 (R2), release another worker's tasks through reconciliation (session binding), choose the lease length, delays or
@@ -910,13 +925,17 @@ API (`api`, Testcontainers):
    `/actuator/**` `404` on the worker port, including encoded and dot-segment spellings; the operator token is `401`
    on the worker port and a worker credential `401` on the operator port; with `allow-anonymous=true` (and no
    operator token) the worker port still requires a worker credential; with the worker API disabled no second port
-   is opened; the added connector runs requests on virtual threads.
+   is opened; the added connector runs requests on virtual threads and has the main connector's Tomcat limits; an
+   oversized header or a malformed request on the worker port (errors raised by Tomcat, `ERROR` dispatch) never
+   reaches `/error`; the auto-configured `DataSource` and `JdbcConnectionDetails` are the same beans with the worker
+   API on and off (N1, against Spring Boot 3.5).
 2. **Credentials**: the token is returned once and never listed; only the digest is stored (SQL check); unknown name,
    wrong secret, revoked, expired and malformed tokens all give the same `401` body; revocation is effective within
-   5 s on a second application context sharing the database; 10,000 requests with random names cause no credential
-   query (statement count) and no growth of any map beyond its bound; the pre-authentication throttle answers `429`
-   per address; the bootstrap insert neither clears `revoked_at` nor replaces a different digest (warning logged);
-   two credentials overlap during rotation; rejected requests are logged without the token.
+   5 s on a second application context sharing the database; `expires_at` is exact per request; 10,000 requests
+   with random names cause no credential query (statement count) and no growth of any map beyond its bound; a flood
+   of bad tokens is delayed (then `429`) while a valid credential sent at the same time is answered at once; the
+   bootstrap insert neither clears `revoked_at` nor replaces a different digest (warning logged); two credentials
+   overlap during rotation; rejected requests are logged without the token.
 3. **Sessions**: registration and its response values; `HANDLERS_MISSING` lists the missing names; the worker id is
    `<credential>:<instance>` whatever the body says; a Java worker id with `:` fails startup; `WORKER_ID_IN_USE`
    while live, takeover after expiry, `SESSION_REPLACED` on the old session's claim while its task calls are still
@@ -1024,7 +1043,7 @@ all pass on the merge commit.
 | D7 | Who enforces the attempt timeout for remote workers? | The server, at heartbeats and at `complete` (with a grace of one heartbeat interval); the worker too. |
 | D8 | How are tokens and sessions bound? | Token to worker id by the binding read; session to credential on every lookup; session ids only in a header. |
 | D9 | Releases without an attempt? | `RELEASE_UNRECORDED` with its growing delay and the shared limit of 3, through `OutcomeRecorder`. |
-| D10 | Credentials | Database-stored digests, an in-memory snapshot every 5 s, a pre-authentication throttle, operator create/list/revoke, rotation by overlap, a bootstrap that never overwrites. |
+| D10 | Credentials | Database-stored digests, an in-memory snapshot every 5 s, a throttle on failed checks only, operator create/list/revoke, rotation by overlap, a bootstrap that never overwrites. |
 | D11 | Scopes | Worker API only; `maxLeases` per credential, `concurrency` per session, global rate defaults; tenant or handler scopes deferred with routing. |
 | D12 | TLS | Terminated by a proxy; a bind address defaulting to loopback; TLS mandatory in the docs off the host or private network; the Go worker requires `https` except to loopback or with an explicit opt-in. |
 | D13 | Go or Rust? | Go. |
@@ -1130,12 +1149,12 @@ One independent review of the first version (keep the direction, revise with cha
 | F6 | Task logs not state-fenced; remote log volume unbounded | Resolved: remote insert adds `state = 'RUNNING'` and `worker_id`; success line written by the API; 10,000 lines per attempt and a per-credential line rate. Test 11. |
 | F7 | "Moved unchanged, tests unchanged" could not hold; telemetry interleaved | Resolved: extraction in place in `dev.flowyard.worker.exec`, no file moves, `nextStartKey` kept as a delegate, a per-sub-claim telemetry listener; `api` uses a library jar of `:worker`; A6 reads "no assertion changed"; gated by B2. Test 17. |
 | F8 | `http.call` parity in Go had known security divergences | Resolved by deferral: `http.call` not in the Go worker; the profile narrows the API's handler set; the divergences and what a port must do are recorded under [Handlers](#handlers). |
-| F9 | Unauthenticated traffic could load the database and grow the negative cache | Resolved: in-memory credential snapshot reloaded every 5 s (no per-request lookup), a pre-authentication throttle per address and per replica with bounded keys. Test 2. |
+| F9 | Unauthenticated traffic could load the database and grow the negative cache | Resolved: in-memory credential snapshot reloaded every 5 s (no per-request lookup), a throttle on failed checks (revised after verification N2: authenticate first, failures only, no per-address key). Test 2. |
 | F10 | Fan-in and fan-out exactness stated wrongly | Resolved: stated truthfully (fan-in is `loadFanIn`'s object, fan-out child inputs from `FanOutPlanner`, both `double` on both paths); exact for inputs, params and plain outputs; pinned by test 18; exact decimals deferred. |
 | F11 | The remote release bound duplicated `RELEASE_UNRECORDED` without its delay | Resolved: every remote release is `RELEASE_UNRECORDED` with `unrecordedReleaseDelay` and the shared limit of 3 through `OutcomeRecorder`; no new SQL. Test 10. |
 | F12 | Fail-closed authentication against `allow-anonymous` and the filter order unspecified | Resolved: filter order stated (`PortRouteFilter`, `ApiTokenFilter` skipping the worker port, `WorkerAuthFilter`), worker authentication independent of `allow-anonymous`, `/error` and actuator `404` on the worker port. Test 1. |
 | F13 | Lease counting called index-backed; session concurrency capped only one claim | Resolved: wording corrected (the `RUNNING` partial index filtered by `worker_id`); live leases capped per session at its `concurrency` and per credential at `maxLeases`. Test 4. |
-| F14 | Second connector's executor and the pool's acquire timeout | Resolved: virtual-thread executor set on the added connector; worker pool `connection-timeout` 2 s mapped to `503`; existing `DataSource` `@Primary`. Tests 1, 13. |
+| F14 | Second connector's executor and the pool's acquire timeout | Resolved: virtual-thread executor set on the added connector; worker pool `connection-timeout` 2 s mapped to `503`; the pool is held by a non-`DataSource` holder bean (revised after verification N1). Tests 1, 13. |
 | F15 | Bench gates not measurable as written; thresholds guessed | Resolved: B2 is the full existing gate suite against `main` at existing thresholds; B1 report-only with a 0.5x floor and a breakdown; B3 is claim-to-start latency on a chain probe added to gate mode; B4 dropped; metric scraping stays Java-only. |
 | F16 | `complete` accepted past the attempt deadline | Resolved: the binding read returns the deadline; `complete` past it plus one heartbeat interval records `ATTEMPT_TIMEOUT`. Test 8. |
 | F17 | R2's justification inaccurate | Resolved: reworded (`MARK_DEAD` and `CANCEL_TASKS` keep `worker_id`; safety rests on fresh tokens and token-fenced writes). |
