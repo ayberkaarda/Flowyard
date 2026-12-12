@@ -232,17 +232,29 @@ rule:
 
 | Part | Rules |
 |---|---|
-| Root | `name` (required, `NAME_PATTERN`), `tasks` (required, at least one), `scheduling` (optional); no other member. |
+| Root | `name` (required, `NAME_PATTERN`), `tasks` (required, at least one), `scheduling` (optional), `$schema` (optional string, see [Publication](#publication-and-editor-support)); no other member. |
 | Task | `key` (required, `NAME_PATTERN`), `handler` (required, non-blank string; the built-in names offered as `examples` for completion, not as an `enum`, since `flowyard.handlers.*` adds others), `dependsOn` (array of non-blank strings, no repeats), `input` (any JSON value), `maxAttempts` 1 to 100, `backoffMillis` and `maxBackoffMillis` 0 to 3,600,000, `timeoutMillis` 1 to 86,400,000, all integers; `idempotencyKey` (non-blank, placeholders from `IdempotencyKeys.PLACEHOLDERS`), `fanOut`; no other member. Defaults are given as `default` annotations. |
-| Fan-out entry (`if` `fanOut` is present) | `dependsOn` empty; `idempotencyKey` placeholders from `FAN_OUT_PLACEHOLDERS` and containing `{taskKey}` or `{index}`; `fanOut.from` required with `NAME_PATTERN`, `fanOut.path` matching `FanOut.PATH_PATTERN`, `fanOut.maxItems` an integer of at least 1; every string in `input`, at any depth, matching the `FanOutTemplate` grammar. |
+| Fan-out entry (`if: {required: ["fanOut"], properties: {fanOut: {type: "object"}}}`) | `dependsOn` empty (`maxItems: 0`) or `null`; `idempotencyKey` placeholders from `FAN_OUT_PLACEHOLDERS` and containing `{taskKey}` or `{index}`; `fanOut.from` required with `NAME_PATTERN`, `fanOut.path` matching `FanOut.PATH_PATTERN`, `fanOut.maxItems` an integer of at least 1; every string in `input`, at any depth, matching the `FanOutTemplate` grammar. |
 | Ordinary task (`else`) | `idempotencyKey` without `{index}`. |
 | `scheduling` | `tenant` (`Scheduling.TENANT_PATTERN`), `priority` integer 0 to 9; no other member. |
 
-Patterns are anchored (`^...$`, since Java's `matches()` is whole-string) and written with ASCII and `\uXXXX`
-escapes only, so ECMAScript and Java regex engines read them alike. "Non-blank" follows Java's `String.isBlank`:
-the generator enumerates the code points for which `Character.isWhitespace` is true and emits that class, because
-ECMAScript's `\s` is a different set (it contains U+00A0, which Java does not treat as blank). The descriptions
-are the text of workflow-definition.md's Fields table, so editors show the same documentation.
+**`null` means absent.** The API treats an explicit `null` as an absent member for every optional member
+(`dependsOn`, `input`, `maxAttempts`, `idempotencyKey`, `backoffMillis`, `maxBackoffMillis`, `timeoutMillis`,
+`fanOut`, `fanOut.path`, `fanOut.maxItems`, `scheduling`, `scheduling.tenant`, `scheduling.priority`), and M1 keeps
+that. So every optional member has the type `[<type>, "null"]` in the schema, and the fan-out condition above
+requires `fanOut` to be an object, so that `"fanOut": null` is an ordinary task. The builder never emits `null`;
+the conformance corpus has a `null` case for each optional member. (`input: null` is "no input", which is also
+what JSON `null` as a value would mean to a handler.)
+
+Patterns are anchored (`^...$`) and written with ASCII and `\uXXXX` escapes only. ECMAScript and Java still differ
+on one point: Java's `$` also matches before a final line terminator, so `^[A-Za-z0-9]...$` with `find()` accepts
+`"abc\n"`, which the API (`matches()`) and ECMAScript refuse. The Java test validator is therefore run with
+whole-string semantics (patterns checked with `matches()`, or the validator's ECMAScript regex option), and the
+corpus has a `"\n"`-suffixed case for every pattern. "Non-blank" follows Java's `String.isBlank`: the generator
+enumerates the code points for which `Character.isWhitespace` is true and emits that class, because ECMAScript's
+`\s` is a different set (it contains U+00A0, which Java does not treat as blank). The descriptions live in the
+generator's rule table, copied by hand from workflow-definition.md's Fields table when a field is added; the
+generator does not parse Markdown, and the two are reviewed together.
 
 **Server-only rules**, which the schema does not express and the dry run checks:
 
@@ -256,14 +268,24 @@ are the text of workflow-definition.md's Fields table, so editors show the same 
 | No duplicate member names | `400` malformed body (the SDK's readers refuse them too) |
 
 One local rule is not expressible either: JSON Schema compares numbers by value, so `type: integer` accepts `3.0`,
-which the API refuses (`accept-float-as-int: false`). The SDK's validator checks integer fields on the literal
-(no `.` or exponent); the differential test lists this as its one known exception for standard validators.
+which the API refuses (`accept-float-as-int: false`). The differential test lists this as its one known exception;
+an editor does not flag `3.0`, the dry run does.
 
 ### Two properties, tested
 
 - **S1 (the schema never rejects a valid definition):** every document the API accepts passes the schema.
 - **S2 (the schema rejects every locally invalid definition):** every document that passes the schema and that the
-  API rejects is rejected only for a server-only rule (or the integer-literal exception, with standard validators).
+  API rejects is rejected only for a server-only rule (or the integer-literal exception).
+
+S2 cannot be decided from violation codes on a real server: `INVALID_FIELD` is used both for local rules and for
+the server-only `maxItems` bound and "fan-out disabled", and the validator returns early on limit violations,
+hiding local ones. So S2 is checked in-process, against a `WorkflowValidator` configured to make every
+configuration-dependent rule pass: a handler set holding every handler name in the corpus and the largest limits
+(`max-fan-out-items` included). Under that configuration a definition the schema accepts may only be refused with
+`DUPLICATE_KEY`, `MISSING_DEPENDENCY`, `SELF_DEPENDENCY`, `NESTED_FAN_OUT`, `CYCLE` or `INVALID_CHARACTER`, codes
+that exist only for server-only rules, so the check is exact. Parsing in that check goes through the same
+`DefinitionReader` as the route. A handful of cases also go over HTTP to the dry run with the default
+configuration, to show the route and the in-process check agree.
 
 ### Generation and drift guard
 
@@ -276,27 +298,31 @@ cannot be added to the model without deciding its schema. The placeholder and te
 
 - `DefinitionSchemaTest` generates the schema and compares it byte for byte with the committed file; on mismatch it
   fails with a diff and the command that rewrites the file (`./gradlew :api:updateDefinitionSchema`).
-- `DefinitionSchemaConformanceIT` posts the corpus in `schema/conformance/definitions/` and a fixed-seed set of
-  mutations of every example (type changes, out-of-range numbers, unknown members, removed required members, bad
-  patterns, repeated dependencies, placeholders) to `POST /workflows?dryRun=true` and checks S1 and S2 against a
-  standard JSON Schema validator (a test-only dependency). It writes the expected outcome of each corpus file
-  (`accept`, `reject-local`, `reject-server`) to `schema/conformance/definitions/expectations.json`, itself a
-  golden file, which the SDK's tests read so that both languages are held to the same verdicts.
-- The generated TypeScript types (`sdk/ts/src/generated/definition.ts`) are derived from the committed schema by an
-  SDK script and checked the same way. The chain is: Java constants, then the schema, then the TypeScript types,
-  each step generated and each output committed and checked.
+- `DefinitionSchemaConformanceTest` (in-process, as above) checks S1 and S2 against a standard JSON Schema
+  validator (a test-only dependency) over the corpus in `schema/conformance/definitions/` and a set of targeted
+  mutations of every example: for each rule of the schema at least one mutation that breaks it and one at its
+  boundary (type changes, each range's two ends and one beyond, unknown members, removed required members, bad
+  patterns with and without a trailing `"\n"`, repeated dependencies, placeholders, `null` for each optional
+  member). That is a few hundred documents, generated deterministically, not random.
+
+The chain is two links: Java constants, then the committed schema, checked byte for byte. The SDK's TypeScript
+types are written by hand (see [Builder](#builder)); a type test checks that every committed example satisfies them.
+
+**What the guard does not catch**: a new validator rule that is not tied to a constant the generator reads and that
+no corpus case exercises. Review is the guard there: a change that adds a `Violation` path to `WorkflowValidator`
+adds a corpus case for it, and the review checklist in the docs says so.
 
 The opposite direction, writing the schema by hand and generating Java from it, was rejected: the records carry
 normalisation and the constants are used by the worker; making them generated code would move the model out of
 `common` for the sake of a description of it.
 
-### Keyword subset
+### Keywords
 
-The generator emits only: `$schema`, `$id`, `$defs`, `$ref` (local), `title`, `description`, `default`,
-`examples`, `type`, `properties`, `required`, `additionalProperties`, `items`, `minItems`, `uniqueItems`,
-`minLength`, `pattern`, `minimum`, `maximum`, `anyOf`, `if`, `then`, `else`, `not`. A test fails when the schema
-uses another keyword. This keeps the SDK's validator small (one interpreter of about 200 lines instead of a general
-JSON Schema library as a runtime dependency) and is cross-checked against a full validator in the SDK's tests.
+The generator emits only keywords that the editors' language servers (VS Code's JSON support and the YAML language
+server) implement: `$schema`, `$id`, `$defs`, `$ref` (local), `title`, `description`, `default`, `examples`,
+`type`, `properties`, `required`, `additionalProperties`, `items`, `minItems`, `maxItems`, `uniqueItems`,
+`minLength`, `pattern`, `minimum`, `maximum`, `anyOf`, `if`, `then`, `else`. A test fails when the schema uses
+another keyword, so a generator change cannot silently produce a schema editors ignore.
 
 ### Publication and editor support
 
@@ -305,10 +331,11 @@ JSON Schema library as a runtime dependency) and is cross-checked against a full
 - **Not served by the API.** Every route needs the operator token and editors cannot send it; an exemption for one
   static file would be the first unauthenticated route besides health. A route under `/workflows/` would also
   collide with workflow names (`GET /workflows/schema` is the workflow named `schema`).
-- **Editors.** The docs give the association for VS Code's JSON and YAML extensions (`json.schemas` and
-  `yaml.schemas` mapping `*.flowyard.json`, `*.flowyard.yaml` and `*.flowyard.yml` to the schema file) and the
-  `yaml-language-server` modeline (`# yaml-language-server: $schema=<path to the schema>`) for single files. The
-  example YAML files carry the modeline with a relative path.
+- **Editors.** For JSON, a root `"$schema": "<path or URL of the schema>"` member (below) works without settings;
+  the committed JSON examples carry `"$schema": "../schema/workflow-definition.schema.json"`. For YAML, the
+  `yaml-language-server` modeline (`# yaml-language-server: $schema=<path to the schema>`); the example YAML files
+  carry it with a relative path. The docs also give the settings-based association (`json.schemas`,
+  `yaml.schemas` mapping `*.flowyard.json`, `*.flowyard.yaml` and `*.flowyard.yml`) for projects that prefer it.
 - **A root-level `$schema` member** (a string) is accepted by `POST /workflows`, ignored and never stored (see
   [Strict definition parsing](#strict-definition-parsing)). It is the one association that works in VS Code and
   JetBrains editors without per-user settings, and it is additive: a definition without it is unchanged, and two
@@ -682,12 +709,15 @@ API (`api`, Testcontainers as usual):
    `?dryRun=false` and no parameter register.
 3. **`415` detail** for the three YAML media types; unchanged for `text/plain`.
 4. **Schema golden** (`DefinitionSchemaTest`): the generated schema equals the committed file; a record component
-   without a rule fails the generator (tested with a fixture record); the schema uses only the keyword subset.
-5. **Schema conformance** (`DefinitionSchemaConformanceIT`): S1 and S2 over the corpus and 5,000 fixed-seed
-   mutations of the examples; the non-blank class against `String.isBlank` for every BMP code point; the template
-   and placeholder patterns against `FanOutTemplate.parse` and `IdempotencyKeys.unknownPlaceholders` on generated
-   strings (all combinations of `$`, `$$`, `${`, `}`, `item`, `index`, members and other text up to length 12);
-   the expectations file is up to date.
+   without a rule fails the generator (tested with a fixture record); the schema uses only the listed keywords.
+5. **Schema conformance** (`DefinitionSchemaConformanceTest`, in-process, plus a few dry-run cases over HTTP in an
+   IT): S1 and S2 over the corpus and the targeted mutations; the non-blank class against `String.isBlank` for every
+   BMP code point; the template and placeholder patterns against `FanOutTemplate.parse` and
+   `IdempotencyKeys.unknownPlaceholders`, exhaustively over all sequences of up to 7 tokens drawn from `$`, `$$`,
+   `${`, `{`, `}`, `item`, `.a`, `index`, `runId`, `taskKey`, `x` and `"\n"` (about 3.6 x 10^7 strings, less after
+   pruning prefixes no pattern can still match), then 200,000 fixed-seed random sequences of up to 12 tokens. The
+   test reports the count and its runtime and must finish within 60 s on CI; if it does not, the exhaustive length
+   drops to 6 and the change is recorded under Deviations.
 6. **YAML 1.1 cross-check**: every accepted case of `schema/conformance/yaml/` parsed with SnakeYAML (YAML 1.1,
    already on the classpath) gives a value equal to its expected JSON. Each `YAML_AMBIGUOUS_SCALAR` case records
    in the corpus why it is refused (its YAML 1.1 reading, its YAML 1.2 core reading, or only a spelling JSON does
@@ -748,8 +778,8 @@ All checked automatically in CI; M1 is done when every one passes on the merge c
 |---|---|---|
 | A1 | Every example's YAML and TypeScript twin compiles to a value equal to the committed JSON, and the JSON's YAML emission compiles back to it | `sdk`: `check-examples` |
 | A2 | The API registers every compiled twin as `unchanged` with the JSON's version | `smoke`: test 18 |
-| A3 | Committed schema equals the generated one; committed TypeScript types equal those generated from it; committed expectations are current | `backend`: test 4, 5; `sdk`: `check-generated` |
-| A4 | S1 and S2 hold over the corpus and 5,000 mutations; the SDK validator agrees with the expectations | `backend`: test 5; `sdk`: test 14 |
+| A3 | Committed schema equals the generated one and uses only the listed keywords | `backend`: test 4 |
+| A4 | S1 and S2 hold over the corpus and the targeted mutations; the patterns agree with the Java parsers on the enumerated strings | `backend`: test 5 |
 | A5 | Every accepted YAML case means the same under YAML 1.1 (two implementations) and YAML 1.2; the recorded readings of the refused scalars match the implementations | `backend`: test 6; `sdk`: tests 8, 9 |
 | A6 | The emitter round trip holds for 10,000 values | `sdk`: test 10 |
 | A7 | Every hostile input ends in its error within 2 s | `sdk`: test 13 |
