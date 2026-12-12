@@ -38,6 +38,18 @@ describe('hostile inputs', () => {
     expect(['TOO_DEEP', 'JSON_SYNTAX']).toContain(code(() => readJson('['.repeat(MIB - 1))));
   });
 
+  it('cannot be made to skip the depth check by a quote in a plain scalar (review finding 1)', () => {
+    for (const lead of ["a: don't\n", 'a: say "hi\n']) {
+      expect(code(() => compileYaml(`${lead}v: ${'['.repeat(MIB - 20)}`))).toBe('TOO_DEEP');
+      expect(code(() => compileYaml(`${lead}v: ${'{a: '.repeat(MIB / 4 - 10)}`))).toBe('TOO_DEEP');
+    }
+  });
+
+  it('refuses block sequences nested on one line', () => {
+    expect(code(() => compileYaml(`v: ${'- '.repeat(MIB / 2 - 10)}x\n`))).toBe('TOO_DEEP');
+    expect(code(() => compileYaml(`v:\n  ${'- '.repeat(60)}x\n`))).toBe('OK');
+  });
+
   it('refuses deep block nesting', () => {
     let text = '';
     for (let i = 0; i < 100; i++) {

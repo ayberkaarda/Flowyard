@@ -1,5 +1,6 @@
 import {
   type Document,
+  Lexer,
   type Node,
   Parser,
   isAlias,
@@ -80,42 +81,41 @@ class Compiler {
   }
 
   /**
-   * Flow nesting depth found by a cheap scan before parsing, so deep input never reaches the parser (which is slow
-   * and recursive on it). Brackets in quoted scalars and comments are skipped; brackets in plain scalars are counted,
-   * which can only make the scan refuse more, never accept more. Returns the offset where the limit is passed.
+   * Nesting found from the lexer's tokens before parsing, so deep input never reaches the parser (which is slow and
+   * recursive on it): flow collections (`[`, `{`) open across the document, and block sequence or explicit key
+   * indicators (`- - -`, `? ? ?`) on one line. The lexer is linear and not recursive, and it knows quoted and plain
+   * scalars, so no quote character in the text can hide a bracket from it. Returns the offset where the limit is
+   * passed, or -1.
    */
-  private flowDepthExceeded(): number {
+  private nestingExceeded(): number {
     let depth = 0;
-    let quote = '';
-    let comment = false;
-    for (let i = 0; i < this.text.length; i++) {
-      const c = this.text.charAt(i);
-      if (comment) {
-        comment = c !== '\n';
-      } else if (quote !== '') {
-        if (quote === '"' && c === '\\') {
-          i++;
-        } else if (c === quote) {
-          quote = '';
-        }
-      } else if (c === '"' || c === "'") {
-        quote = c;
-      } else if (c === '#' && (i === 0 || /\s/.test(this.text.charAt(i - 1)))) {
-        comment = true;
-      } else if (c === '[' || c === '{') {
+    let onLine = 0;
+    let offset = 0;
+    for (const token of new Lexer().lex(this.text)) {
+      // The lexer also yields single control characters that mark structure without consuming source.
+      const control = token.length === 1 && token.charCodeAt(0) < 0x20 && token !== '\n' && token !== '\t'
+        && token !== '\r';
+      if (token === '[' || token === '{') {
         depth++;
-        if (depth > this.limits.maxDepth) {
-          return i;
-        }
-      } else if ((c === ']' || c === '}') && depth > 0) {
+      } else if ((token === ']' || token === '}') && depth > 0) {
         depth--;
+      } else if (token === '-' || token === '?') {
+        onLine++;
+      } else if (token.includes('\n')) {
+        onLine = 0;
+      }
+      if (depth > this.limits.maxDepth || onLine > this.limits.maxDepth) {
+        return offset;
+      }
+      if (!control) {
+        offset += token.length;
       }
     }
     return -1;
   }
 
   compile(): Parsed {
-    const deep = this.flowDepthExceeded();
+    const deep = this.nestingExceeded();
     if (deep >= 0) {
       this.problem('TOO_DEEP', '', `collections nest deeper than ${String(this.limits.maxDepth)} levels`, deep);
       this.fail();
