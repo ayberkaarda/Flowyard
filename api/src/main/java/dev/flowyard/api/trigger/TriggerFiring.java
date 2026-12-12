@@ -428,7 +428,8 @@ public class TriggerFiring {
                                 : new dev.flowyard.common.workflow.Scheduling(row.tenant(), row.priority()));
             });
             return new Created(runId, null);
-        } catch (BadRequestException | NotFoundException | InvalidWorkflowException e) {
+        } catch (BadRequestException | NotFoundException | InvalidWorkflowException
+                | dev.flowyard.api.web.HandlerUnavailableException e) {
             String reason = e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage();
             return new Created(null, reason.length() > 1000 ? reason.substring(0, 997) + "..." : reason);
         }

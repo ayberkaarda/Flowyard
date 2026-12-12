@@ -125,6 +125,21 @@ flowyard:
     statement-timeout: 10s
     lock-timeout: 2s
 
+  # Worker API for remote workers (ADR 0012, docs/polyglot-worker.md): its own connector (port, bind address), its own
+  # filter (worker credentials, independent of allow-anonymous) and its own pool. Off unless enabled. TLS is the
+  # reverse proxy's job; the port must never be reachable from outside the host or a private network without it.
+  # FLOWYARD_WORKER_API_BOOTSTRAP_TOKEN (fyw_<name>_<secret>) is inserted at startup when its name is free.
+  worker-api:
+    enabled: ${FLOWYARD_WORKER_API_ENABLED:false}
+    port: ${FLOWYARD_WORKER_API_PORT:8082}
+    address: ${FLOWYARD_WORKER_API_ADDRESS:127.0.0.1}
+    db-pool-size: ${FLOWYARD_WORKER_API_DB_POOL_SIZE:8}
+    lease-duration: ${FLOWYARD_WORKER_API_LEASE_DURATION:30s}
+    heartbeat-interval: ${FLOWYARD_WORKER_API_HEARTBEAT_INTERVAL:10s}
+    poll-interval: ${FLOWYARD_WORKER_API_POLL_INTERVAL:200ms}
+    max-poll-interval: ${FLOWYARD_WORKER_API_MAX_POLL_INTERVAL:2s}
+    bootstrap-token: ${FLOWYARD_WORKER_API_BOOTSTRAP_TOKEN:}
+
   # Cron and webhook triggers (ADR 0008, docs/api.md#triggers). The leader fires due cron slots every poll-interval; a
   # slot older than misfire-threshold is missed and handled by the trigger's policy. Webhooks (POST /hooks/{id}) are
   # available only with operator authentication and FLOWYARD_TRIGGERS_SECRET_KEY (base64 of 32 random bytes,

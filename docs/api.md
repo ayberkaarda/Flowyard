@@ -258,6 +258,24 @@ streamed as `chaos.injected`.
 A dashboard reads `/cluster` when a stream opens, on `leader.changed` and every 5 s. An API without the endpoint
 answers `404`.
 
+### Worker credentials
+
+Credentials of remote workers ([polyglot-worker.md](polyglot-worker.md), ADR 0012), on the operator port with the
+operator token. A worker credential is valid only on the worker port; the operator token never is.
+
+| Route | Answer |
+|---|---|
+| `POST /worker-credentials` with `{"name", "expiresAt"?, "maxLeases"?, "note"?}` | `201` with `token` (shown once), `409` when the name exists or 1,000 credentials exist, `400` for a name outside `[a-z0-9][a-z0-9-]{0,39}`, `maxLeases` outside 1 to 100,000, a past `expiresAt` |
+| `GET /worker-credentials` | `{"credentials": [...]}`: name, `maxLeases`, note, `createdAt`, `expiresAt`, `revokedAt`, `lastUsedAt`, `liveSessions`, `liveLeases`; never a secret or digest |
+| `POST /worker-credentials/{name}/revoke` | `200` with `revokedAt` (idempotent), `404` for an unknown name |
+
+The worker API itself (`/worker/v1/*`, on its own port) is described by
+[`schema/worker-api.openapi.json`](../schema/worker-api.openapi.json).
+
+A run whose stored definition uses a handler outside the server's handler set (`flowyard.handlers.known` narrowed
+after it was registered) is refused when it is created: `409` with `code` `HANDLER_UNAVAILABLE`, naming the tasks.
+Re-runs answer the same; a trigger firing records it as a failed firing.
+
 ### Internals: `GET /internals/claim-plan`
 
 Shows how PostgreSQL executes the worker's claim right now: the result of

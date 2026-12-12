@@ -44,7 +44,8 @@ public class RequestSizeFilter extends OncePerRequestFilter {
     @Override
     protected void doFilterInternal(HttpServletRequest request, HttpServletResponse response, FilterChain chain)
             throws ServletException, IOException {
-        if (request.getAttribute(BOUNDED_BODY) != null) {
+        if (request.getAttribute(BOUNDED_BODY) != null || dev.flowyard.api.workerapi.WorkerPort.marked(request)) {
+            // The worker API bounds its own bodies (ADR 0012).
             chain.doFilter(request, response);
             return;
         }

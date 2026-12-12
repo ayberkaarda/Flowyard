@@ -92,9 +92,60 @@ jobs:
       - run: pnpm emitted-sample --check
       - run: pnpm check-package
 
+  # The Go worker (ADR 0012): format, vet, race tests, vulnerability check, module graph, static binary.
+  worker-go:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: worker-go
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: worker-go/go.mod
+          cache-dependency-path: worker-go/go.mod
+      - name: gofmt
+        run: test -z "$(gofmt -l .)" || (gofmt -l . && exit 1)
+      - run: go vet ./...
+      - run: go test -race -count=1 ./...
+      - name: govulncheck
+        run: go run golang.org/x/vuln/cmd/govulncheck@latest ./...
+      # Gate A7: the module graph is the main module only (no third-party module); a new dependency needs a review.
+      - name: Module graph allowlist
+        run: test "$(go list -m all)" = "flowyard/worker-go"
+      - name: Build the static binary
+        run: CGO_ENABLED=0 go build -trimpath -o flowyard-worker ./cmd/flowyard-worker
+      - uses: actions/upload-artifact@v4
+        with:
+          name: flowyard-worker
+          path: worker-go/flowyard-worker
+          retention-days: 7
+
+  # The protocol conformance suite (ADR 0012): Go-only and mixed fleets on every pull request; Java-only nightly
+  # (conformance-nightly.yml).
+  conformance:
+    runs-on: ubuntu-latest
+    needs: [worker-go]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+      - uses: gradle/actions/setup-gradle@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: flowyard-worker
+          path: build/go
+      - name: Conformance scenarios
+        run: |
+          chmod +x gradlew build/go/flowyard-worker
+          ./gradlew :conformance:test -Pconformance -PgoWorker="$PWD/build/go/flowyard-worker" \
+            -Pfleets=go,mixed --console=plain
+
   smoke:
     runs-on: ubuntu-latest
-    needs: [backend, web, sdk]
+    needs: [backend, web, sdk, worker-go]
     env:
       # Read by docker-compose.yml and scripts/smoke.sh. A throwaway value for the CI stack, not a secret.
       FLOWYARD_API_TOKEN: ci-flowyard-operator-token-0123456789
@@ -122,14 +173,23 @@ jobs:
           (cd sdk/ts && pnpm install --frozen-lockfile && pnpm build)
           (cd examples && pnpm install --frozen-lockfile)
           (cd sdk/ts && pnpm test:contract)
+      # ADR 0012 test 24: the polyglot profile, Go workers only and then mixed with the Java worker.
+      - name: Polyglot profile, Go workers only
+        run: |
+          bash scripts/polyglot.sh --scale worker=0 --wait-timeout 180
+          bash scripts/polyglot-smoke.sh --go-only
+      - name: Polyglot profile, mixed fleet
+        run: |
+          bash scripts/polyglot.sh --scale worker=1 --wait-timeout 180
+          bash scripts/polyglot-smoke.sh --mixed
       - name: Dump logs
         if: failure()
         run: |
-          docker compose ps
-          docker compose logs --no-color
+          docker compose --profile polyglot ps
+          docker compose --profile polyglot logs --no-color
       - name: Stop stack
         if: always()
-        run: docker compose down -v
+        run: docker compose --profile polyglot down -v
 
   e2e:
     runs-on: ubuntu-latest

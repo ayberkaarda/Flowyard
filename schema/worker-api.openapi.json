@@ -1,0 +1,1672 @@
+{
+  "openapi": "3.1.0",
+  "jsonSchemaDialect": "https://json-schema.org/draft/2020-12/schema",
+  "info": {
+    "title": "Flowyard worker API",
+    "version": "1",
+    "description": "The protocol remote workers speak (docs/adr/0012-polyglot-worker.md, docs/polyglot-worker.md). Served on its own port; every call needs a worker credential. Task-level results are 200 with a result member; problems are protocol errors. No wall-clock times: every duration is in milliseconds, measured on the server just before the response. This document is the source of truth of the wire contract; the API's contract test checks its routes and traffic against it."
+  },
+  "servers": [
+    {
+      "url": "http://127.0.0.1:8082",
+      "description": "The worker port (TLS at a reverse proxy off the host)"
+    }
+  ],
+  "paths": {
+    "/worker/v1/sessions": {
+      "post": {
+        "operationId": "register",
+        "summary": "Register a worker process",
+        "security": [
+          {
+            "workerCredential": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RegisterRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Done",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Session"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "A protocol error",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "A protocol error",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "A protocol error",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "A protocol error",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "A protocol error",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "426": {
+            "description": "A protocol error",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "A protocol error",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "A protocol error",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "A protocol error",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/worker/v1/sessions/end": {
+      "post": {
+        "operationId": "endSession",
+        "summary": "End the session on shutdown",
+        "security": [
+          {
+            "workerCredential": []
+          }
+        ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Empty"
+              }
+            }
+          }
+        },
+        "responses": {
+          "204": {
+            "description": "Done"
+          },
+          "400": {
+            "description": "A protocol error",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "A protocol error",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "A protocol error",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "A protocol error",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "A protocol error",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "A protocol error",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "A protocol error",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Session"
+          }
+        ]
+      }
+    },
+    "/worker/v1/claims": {
+      "post": {
+        "operationId": "claim",
+        "summary": "Claim up to max tasks now (possibly none); reconcile after a lost reply",
+        "security": [
+          {
+            "workerCredential": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ClaimRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Done",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ClaimResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "A protocol error",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "A protocol error",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "A protocol error",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "A protocol error",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "A protocol error",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "A protocol error",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "A protocol error",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "A protocol error",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Session"
+          }
+        ]
+      }
+    },
+    "/worker/v1/heartbeats": {
+      "post": {
+        "operationId": "heartbeat",
+        "summary": "Renew every held lease; keeps the session alive",
+        "security": [
+          {
+            "workerCredential": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/HeartbeatRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Done",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HeartbeatResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "A protocol error",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "A protocol error",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "A protocol error",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "A protocol error",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "A protocol error",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "A protocol error",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "A protocol error",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Session"
+          }
+        ]
+      }
+    },
+    "/worker/v1/tasks/{taskId}/fan-in": {
+      "post": {
+        "operationId": "fanIn",
+        "summary": "Read a running join's fan-in",
+        "security": [
+          {
+            "workerCredential": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/LeaseRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Done",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FanInResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "A protocol error",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "A protocol error",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "A protocol error",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "A protocol error",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "A protocol error",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "A protocol error",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "A protocol error",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Session"
+          },
+          {
+            "$ref": "#/components/parameters/TaskId"
+          }
+        ]
+      }
+    },
+    "/worker/v1/tasks/{taskId}/logs": {
+      "post": {
+        "operationId": "logs",
+        "summary": "Append task log lines (state-fenced, budgeted)",
+        "security": [
+          {
+            "workerCredential": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/LogsRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Done",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LogsResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "A protocol error",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "A protocol error",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "A protocol error",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "A protocol error",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "A protocol error",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "A protocol error",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "A protocol error",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Session"
+          },
+          {
+            "$ref": "#/components/parameters/TaskId"
+          }
+        ]
+      }
+    },
+    "/worker/v1/tasks/{taskId}/complete": {
+      "post": {
+        "operationId": "complete",
+        "summary": "Record a success",
+        "security": [
+          {
+            "workerCredential": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CompleteRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Done",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TaskResult"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "A protocol error",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "A protocol error",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "A protocol error",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "A protocol error",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "A protocol error",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "A protocol error",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "A protocol error",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "A protocol error",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Session"
+          },
+          {
+            "$ref": "#/components/parameters/TaskId"
+          }
+        ]
+      }
+    },
+    "/worker/v1/tasks/{taskId}/fail": {
+      "post": {
+        "operationId": "fail",
+        "summary": "Record a failed attempt under the retry policy",
+        "security": [
+          {
+            "workerCredential": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/FailRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Done",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TaskResult"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "A protocol error",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "A protocol error",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "A protocol error",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "A protocol error",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "A protocol error",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "A protocol error",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "A protocol error",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Session"
+          },
+          {
+            "$ref": "#/components/parameters/TaskId"
+          }
+        ]
+      }
+    },
+    "/worker/v1/tasks/{taskId}/release": {
+      "post": {
+        "operationId": "release",
+        "summary": "Hand a task back without an outcome (bounded, delayed)",
+        "security": [
+          {
+            "workerCredential": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ReleaseRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Done",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TaskResult"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "A protocol error",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "A protocol error",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "A protocol error",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "A protocol error",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "A protocol error",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "A protocol error",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "A protocol error",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Session"
+          },
+          {
+            "$ref": "#/components/parameters/TaskId"
+          }
+        ]
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": {
+      "workerCredential": {
+        "type": "http",
+        "scheme": "bearer",
+        "description": "A worker credential fyw_<name>_<secret>; never an operator token."
+      }
+    },
+    "parameters": {
+      "Session": {
+        "name": "Flowyard-Session",
+        "in": "header",
+        "required": true,
+        "schema": {
+          "$ref": "#/components/schemas/Uuid"
+        },
+        "description": "The session id from POST /worker/v1/sessions; valid only with the credential that created it."
+      },
+      "TaskId": {
+        "name": "taskId",
+        "in": "path",
+        "required": true,
+        "schema": {
+          "$ref": "#/components/schemas/Uuid"
+        }
+      }
+    },
+    "schemas": {
+      "Uuid": {
+        "type": "string",
+        "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+      },
+      "Problem": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          },
+          "status": {
+            "type": "integer"
+          },
+          "code": {
+            "enum": [
+              "INVALID_REQUEST",
+              "UNAUTHORIZED",
+              "NOT_FOUND",
+              "SESSION_UNKNOWN",
+              "SESSION_REPLACED",
+              "WORKER_ID_IN_USE",
+              "HANDLERS_MISSING",
+              "OUTCOME_CONFLICT",
+              "TOO_LARGE",
+              "PROTOCOL_VERSION",
+              "RATE_LIMITED",
+              "UNAVAILABLE",
+              "INTERNAL"
+            ]
+          },
+          "detail": {
+            "type": "string"
+          },
+          "retryAfterMillis": {
+            "type": "integer",
+            "minimum": 0
+          }
+        },
+        "required": [
+          "type",
+          "title",
+          "status",
+          "code"
+        ],
+        "additionalProperties": false,
+        "description": "A protocol error. Task-level results are never problems."
+      },
+      "LogLine": {
+        "type": "object",
+        "properties": {
+          "level": {
+            "enum": [
+              "DEBUG",
+              "INFO",
+              "WARN",
+              "ERROR"
+            ]
+          },
+          "message": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "level",
+          "message"
+        ],
+        "additionalProperties": false
+      },
+      "RegisterRequest": {
+        "type": "object",
+        "properties": {
+          "protocol": {
+            "const": 1
+          },
+          "instance": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9._-]{1,100}$"
+          },
+          "incarnation": {
+            "$ref": "#/components/schemas/Uuid"
+          },
+          "kind": {
+            "type": "string",
+            "pattern": "^[a-z0-9-]{1,20}$"
+          },
+          "version": {
+            "type": "string",
+            "pattern": "^[\\x20-\\x7E]{1,40}$"
+          },
+          "handlers": {
+            "type": "array",
+            "maxItems": 1000,
+            "items": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 100
+            }
+          },
+          "concurrency": {
+            "type": "integer",
+            "minimum": 1
+          }
+        },
+        "required": [
+          "protocol",
+          "instance",
+          "incarnation",
+          "kind",
+          "handlers",
+          "concurrency"
+        ],
+        "additionalProperties": false
+      },
+      "Session": {
+        "type": "object",
+        "properties": {
+          "sessionId": {
+            "$ref": "#/components/schemas/Uuid"
+          },
+          "workerId": {
+            "type": "string"
+          },
+          "leaseMillis": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "heartbeatMillis": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "pollMillis": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "maxPollMillis": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "maxClaimBatch": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "maxOutputBytes": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "maxLogLinesPerCall": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "maxLogMessageChars": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "features": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        },
+        "required": [
+          "sessionId",
+          "workerId",
+          "leaseMillis",
+          "heartbeatMillis",
+          "pollMillis",
+          "maxPollMillis",
+          "maxClaimBatch",
+          "maxOutputBytes",
+          "maxLogLinesPerCall",
+          "maxLogMessageChars",
+          "features"
+        ],
+        "additionalProperties": true
+      },
+      "Empty": {
+        "type": "object",
+        "properties": {},
+        "required": [],
+        "additionalProperties": false
+      },
+      "ClaimRequest": {
+        "type": "object",
+        "properties": {
+          "max": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 1000
+          },
+          "reconcile": {
+            "type": "boolean"
+          },
+          "held": {
+            "type": "array",
+            "maxItems": 1000,
+            "items": {
+              "$ref": "#/components/schemas/Uuid"
+            }
+          }
+        },
+        "required": [
+          "max"
+        ],
+        "additionalProperties": false
+      },
+      "ClaimedTask": {
+        "type": "object",
+        "properties": {
+          "taskId": {
+            "$ref": "#/components/schemas/Uuid"
+          },
+          "runId": {
+            "$ref": "#/components/schemas/Uuid"
+          },
+          "taskKey": {
+            "type": "string"
+          },
+          "handler": {
+            "type": "string"
+          },
+          "attempt": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "maxAttempts": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "leaseToken": {
+            "$ref": "#/components/schemas/Uuid"
+          },
+          "leaseRemainingMillis": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "timeoutRemainingMillis": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Milliseconds left until the attempt's deadline, measured on the server just before the response."
+          },
+          "idempotencyKey": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "input": {},
+          "params": {
+            "type": "object"
+          },
+          "hasFanIn": {
+            "type": "boolean"
+          },
+          "traceParent": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "tenant": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "priority": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "queueWaitMillis": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "timeoutMillis": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "The task's full attempt timeout, for messages; the deadline is timeoutRemainingMillis."
+          }
+        },
+        "required": [
+          "taskId",
+          "runId",
+          "taskKey",
+          "handler",
+          "attempt",
+          "maxAttempts",
+          "leaseToken",
+          "leaseRemainingMillis",
+          "timeoutRemainingMillis",
+          "timeoutMillis",
+          "idempotencyKey",
+          "input",
+          "params",
+          "hasFanIn",
+          "traceParent",
+          "tenant",
+          "priority",
+          "queueWaitMillis"
+        ],
+        "additionalProperties": true
+      },
+      "ClaimResponse": {
+        "type": "object",
+        "properties": {
+          "tasks": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ClaimedTask"
+            }
+          },
+          "claimMillis": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "minimum": 0
+            }
+          },
+          "tailRows": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "fallback": {
+            "type": "boolean"
+          },
+          "capped": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "tasks",
+          "claimMillis",
+          "tailRows",
+          "fallback",
+          "capped"
+        ],
+        "additionalProperties": true
+      },
+      "HeartbeatRequest": {
+        "type": "object",
+        "properties": {
+          "leases": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "taskId": {
+                  "$ref": "#/components/schemas/Uuid"
+                },
+                "leaseToken": {
+                  "$ref": "#/components/schemas/Uuid"
+                }
+              },
+              "required": [
+                "taskId",
+                "leaseToken"
+              ],
+              "additionalProperties": false
+            }
+          }
+        },
+        "required": [
+          "leases"
+        ],
+        "additionalProperties": false
+      },
+      "HeartbeatResponse": {
+        "type": "object",
+        "properties": {
+          "leases": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "taskId": {
+                  "$ref": "#/components/schemas/Uuid"
+                },
+                "result": {
+                  "enum": [
+                    "renewed",
+                    "timeout",
+                    "cancelled",
+                    "lost"
+                  ]
+                },
+                "leaseRemainingMillis": {
+                  "type": "integer",
+                  "minimum": 0
+                }
+              },
+              "required": [
+                "taskId",
+                "result"
+              ],
+              "additionalProperties": true
+            }
+          },
+          "directives": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        },
+        "required": [
+          "leases",
+          "directives"
+        ],
+        "additionalProperties": true
+      },
+      "LeaseRequest": {
+        "type": "object",
+        "properties": {
+          "leaseToken": {
+            "$ref": "#/components/schemas/Uuid"
+          }
+        },
+        "required": [
+          "leaseToken"
+        ],
+        "additionalProperties": false
+      },
+      "FanInResponse": {
+        "type": "object",
+        "properties": {
+          "result": {
+            "enum": [
+              "ok",
+              "lease_lost",
+              "cancelled"
+            ]
+          },
+          "fanIn": {
+            "type": "object"
+          }
+        },
+        "required": [
+          "result"
+        ],
+        "additionalProperties": true
+      },
+      "LogsRequest": {
+        "type": "object",
+        "properties": {
+          "leaseToken": {
+            "$ref": "#/components/schemas/Uuid"
+          },
+          "attempt": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "lines": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/LogLine"
+            }
+          }
+        },
+        "required": [
+          "leaseToken",
+          "attempt",
+          "lines"
+        ],
+        "additionalProperties": false
+      },
+      "LogsResponse": {
+        "type": "object",
+        "properties": {
+          "result": {
+            "enum": [
+              "written",
+              "budget_exhausted",
+              "lease_lost",
+              "cancelled"
+            ]
+          },
+          "written": {
+            "type": "integer",
+            "minimum": 0
+          }
+        },
+        "required": [
+          "result"
+        ],
+        "additionalProperties": true
+      },
+      "CompleteRequest": {
+        "type": "object",
+        "properties": {
+          "leaseToken": {
+            "$ref": "#/components/schemas/Uuid"
+          },
+          "attempt": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "output": {},
+          "logs": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/LogLine"
+            }
+          }
+        },
+        "required": [
+          "leaseToken",
+          "attempt"
+        ],
+        "additionalProperties": false
+      },
+      "FailRequest": {
+        "type": "object",
+        "properties": {
+          "leaseToken": {
+            "$ref": "#/components/schemas/Uuid"
+          },
+          "attempt": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "kind": {
+            "enum": [
+              "handler_error",
+              "timeout"
+            ]
+          },
+          "error": {
+            "type": "string"
+          },
+          "logs": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/LogLine"
+            }
+          }
+        },
+        "required": [
+          "leaseToken",
+          "attempt",
+          "kind",
+          "error"
+        ],
+        "additionalProperties": false
+      },
+      "ReleaseRequest": {
+        "type": "object",
+        "properties": {
+          "leaseToken": {
+            "$ref": "#/components/schemas/Uuid"
+          },
+          "attempt": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "reason": {
+            "enum": [
+              "shutdown",
+              "stale_claim",
+              "fan_in_unavailable"
+            ]
+          }
+        },
+        "required": [
+          "leaseToken",
+          "attempt",
+          "reason"
+        ],
+        "additionalProperties": false
+      },
+      "TaskResult": {
+        "type": "object",
+        "properties": {
+          "result": {
+            "enum": [
+              "succeeded",
+              "retry_scheduled",
+              "dead",
+              "released",
+              "cancelled",
+              "lease_lost"
+            ]
+          },
+          "replayed": {
+            "type": "boolean"
+          },
+          "retryInMillis": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "attempt": {
+            "type": "integer"
+          },
+          "maxAttempts": {
+            "type": "integer"
+          },
+          "recordMillis": {
+            "type": "integer",
+            "minimum": 0
+          }
+        },
+        "required": [
+          "result"
+        ],
+        "additionalProperties": true
+      }
+    }
+  }
+}

@@ -9,5 +9,7 @@
 !api/build.gradle.kts
 !worker/build.gradle.kts
 !api/src/
+# The worker API runs the worker's claim and outcome code (ADR 0012).
+!worker/src/
 **/build/
 **/.gradle/

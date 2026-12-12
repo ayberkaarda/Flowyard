@@ -21,9 +21,24 @@ public class InstanceHeaderFilter extends OncePerRequestFilter {
     private final String instanceId;
     private final boolean authenticationEnforced;
 
+    /** Requests that never get the header: those of the worker API's port (ADR 0012); none by default. */
+    private final java.util.function.Predicate<HttpServletRequest> skip;
+
     public InstanceHeaderFilter(String instanceId, boolean authenticationEnforced) {
+        this(instanceId, authenticationEnforced, request -> false);
+    }
+
+    public InstanceHeaderFilter(String instanceId, boolean authenticationEnforced,
+            java.util.function.Predicate<HttpServletRequest> skip) {
         this.instanceId = instanceId;
         this.authenticationEnforced = authenticationEnforced;
+        this.skip = skip;
+    }
+
+    /** The worker port never shows the instance id, not even in anonymous mode. */
+    @Override
+    protected boolean shouldNotFilter(HttpServletRequest request) {
+        return skip.test(request);
     }
 
     @Override

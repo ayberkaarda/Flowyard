@@ -1,0 +1,11 @@
+{
+  "handler": "echo",
+  "description": "echo returns its input unchanged. Numbers are compared as doubles: the Java worker reads decimals as double.",
+  "cases": [
+    { "name": "object", "input": { "a": 1, "b": [true, null, "x"] }, "expect": { "output": { "a": 1, "b": [true, null, "x"] } } },
+    { "name": "string", "input": "hello", "expect": { "output": "hello" } },
+    { "name": "number", "input": 9007199254740993, "expect": { "output": 9007199254740993 } },
+    { "name": "null input stores no output", "input": null, "expect": { "output": null } },
+    { "name": "logs echo", "input": {}, "expect": { "output": {}, "logs": ["echo"] } }
+  ]
+}

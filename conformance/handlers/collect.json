@@ -1,0 +1,14 @@
+{
+  "handler": "collect",
+  "description": "collect returns the outputs of the fan-out children a join waited for, in index order; it fails on a truncated fan-in.",
+  "cases": [
+    { "name": "two fan-outs in order", "input": null,
+      "fanIn": { "b": { "count": 2, "truncated": false, "items": [ { "index": 0, "taskId": "t0", "output": { "v": 1 } }, { "index": 1, "taskId": "t1" } ] },
+                 "a": { "count": 1, "truncated": false, "items": [ { "index": 0, "taskId": "t2", "output": "x" } ] } },
+      "expect": { "output": { "b": { "count": 2, "outputs": [ { "v": 1 }, null ] }, "a": { "count": 1, "outputs": ["x"] } }, "orderedKeys": ["b", "a"] } },
+    { "name": "empty fan-in", "input": null, "fanIn": {}, "expect": { "output": {} } },
+    { "name": "truncated", "input": null,
+      "fanIn": { "resize": { "count": 600, "truncated": true, "items": [] } },
+      "expect": { "error": "collect: the outputs of fan-out 'resize' exceed the fan-in limit (max-fan-in-bytes) and were not handed over" } }
+  ]
+}

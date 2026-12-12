@@ -40,6 +40,7 @@ import org.springframework.dao.TransientDataAccessException;
  */
 public final class OutcomeRecorder {
 
+    // TaskRunner's logger on purpose: the outcome messages keep the logger name they had before the extraction.
     private static final Logger log = LoggerFactory.getLogger(TaskRunner.class);
 
     /**
@@ -57,6 +58,10 @@ public final class OutcomeRecorder {
 
         /** Runs the store call that records a successful attempt, whatever its result. */
         <T> T completion(Supplier<T> call);
+
+        /** The retry policy's answer to a failed attempt that reached the database (the worker API reports it). */
+        default void failureRecorded(ClaimedTask task, Outcome outcome) {
+        }
     }
 
     private final TaskStore store;
@@ -131,6 +136,7 @@ public final class OutcomeRecorder {
         String failed = kind == FailureKind.ATTEMPT_TIMEOUT ? WorkerTelemetry.TIMEOUT : WorkerTelemetry.FAILED;
         try {
             Outcome outcome = listener.db("complete", () -> store.fail(task, kind, error));
+            listener.failureRecorded(task, outcome);
             switch (outcome.result()) {
                 case RETRY_SCHEDULED -> log.info("Task {} ({}) attempt {}/{} failed ({}): {}; retry in {} ms",
                         task.id(), task.taskKey(), outcome.attempt(), outcome.maxAttempts(), kind, text,

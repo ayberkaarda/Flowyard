@@ -40,7 +40,13 @@ server:
 
 ## Metrics
 
-Names as Prometheus shows them. Worker meters carry a `worker_id` label. The API may run as several replicas
+Names as Prometheus shows them. Worker meters carry a `worker_id` label and a `worker_kind` label (`java`, or `go` for
+the Go worker of [polyglot-worker.md](polyglot-worker.md), which exports the Java worker's claim, completion,
+heartbeat, busy-slot, queue-wait and task-duration meters with the same names and bucket boundaries on its own
+management port, `9466`, at `/metrics`). With the worker API on, the API adds
+`flowyard_worker_api_requests_seconds{call, result}` (every worker API call; `result` is the task result or the HTTP
+status class) and `flowyard_worker_api_rejected_total{reason}` (`unauthorized`, `auth_throttled`, `rate_limited`,
+`too_large`, `invalid`, `log_budget`, `large_bodies`). The API may run as several replicas
 ([deployment.md](deployment.md#several-api-replicas)), each scraped on its own: per-replica counters (reaper,
 retries, events) are summed as before, the database gauges are exported by the control-plane leader only and are
 aggregated with `max by (state)`, so the seconds in which two replicas overlap during a failover cannot double a

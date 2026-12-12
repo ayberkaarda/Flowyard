@@ -1,6 +1,7 @@
 package dev.flowyard.worker;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import org.junit.jupiter.api.Test;
 
@@ -21,5 +22,13 @@ class WorkerIdentityTest {
     void identityIsStableForTheProcess() {
         WorkerIdentity identity = new WorkerIdentity(WorkerProperties.withId(null));
         assertThat(identity.id()).isEqualTo(identity.id()).endsWith("-" + ProcessHandle.current().pid());
+    }
+
+    @Test
+    void refusesIdsWithAColonWhichBelongToRemoteWorkers() {
+        assertThatThrownBy(() -> WorkerIdentity.resolve("pool:w1", "host", 42))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("must not contain ':'");
+        assertThatThrownBy(() -> WorkerIdentity.resolve(null, "a:b", 42))
+                .isInstanceOf(IllegalArgumentException.class);
     }
 }
