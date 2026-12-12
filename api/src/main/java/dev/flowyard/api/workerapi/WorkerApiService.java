@@ -651,35 +651,26 @@ public class WorkerApiService {
             return "written";
         }
         AtomicInteger count = logLines.computeIfAbsent(task.leaseToken(), t -> new AtomicInteger());
-        int charged = Math.min(lines.size(), Math.max(0, count.get() + lines.size() - FREE_LOG_LINES));
+        int budget = properties.maxLogLinesPerAttempt();
+        // The lines are reserved in the attempt's counter before the rate is asked, so of calls at the same time each
+        // sees the lines of the others and only one of them gets the free ones.
+        int before = count.getAndUpdate(n -> n + lines.size() <= budget ? n + lines.size() : budget + 1);
+        if (before > budget) {
+            return "budget_exhausted";
+        }
+        boolean fits = before + lines.size() <= budget;
+        List<LogLine> toWrite = fits ? lines
+                : List.of(new LogLine("WARN", "log budget of " + budget + " lines exhausted"));
+        int reserved = fits ? lines.size() : budget + 1 - before;
+        int charged = Math.min(toWrite.size(), Math.max(0, before + toWrite.size() - FREE_LOG_LINES));
         long wait = charged == 0 ? 0 : logRates.computeIfAbsent(session.credential(),
                 c -> new WorkerAuthFilter.TokenBucket(properties.maxLogLinesPerSecond(),
                         2.0 * properties.maxLogLinesPerSecond())).tryTake(charged);
         if (wait > 0) {
+            count.addAndGet(-reserved);
             metrics.rejected("log_rate");
             throw new Problem(HttpStatus.TOO_MANY_REQUESTS, WorkerProblems.RATE_LIMITED,
                     "over the credential's task log line rate", wait);
-        }
-        int budget = properties.maxLogLinesPerAttempt();
-        List<LogLine> toWrite;
-        String result;
-        while (true) {
-            int current = count.get();
-            if (current + lines.size() <= budget) {
-                if (count.compareAndSet(current, current + lines.size())) {
-                    toWrite = lines;
-                    result = "written";
-                    break;
-                }
-            } else if (current <= budget) {
-                if (count.compareAndSet(current, budget + 1)) {
-                    toWrite = List.of(new LogLine("WARN", "log budget of " + budget + " lines exhausted"));
-                    result = "budget_exhausted";
-                    break;
-                }
-            } else {
-                return "budget_exhausted";
-            }
         }
         int maxChars = properties.maxLogMessageChars();
         List<String> levels = toWrite.stream().map(LogLine::level).toList();
@@ -700,10 +691,10 @@ public class WorkerApiService {
                 .param("id", task.id()).param("token", task.leaseToken()).param("attempt", task.attempt())
                 .param("w", session.workerId()).update();
         if (written == 0) {
-            count.addAndGet(-toWrite.size());
+            count.addAndGet(-reserved);
             return LEASE_LOST;
         }
-        return result;
+        return fits ? "written" : "budget_exhausted";
     }
 
     /** The output as stored text; null for an absent or null output. */

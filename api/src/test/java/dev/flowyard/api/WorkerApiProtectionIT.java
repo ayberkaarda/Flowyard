@@ -144,6 +144,33 @@ class WorkerApiProtectionIT extends WorkerApiITBase {
         assertThat(limited.headers().firstValue("Retry-After")).isPresent();
     }
 
+    /** Calls at the same time share the attempt's 10 free lines; they do not get 10 each. */
+    @Test
+    void parallelLogCallsOfOneAttemptShareItsFreeLines() throws Exception {
+        WorkerClient client = registered("burst", 1);
+        List<String> ten = java.util.Collections.nCopies(10, "parallel");
+        long started = System.nanoTime();
+        int attempts = 5;
+        for (int i = 0; i < attempts; i++) {
+            JsonNode task = claimTaskOf(client, startOneTask("echo", "1", null));
+            List<CompletableFuture<Response>> calls = new ArrayList<>();
+            for (int c = 0; c < 8; c++) {
+                calls.add(CompletableFuture.supplyAsync(() -> client.logs(task, ten),
+                        runnable -> Thread.ofVirtual().start(runnable)));
+            }
+            for (CompletableFuture<Response> call : calls) {
+                assertThat(call.get().status()).isIn(200, 429);
+            }
+            assertThat(client.complete(task, "1").result()).isEqualTo("succeeded");
+        }
+        double seconds = (System.nanoTime() - started) / 1e9;
+        Integer written = jdbc.queryForObject("SELECT count(*) FROM task_log WHERE message = 'parallel'",
+                Integer.class);
+        // The free lines of every attempt, the credential's burst of 10 and its 5 lines per second.
+        assertThat(written).isGreaterThanOrEqualTo(attempts * 10)
+                .isLessThanOrEqualTo((int) (attempts * 10 + 10 + 5 * seconds));
+    }
+
     /** Every outcome carries a line at a rate of 5 lines per second: the line rate does not hold the tasks back. */
     @Test
     void theLinesOfShortTasksDoNotCountAgainstTheLineRate() {
