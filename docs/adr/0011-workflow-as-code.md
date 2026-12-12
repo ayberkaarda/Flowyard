@@ -106,7 +106,8 @@ What must be kept:
    definition with the dry run; the Workflows page shows, copies and downloads a stored version as JSON or YAML.
    No TypeScript view and no execution of user code in the browser.
 9. **The schema is not served by the API.** It is a committed file, shipped inside the SDK package, and associated
-   with files in editors by name pattern or a YAML modeline comment.
+   with files in editors by a root `$schema` member (JSON, accepted and dropped by the API), a YAML modeline comment
+   or a file-name pattern in editor settings.
 
 Terms: a **source** is a definition written as YAML, TypeScript or JSON. **Compiling** turns a source into a JSON
 value (the **compiled definition**). The **stored form** is what the API keeps after filling in defaults. Two JSON
@@ -185,7 +186,7 @@ YAML support shows the same values the compiler produces.
 | U+0085, U+2028 or U+2029 written raw anywhere | `YAML_LINE_BREAK` | Line breaks in YAML 1.1, ordinary characters in 1.2. Write them as the escapes `\u0085`, `\u2028` and `\u2029` inside a double-quoted string. |
 | A byte sequence that is not UTF-8, or a byte order mark other than a leading UTF-8 one | `INVALID_ENCODING` | YAML also allows UTF-16 and UTF-32; the profile does not. |
 | A lone surrogate from a `\uD800` escape | `INVALID_ENCODING` | Cannot be encoded as UTF-8, so cannot be sent. |
-| The escapes `\/` and backslash-tab in a double-quoted scalar | `YAML_ESCAPE` | Added in YAML 1.2 for JSON compatibility; YAML 1.1 does not define them, and a 1.1 reader refuses the file. Write `/` and `\t`. |
+| The escapes `\/` and backslash-tab in a double-quoted scalar | `YAML_ESCAPE` | Added or clarified in YAML 1.2 for JSON compatibility; not in the YAML 1.1 escape list (`\/`) or not portable between readers (backslash-tab). Conservative: test 6 records what SnakeYAML actually does with each. Write `/` and `\t`. |
 | Syntax errors of the parser (tabs as indentation, unclosed flow collections, bad indentation) | `YAML_SYNTAX` | Reported with the parser's message and position. |
 
 A plain scalar starting with `{` or `[` is a flow collection in YAML, so the idempotency key template
@@ -376,8 +377,10 @@ So the change is scoped by construction:
   - `MapperFeature.ALLOW_COERCION_OF_SCALARS` off;
   - coercion from `Integer`, `Float` and `Boolean` to `Textual` set to `Fail`, and from `String` and
     `EmptyString` to `Integer` set to `Fail` (these coercion configs belong to the copy, not to the shared mapper).
-- **The route.** `WorkflowController.register` declares `consumes = application/json` and takes the body as
-  `byte[]`, so any other media type is still refused by Spring with `415` before the body is read. The reader
+- **The route.** `WorkflowController.register` declares `consumes = {application/json, application/*+json}`
+  (the media types the Jackson converter accepts today, so a client sending `application/vnd.x+json` keeps working)
+  and takes the body as `byte[]`, so any other media type is still refused by Spring with `415` before the body is
+  read. The reader
   first reads a tree (duplicates are refused by the parser here), removes a root-level `$schema` member if it is a
   string (a non-string `$schema` is `$schema: value has the wrong JSON type`), then binds the tree with
   `treeToValue` on the same strict mapper. A failure is rethrown as `HttpMessageNotReadableException`, so the
@@ -403,7 +406,7 @@ What the definition reader refuses, all as `400` malformed body naming the path:
 Numbers inside `input` keep today's handling: integers bind exactly (`Integer`, `Long`, `BigInteger`), numbers
 with a fraction or exponent bind as `Double`, so `0.1000000000000000055` is stored as `0.1`, and a literal beyond
 the `double` range is stored as the *string* `"Infinity"` (Jackson writes non-finite doubles as strings by
-default). M1 does not change this: storing decimals exactly would make re-posting an old over-precise definition
+default), and an underflow such as `1.0e-400` is stored as `0.0`. M1 does not change this: storing decimals exactly would make re-posting an old over-precise definition
 create a new version, and it touches the stored form, which this module promises to leave alone. The compiler
 refuses literals beyond the `double` range (`NUMBER_OUT_OF_RANGE`, see [Limits](#limits)), so the SDK never sends
 a number the API would turn into text. Exact decimals in `input` are recorded as a follow-up.
@@ -441,7 +444,8 @@ The parameter is bound as a `String`, not a `boolean`: Spring's boolean binding 
 `?dryRun=` into the default (a real registration) and accept `yes`, `on` and `1`. The rule, so that a malformed
 dry run never writes: absent means a registration; exactly `true` means a dry run; exactly `false` means a
 registration; anything else, the empty value included (`?dryRun`, `?dryRun=`, `?dryRun=1`, `?dryRun=yes`,
-`?dryRun=TRUE`), is a `400` before the body is read. A repeated parameter is a `400` too.
+`?dryRun=TRUE`), is a `400`, and nothing is parsed or written. A repeated parameter is a `400` too (Spring joins
+repeated values with a comma, so `true,true` fails the exact match).
 
 What the dry run does not touch, stated because each is a question a reader will ask:
 
@@ -702,15 +706,20 @@ Behaviour only; the screens are designed separately as an artboard before they a
 - **`backend`** (unchanged command): gains `DefinitionSchemaTest` (golden schema), `DefinitionSchemaConformanceTest`
   and its IT (S1, S2, patterns), the pinning, strict-parsing, no-leak and dry-run tests, and the YAML 1.1
   cross-check of the YAML corpus and the emitted sample.
-- **`sdk`** (new, no Docker), on a Node matrix of `22.18.0` (the floor) and `24` (current LTS):
+- **`sdk`** (new, no Docker), on a Node matrix of `22.18.0` (the floor) and `24` (current LTS), in this order:
   `pnpm install --frozen-lockfile`, `lint`, `typecheck` (including the type tests), `test` (unit, conformance),
-  `build`, `check-examples`, `check-version`, the emitted-sample check (the committed sample equals what the
-  emitter produces), a check that `dependencies` is exactly `yaml`, that `private` is true and that the builder
-  entry's output imports nothing outside the package, and the clean-checkout compile of `examples/ts`.
+  `build`; then `pnpm install --frozen-lockfile` in `examples/` (which has its own small `pnpm-lock.yaml` and
+  `"type": "module"`), `tsc --noEmit` over `examples/ts` (Node strips types without checking them), the CLI
+  compile of `examples/ts/fanout-thumbnails.ts` from that clean checkout, `check-examples`, `check-version`, the
+  emitted-sample check (the committed sample equals what the emitter produces), a check that every `pattern` in
+  the committed schema compiles as an ECMAScript regular expression with the `u` flag (editors run them there), and
+  a check that `dependencies` is exactly `yaml`, that `private` is true and that the builder entry's output imports
+  nothing outside the package.
 - **`web`**: installs and builds `sdk/ts` first (the `link:` dependency), then as today; plus the entry-chunk check.
   `cache-dependency-path` lists `web/pnpm-lock.yaml` and `sdk/ts/pnpm-lock.yaml`; the same in `e2e`.
-- **`smoke`**: after `scripts/smoke.sh`, sets up Node and runs the SDK's contract tests against the stack it already
-  started (`FLOWYARD_URL`, `FLOWYARD_TOKEN` from the job's environment). No second stack.
+- **`smoke`**: after `scripts/smoke.sh`, sets up Node and pnpm, installs and builds `sdk/ts`, installs `examples/`
+  (the TypeScript twins are registered), and runs the SDK's contract tests against the stack it already started
+  (`FLOWYARD_URL`, `FLOWYARD_TOKEN` from the job's environment). No second stack.
 - **`e2e`**: a new Playwright spec, `workflow-as-code.spec.ts`.
 
 ## Documentation
@@ -740,7 +749,8 @@ Behaviour only; the screens are designed separately as an artboard before they a
   forwarded through a redirect, and never printed (errors name the URL, not the headers).
 - **Running TypeScript sources** executes the user's code with the user's rights. That is inherent to
   workflow-as-code; the docs say so, and nothing in the system other than the CLI on the user's machine runs it.
-- **The API changes make it stricter**, never looser, and add one read-only route variant behind the same token.
+- **The API changes make it stricter**, with one deliberate loosening (a root `$schema` string is accepted and
+  dropped, never stored), and add one read-only route variant behind the same token.
 
 ## Tests that must exist
 
@@ -784,9 +794,10 @@ API (`api`, Testcontainers as usual):
    not have); the test checks the recorded YAML 1.1 reading against SnakeYAML, so the table's claims about YAML 1.1
    are measured, not assumed. (Implementations differ from the 1.1 spec's regular expressions in places, such as
    `1.2.3`; the profile refuses what either the spec or a common implementation reads as non-string.) The same
-   test reads the YAML twins of the examples and 1,000 documents emitted by the SDK's emitter (a fixed-seed sample
+   test reads the YAML twins of the examples and about 100 documents emitted by the SDK's emitter (a fixed-seed sample
    of test 10's values, committed under `schema/conformance/yaml/emitted/` by an SDK script and checked current in
-   the `sdk` job) and requires each to equal its JSON under SnakeYAML.
+   the `sdk` job; the sample includes every hard-case string of test 10) and requires each to equal its JSON under
+   SnakeYAML. It also records SnakeYAML's reading of `\/` and backslash-tab in a double-quoted scalar.
 SDK (`sdk/ts`, vitest):
 
 8. **Profile conformance**: every case in `schema/conformance/yaml/` gives its expected JSON or its error code,
@@ -876,7 +887,7 @@ commit.
 | D3 | YAML 1.1 or 1.2? | Neither alone: the profile accepts only what both read the same, and refuses the rest with a fix. |
 | D4 | Ambiguous scalars: coerce, warn or refuse? | Refuse, with both readings and the fix in the message. |
 | D5 | Schema source of truth | The Java model and its constants; the schema is generated and committed, guarded by a golden test and an in-process differential test against the API's own reader and validator. |
-| D6 | Serve the schema from the API? | No: authentication and the `/workflows/{name}` namespace. Committed file, in the SDK package, editor association by file name or modeline. |
+| D6 | Serve the schema from the API? | No: authentication and the `/workflows/{name}` namespace. Committed file, in the SDK package; editor association by a root `$schema` member, a YAML modeline or a file-name pattern. |
 | D7 | Loose JSON parsing (duplicates, coercion, `scheduling` members) | Made strict to match the schema through a reader used only by `POST /workflows`, as a pinned and visible behaviour change. |
 | D8 | How does the SDK check server-only rules? | A dry run on `POST /workflows`, not a re-implementation of graph, handler or limit rules in TypeScript. |
 | D9 | SDK runtime dependencies | The builder none; the YAML entry and the CLI exactly one (`yaml`). No schema validator in the SDK: the dry run is the authority, editors use the schema. |
