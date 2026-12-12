@@ -84,9 +84,14 @@ curl -s -X POST -H "Authorization: Bearer $FLOWYARD_API_TOKEN" \
   workers before revoking when that matters.
 - **Limits:** `maxLeases` live leases per credential (set at creation, default 256); a session holds at most its
   `concurrency`; 200 requests per second per credential and replica; 1,000 task log lines per second per credential
-  and replica; 10,000 log lines per attempt; at most 4 requests with a body over 64 KiB read at once per replica
-  (`429` beyond); 512 connections on the worker port. A credential's claims are serialised (one lock per credential
-  in the database), so the caps hold across sessions and replicas. Failed authentications beyond 200 per second and replica are answered
+  and replica; 10,000 log lines per attempt; at most 4 requests with a body over 64 KiB, and separately at most 4
+  fan-in reads, at once per replica (`429` beyond). These two bounds are per replica, not per credential: one busy
+  credential can take every permit, and other credentials' large calls then get `429` and retry. 512 connections on
+  the worker port.
+- **Claims of one credential are serialised cluster-wide**, so the lease caps hold across sessions and replicas: one
+  at a time per replica (waiting in memory, holding no database connection), and one at a time across replicas (a
+  database try-lock; a claim that misses it gets an empty answer and its worker backs off). A fleet that needs many
+  claims in parallel, for example many workers on several replicas, should use several credentials. Failed authentications beyond 200 per second and replica are answered
   after a delay (never a valid token).
 - **Bootstrap:** `FLOWYARD_WORKER_API_BOOTSTRAP_TOKEN` (a full token) is inserted at startup when its name is free;
   it never replaces a stored digest or clears a revocation. The compose default (`compose`) is public knowledge:
