@@ -1,0 +1,30 @@
+# yaml-language-server: $schema=../../schema/workflow-definition.schema.json
+#
+# examples/fanout-thumbnails.json as YAML: one resize child per image, a join that collects their outputs, and a
+# final step after it.
+name: fanout-thumbnails
+tasks:
+  - key: list
+    handler: echo
+    input:
+      items:
+        - {name: harbour.png, millis: 900}
+        - {name: lighthouse.png, millis: 1400}
+        - {name: dunes.png, millis: 700}
+        - {name: ferry.png, millis: 1800}
+        - {name: market.png, millis: 1100}
+        - {name: station.png, millis: 1300}
+  - key: resize
+    handler: sleep
+    fanOut: {from: list, path: $.items, maxItems: 50}
+    input:
+      millis: ${item.millis}               # the whole string is a placeholder, so the child gets a number
+      file: thumbs/${index}-${item.name}   # inside a longer string the values are inserted as text
+    maxAttempts: 3
+  - key: collect
+    handler: collect
+    dependsOn: [resize]
+  - key: publish
+    handler: echo
+    dependsOn: [collect]
+    input: {message: thumbnails published}

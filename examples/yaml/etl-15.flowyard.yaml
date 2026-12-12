@@ -1,0 +1,70 @@
+# yaml-language-server: $schema=../../schema/workflow-definition.schema.json
+#
+# The 15-task nightly ETL of examples/etl-15.json, as YAML. Compile it with `flowyard compile` or register it with
+# `flowyard register`; the result is the same definition, so it registers as the same version.
+name: etl-nightly
+tasks:
+  # Three independent extracts start the run.
+  - key: extract-orders
+    handler: sleep
+    input: {millis: 500}
+    maxAttempts: 5
+  - key: extract-customers
+    handler: sleep
+    input: {millis: 400}
+  - key: extract-products
+    handler: sleep
+    input: {millis: 300}
+
+  - key: validate-orders
+    handler: echo
+    dependsOn: [extract-orders]
+    input: {message: orders schema ok}
+  - key: validate-customers
+    handler: echo
+    dependsOn: [extract-customers]
+    input: {message: customers schema ok}
+  - key: validate-products
+    handler: echo
+    dependsOn: [extract-products]
+    input: {message: products schema ok}
+
+  - key: clean-orders
+    handler: sleep
+    dependsOn: [validate-orders]
+    input: {millis: 250}
+  - key: dedupe-customers
+    handler: fail.randomly          # fails one attempt in five, so retries show up
+    dependsOn: [validate-customers]
+    input: {p: 0.2}
+    maxAttempts: 4
+  - key: join-orders-customers
+    handler: sleep
+    dependsOn: [clean-orders, dedupe-customers]
+    input: {millis: 500}
+  - key: enrich-products
+    handler: sleep
+    dependsOn: [validate-products, join-orders-customers]
+    input: {millis: 300}
+  - key: aggregate-daily
+    handler: sleep
+    dependsOn: [join-orders-customers, enrich-products]
+    input: {millis: 350}
+  - key: aggregate-by-region
+    handler: sleep
+    dependsOn: [join-orders-customers]
+    input: {millis: 350}
+  - key: load-warehouse
+    handler: fail.randomly
+    dependsOn: [aggregate-daily, aggregate-by-region]
+    input: {p: 0.1}
+    # Templates start with {, so they are quoted: unquoted, YAML would read a mapping.
+    idempotencyKey: "{workflow}:{runId}:{taskKey}"
+  - key: refresh-dashboard
+    handler: sleep
+    dependsOn: [load-warehouse]
+    input: {millis: 200}
+  - key: notify
+    handler: echo
+    dependsOn: [refresh-dashboard]
+    input: {message: nightly ETL finished}
