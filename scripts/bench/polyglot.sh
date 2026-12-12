@@ -126,7 +126,8 @@ mkdir -p "$(dirname "$OUT")"
   done
   echo
   echo "Sanity floor: $floor. Record the API's CPU share, worker API pool waits and database wait events beside this"
-  echo "report when a real threshold is to be set (ADR 0012, Deviations)."
+  echo "report when a real threshold is to be set (ADR 0012, Deviations). The Go workers share one credential, whose"
+  echo "claims the worker API serialises cluster-wide (one claim at a time per credential), so B1 includes that cost."
   echo
   echo "## B3: chain step time (ms), $CHAIN links, 1 worker of 8 slots"
   echo
