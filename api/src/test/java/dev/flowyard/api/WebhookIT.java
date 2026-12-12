@@ -134,6 +134,15 @@ class WebhookIT extends PostgresIT {
         assertThat(run.path("trigger").path("scheduledFor").isNull()).isTrue();
     }
 
+    /** ADR 0011, test 1a: strict definition parsing does not reach webhook payloads, which third parties send. */
+    @Test
+    void aPayloadWithADuplicateKeyIsStillAccepted() throws Exception {
+        HttpResponse<String> response = deliver(dbNow(), "{\"ref\": \"a\", \"ref\": \"b\"}", secret);
+        assertThat(response.statusCode()).isEqualTo(202);
+        JsonNode run = json(get("/runs/" + body(response).path("runId").asText()));
+        assertThat(run.path("params").path("ref").asText()).isEqualTo("b");
+    }
+
     @Test
     void everyAuthenticationFailureIsTheSame401AndWritesNothing() throws Exception {
         String body = "{}";
