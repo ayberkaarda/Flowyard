@@ -119,7 +119,9 @@ services:
 
   web:
     build:
-      context: ./web
+      # The repository root: the dashboard uses the SDK in sdk/ts (web/Dockerfile.dockerignore is the allowlist).
+      context: .
+      dockerfile: web/Dockerfile
     restart: unless-stopped
     ports:
       - "127.0.0.1:3000:80"
