@@ -32,7 +32,7 @@ import java.util.function.Supplier;
  * creation ({@code trace_parent}), so a trace reaches from the API request that created the run to every task it
  * caused. The claim and the completion statements are child spans of it. With tracing off every span is a no-op.
  */
-public final class WorkerTelemetry implements ClaimStrategy.Listener {
+public final class WorkerTelemetry implements ClaimStrategy.Listener, OutcomeRecorder.Listener {
 
     /** Values of the {@code outcome} tag of {@code flowyard.task.duration}. */
     public static final String SUCCEEDED = "succeeded";
@@ -142,7 +142,8 @@ public final class WorkerTelemetry implements ClaimStrategy.Listener {
     }
 
     /** Runs the store call that records a successful attempt and times it, whatever its result. */
-    <T> T completion(Supplier<T> call) {
+    @Override
+    public <T> T completion(Supplier<T> call) {
         return completionDuration.record(call);
     }
 
@@ -208,7 +209,8 @@ public final class WorkerTelemetry implements ClaimStrategy.Listener {
      * Runs a database call of the current attempt as a child span named {@code operation} (for example
      * {@code complete}); without a current attempt the span has no parent.
      */
-    <T> T db(String operation, Supplier<T> call) {
+    @Override
+    public <T> T db(String operation, Supplier<T> call) {
         Span span = dbSpan(operation, Context.current()).startSpan();
         try (Scope ignored = span.makeCurrent()) {
             return call.get();
