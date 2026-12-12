@@ -110,7 +110,7 @@ jobs:
       - run: go test -race -count=1 ./...
       - name: govulncheck
         run: go run golang.org/x/vuln/cmd/govulncheck@latest ./...
-      # A2: the module graph is the main module only (no third-party module); a new dependency needs a review.
+      # Gate A7: the module graph is the main module only (no third-party module); a new dependency needs a review.
       - name: Module graph allowlist
         run: test "$(go list -m all)" = "flowyard/worker-go"
       - name: Build the static binary
