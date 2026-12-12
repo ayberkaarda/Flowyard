@@ -75,7 +75,7 @@ JSON read alike, and refuses the others with a message naming both readings:
 | anything else not listed below | a string |
 | `yes`, `no`, `on`, `off`, `y`, `n`, `True`, `FALSE`, `Null`, `~` | refused: quote it (`"on"`) or write `true`, `false`, `null` |
 | `0x1F`, `0o17`, `0b101`, `017`, `+5`, `1_000`, `1:30` | refused: quote it or write a plain decimal |
-| `1e5`, `1.0e5`, `.5`, `5.`, `1.2.3`, `.inf`, `.nan` | refused: quote it or write `100000`, `1.0e+5`, `0.5` |
+| `1e5`, `1.0e5`, `e5`, `.5`, `5.`, `1.2.3`, `.inf`, `.nan`, `0:11`, `0_9` | refused: quote it or write `100000`, `1.0e+5`, `0.5` |
 | `2026-12-12`, `2026-12-12T10:00:00Z`, `<<`, `=` | refused: quote it |
 | `key:` with nothing after it | refused: write `null` or `""` |
 
