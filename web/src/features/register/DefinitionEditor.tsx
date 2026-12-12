@@ -1,4 +1,4 @@
-import { useImperativeHandle, useMemo, useRef, type ClipboardEvent, type Ref } from 'react';
+import { useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, type ClipboardEvent, type Ref } from 'react';
 import type { DefinitionFormat } from '../definition/format';
 import { FORMAT_LABEL } from '../definition/format';
 import { offsetOf, type LineMark } from './marks';
@@ -34,9 +34,29 @@ export function DefinitionEditor({
 }) {
   const area = useRef<HTMLTextAreaElement>(null);
   const under = useRef<HTMLDivElement>(null);
+  // Escape lets the next Tab leave the editor instead of indenting.
+  const escaped = useRef(false);
+  // Height of a horizontal scrollbar, added below the last line so the scrollbar never covers it.
+  const [bar, setBar] = useState(0);
   const lines = useMemo(() => value.split('\n'), [value]);
   const bad = useMemo(() => new Set(marks.map((m) => m.line)), [marks]);
   const rows = Math.max(MIN_LINES, lines.length);
+
+  // Measured when the text changes and when the editor is resized (a narrower editor may need the scrollbar).
+  useLayoutEffect(() => {
+    const el = area.current;
+    if (!el) return undefined;
+    const measure = () => {
+      setBar(Math.max(0, el.offsetHeight - el.clientHeight));
+    };
+    measure();
+    if (typeof ResizeObserver === 'undefined') return undefined;
+    const observer = new ResizeObserver(measure);
+    observer.observe(el);
+    return () => {
+      observer.disconnect();
+    };
+  }, [value]);
 
   useImperativeHandle(
     handle,
@@ -100,7 +120,7 @@ export function DefinitionEditor({
           aria-label={`Definition ${FORMAT_LABEL[format]}`}
           placeholder={format === 'json' ? 'Paste a definition as JSON, or switch to YAML.' : 'Paste a definition as YAML, or switch to JSON.'}
           rows={rows}
-          style={{ height: rows * LINE }}
+          style={{ height: rows * LINE + bar }}
           onChange={(e) => {
             onChange(e.target.value);
           }}
@@ -108,11 +128,20 @@ export function DefinitionEditor({
             onPaste?.(e.clipboardData.getData('text/plain'));
           }}
           onScroll={(e) => {
-            if (under.current) under.current.style.transform = `translateX(${String(-e.currentTarget.scrollLeft)}px)`;
+            const el = e.currentTarget;
+            // The textarea is as tall as its text: it scrolls sideways only, so the gutter and marks stay in line.
+            if (el.scrollTop !== 0) el.scrollTop = 0;
+            if (under.current) under.current.style.transform = `translateX(${String(-el.scrollLeft)}px)`;
           }}
           onKeyDown={(e) => {
-            // Tab indents instead of leaving the editor; Esc then Tab still moves focus on.
-            if (e.key === 'Tab' && !e.shiftKey && !readOnly) {
+            if (e.key === 'Escape') {
+              escaped.current = true;
+              return;
+            }
+            const leave = escaped.current;
+            escaped.current = false;
+            // Tab indents instead of leaving the editor; Escape then Tab moves focus on, Shift+Tab always moves back.
+            if (e.key === 'Tab' && !e.shiftKey && !readOnly && !leave) {
               e.preventDefault();
               const el = e.currentTarget;
               const { selectionStart, selectionEnd } = el;
