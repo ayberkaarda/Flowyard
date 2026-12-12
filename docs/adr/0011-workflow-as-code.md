@@ -1,7 +1,7 @@
 # ADR 0011: Workflow-as-code (a YAML profile, a JSON Schema and a TypeScript SDK)
 
-Status: Accepted (revised after one review; see [Review findings](#review-findings)). Implemented except the
-dashboard behaviour, which follows its design; see [Deviations](#deviations).
+Status: Accepted (revised after one review; see [Review findings](#review-findings)). Implemented, the dashboard
+after its design artboard; see [Deviations](#deviations).
 
 ## Context
 
@@ -1053,3 +1053,9 @@ Where the implementation differs from the text above, and why.
 | 25 | Strict parsing | Content after the definition (`{...} garbage`, `{...}{...}`) is refused (`FAIL_ON_TRAILING_TOKENS`), and a declared charset other than UTF-8 is decoded before reading. | The first was accepted before as well; the SDK's reader refuses it. The second keeps what the JSON converter did before the body became `byte[]`. |
 | 26 | Dry run | `definition` goes through `CAST(... AS jsonb)::text` in the read-only transaction. | Exactly the stored form: jsonb normalises numbers (`1.0E20`), which the Jackson-written text did not. |
 | 27 | Test 5 | The in-process S2 check accepts only the six whole-document codes; `UNKNOWN_HANDLER` and `LIMIT_EXCEEDED` count as server-only only in the dry-run cases over HTTP. | With the wider set a new local rule reported under one of them would pass unnoticed. |
+| 28 | Web | Switching between JSON and YAML with text in the editor converts it exactly (the SDK's reader or compiler, then its emitter or the exact JSON writer) when the text compiles, and otherwise keeps the text and the format and shows the compile errors; the Check result shows the stored form in the editor's format. | Decided with the design, beyond "a switch sets the format": a switch that only relabelled the text would compile it as the wrong language. |
+| 29 | Web | The Register page starts empty, with Load sample filling the hello-flow sample in the selected format; Tidy JSON is gone (the format switch rewrites valid text). | The design's empty state and the paste offer need an empty editor. |
+| 30 | Web | Refusals show the compiler's own codes, messages and positions, not the artboard's sample wording: an anchor and its alias are two problems with a line each, a duplicate key names only its second occurrence, and an unquoted `{runId}:{taskKey}` is the parser's `YAML_SYNTAX` at the point it fails. The "reads two ways" table shows a value for the boolean and null spellings and the reading's words ("an octal integer") for the others. Line buttons of API violations name the line only; compile errors add the column. | One wording for the CLI and the dashboard; a looked-up path has no column of its own. |
+| 31 | Web | On narrow screens Load sample stays, as a full-width row under Check and Register; the shell's header is the existing one, not the artboard's. | The artboard's narrow Register card has no way to fill the sample; the header belongs to every page, not to M1. |
+| 32 | Gate A10 | `pnpm check-entry` builds once more with `--manifest` into `node_modules/.tmp`, follows the entry's static imports and fails when one of those chunks holds the yaml library or when no lazy chunk does. The shipped build has no manifest. | The manifest would otherwise be served by nginx; the check proves both sides. The lazy chunk was 105.5 KiB (33.9 KiB gzip) at the time of writing. |
+| 33 | Test 20 | The spec registers the fanout-thumbnails twins under a fresh name (`wac-thumbs-<time>`), so the first registration creates the workflow on any stack; it then checks the JSON twin (`unchanged`), downloads the YAML and registers it (`unchanged`, same version). | Other specs and earlier runs on the same stack may already hold `fanout-thumbnails`. |
