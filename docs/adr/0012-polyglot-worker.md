@@ -322,11 +322,12 @@ a worker that kept heartbeating past it would hold the task forever.
 
 `POST /tasks/{taskId}/fan-in` with `{"leaseToken": "..."}`: for a task claimed with `hasFanIn: true`,
 `{"result": "ok", "fanIn": {...}}` is the object `TaskStore.loadFanIn` builds for the Java worker, serialised (sizes
-summed in the database first, a truncated fan-in without outputs; floats as `double`, as on the Java path);
+summed in the database first, a truncated fan-in without outputs; floats as `double`, as on the Java path). The task
+must be `RUNNING` (the binding read also returns `SUCCEEDED` rows for `complete` replays; fan-in refuses them):
 `lease_lost` or `cancelled` otherwise. A `POST` so the token stays out of the URL. The response is bounded by the
 join's `maxBytes` (at most `flowyard.limits.max-fan-in-bytes`, 1 MiB by default). Because a fan-in read can cost that
-much database work, one read per lease may be in flight on a replica and a lease token may read its fan-in at most 3
-times per replica (`429` beyond).
+much database work, one read per lease may be in flight on a replica (`429` for a second one); the per-credential
+request rate bounds the rest.
 
 ### Logs
 
@@ -338,11 +339,15 @@ times per replica (`429` beyond).
   t.worker_id = :workerId`, over an `unnest` of the lines in order, so a batch is written entirely or not at all,
   and nothing can be appended to a task once it is finished (the token outlives a success). The success line
   "attempt N succeeded" is written by the API itself after the completion commits.
-- **Budgeted**: at most `max-log-lines-per-attempt` (10,000) lines per attempt. The insert counts the attempt's lines
-  through `ix_task_log_task (task_instance_id, id)` (at most the budget's worth of index entries) and writes only while
-  the batch fits; the first refused batch is replaced by one line "log budget of 10000 lines exhausted", and the
-  answer is `budget_exhausted`. On top, a per-credential line rate (`max-log-lines-per-second`, 1,000, per replica)
-  answers `429`.
+- **Budgeted**: at most `max-log-lines-per-attempt` (10,000) lines per attempt, counted **in memory per lease token on
+  the replica** (a bounded map, entries dropped when the lease ends or after the lease's timeout, least recently used
+  evicted beyond 100,000 entries). The count is taken and raised atomically before the insert, so concurrent batches
+  cannot both pass. It is approximate by design: a worker that spreads its calls over N replicas can write up to N
+  times the budget, which still bounds it. No database count (the task log's index is on `(task_instance_id, id)`
+  without `attempt`, so counting one attempt would read every line of the task, quadratically near the budget). The
+  first refused batch is replaced by one line "log budget of 10000 lines exhausted", and the answer is
+  `budget_exhausted`. On top, a per-credential line rate (`max-log-lines-per-second`, 1,000, per replica) answers
+  `429`.
 - Answer: `{"result": "written", "written": n}`, `budget_exhausted`, or `lease_lost` with nothing written.
 - Lines can also ride on `complete` and `fail` (`logs` member), written before the outcome, with the same fence and
   budget.
@@ -832,15 +837,28 @@ numbers as doubles, errors after the type prefix is removed.
 ### Scenarios
 
 A Gradle module `conformance` (tests only) starts PostgreSQL (Testcontainers) and the API in-process with the worker
-API on, `FLOWYARD_HANDLERS_KNOWN` set to the four handlers, and **short timings**: lease 3 s, heartbeat 1 s, reaper
-interval 500 ms, sweep 500 ms. Workers run as subprocesses: the Go binary built by the `worker-go` job, and the Java
-worker's boot jar (`:worker:bootJar`, as the API's container tests already use it) with the same lease settings, so
-both can receive `SIGTERM`, `SIGKILL`, `SIGSTOP` and `SIGCONT`. Protocol-level faults a well-behaved worker never
-produces (a duplicate completion, a stale token, a worker that never reports) use the raw client; a lost claim reply
-uses a small in-process TCP proxy that drops a response after forwarding its request.
+API on and `FLOWYARD_HANDLERS_KNOWN` set to the four handlers. Workers run as subprocesses: the Go binary built by
+the `worker-go` job, and the Java worker's boot jar (`:worker:bootJar`, as the API's container tests already use it)
+with the same lease settings as the API's worker API, so both can receive `SIGTERM`, `SIGKILL`, `SIGSTOP` and
+`SIGCONT`. Protocol-level faults a well-behaved worker never produces (a duplicate completion, a stale token, a
+worker that never reports) use the raw client; a lost claim reply uses a small in-process TCP proxy that drops a
+response after forwarding its request.
 
-Fleets: **Go only and mixed (one Java, one Go) on every pull request**; Java only in a nightly run (the Java worker's
-own integration tests already pin it).
+Two scenario groups, each with its own API context and fleet, so that a shared CI runner's stalls cannot make a
+healthy worker give up a lease where the scenario does not test that:
+
+| Group | Scenarios | Lease / heartbeat / reaper and sweep interval |
+|---|---|---|
+| Fault | C2, C3, C9, C10, C12 | 3 s / 1 s / 500 ms (short, so faults resolve in seconds; their attempt counts are asserted as the fault dictates) |
+| Normal | C1, C4, C6, C7, C8 | 10 s / 2 s / 1 s (a stall under 8 s cannot cost a lease) |
+
+Fleets, started once per group and awaited until every worker's session is registered (Go) or its first claim has
+run (Java) before the first scenario starts:
+
+- **Go only**: 2 Go workers of 4 slots (C2 and C3 need a survivor);
+- **mixed**: 1 Java worker and 1 Go worker of 4 slots each;
+- both on every pull request; **Java only** (2 Java workers of 4 slots) in a nightly run (the Java worker's own
+  integration tests already pin it).
 
 Each scenario declares its **expected end state** (task states, attempt counts or ranges, outputs, dead letters,
 log line texts without worker ids, the relevant history transitions), and every fleet's run is checked against it,
@@ -969,9 +987,10 @@ API (`api`, Testcontainers):
     the release after the third is a counted failure; a counted attempt resets the count; reasons validated.
 11. **Logs**: fenced by token, attempt, worker id and `RUNNING` (nothing appended after a success); all-or-nothing
     batch; per-call line and character limits; levels; the per-attempt budget ends with one budget line and
-    `budget_exhausted`; the per-credential line rate.
+    `budget_exhausted`, also with concurrent batches (the in-memory count is taken atomically); the per-credential
+    line rate.
 12. **Fan-in**: equals the serialisation of `TaskStore.loadFanIn` for a full and a truncated fan-in; fenced; the
-    in-flight and per-token read limits.
+    in-flight read limit; refused for a `SUCCEEDED` task.
 13. **Limits**: `429` with `Retry-After` per credential; `413` before parsing; duplicate and unknown members `400`;
     with the worker API's pool saturated by long transactions, a worker call fails with `503` within about 2 s and
     operator `GET /runs` and the leader's reaper pass still complete within their usual time.
@@ -1178,7 +1197,6 @@ One independent review of the first version (keep the direction, revise with cha
 - The cost of the binding read and the batched start-line insert on the chain step time (B3).
 - The plan of the lease-count statement (the `RUNNING` partial index filtered by `worker_id`) with thousands of
   running tasks.
-- The plan of the log budget count on `ix_task_log_task` for an attempt near its budget.
 - `govulncheck`'s network access on the CI runner (vulnerability database download).
 - The second Hikari pool's interaction with `IsolationGuard` and with ADR 0009's history session settings.
 
