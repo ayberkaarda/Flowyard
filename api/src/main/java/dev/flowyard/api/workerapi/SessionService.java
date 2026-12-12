@@ -177,7 +177,8 @@ public class SessionService {
 
     /**
      * Waits for a claim of this worker id that is under way: a session is never replaced or ended in the middle of its
-     * claim, so the claims of other workers may count on its concurrency ({@link WorkerApiService#claim}).
+     * claim, so the claims of other workers may count on its concurrency ({@link WorkerApiService#claim}). Unlike a
+     * claim this waits in the database, holding a connection, for at most the one claim transaction in front of it.
      */
     private void lockWorker(String workerId) {
         jdbc.sql("SELECT pg_advisory_xact_lock(" + WorkerApiService.WORKER_LOCK_CLASS + ", hashtext(:w))")

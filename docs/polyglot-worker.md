@@ -83,15 +83,19 @@ curl -s -X POST -H "Authorization: Bearer $FLOWYARD_API_TOKEN" \
   (a handler may still be running): their leases expire and the reaper reclaims them, spending the attempt. Drain the
   workers before revoking when that matters.
 - **Limits that follow the work:** a credential holds at most `maxLeases` live leases (set at creation, default 256)
-  and a session at most its `concurrency`. Calls that claim tasks or record an outcome are bounded by that and have no
-  rate limit. Every other call (empty claims, heartbeats, log and fan-in calls, repeats, refused outcomes) counts
-  against a rate per credential and replica: 200 per second plus one per lease of `maxLeases`, burst twice that, then
-  `429`.
+  and a session at most its `concurrency`. Calls that claim tasks or record an outcome have no rate limit. Every other
+  call (empty claims, claims with `reconcile`, heartbeats, log and fan-in calls, releases, repeats, refused outcomes)
+  counts against a rate per credential and replica: 200 per second plus one per lease of `maxLeases`, burst twice that,
+  then `429`. A very large `maxLeases` therefore also lifts the rate.
+- **What no limit prevents:** a credential may claim and fail (or complete with a useless output) as fast as the
+  database allows, which can send a whole queue to the dead-letter queue. Treat a worker credential as able to spoil
+  every queued task; revoke it and requeue the dead letters if it leaks.
 - **Task logs:** 10,000 lines per attempt, and 1,000 lines per second per credential and replica (burst twice that),
   which the first 10 lines of each attempt do not count against.
   Lines are best effort: their commit does not wait for PostgreSQL's WAL flush, so a crash of the database server can
   lose the last lines (under a second of them). Claims, outcomes and releases always wait for it, and a durable outcome
-  makes the lines written before it durable too.
+  makes the lines written before it durable too. The line "attempt N succeeded" is written after the outcome, so a
+  crash can lose that line while the success itself is kept.
 - **Per replica, shared by all credentials:** at most 4 requests with a body over 64 KiB, and separately at most 4
   fan-in reads, at once (`429` beyond; one busy credential can take every permit, others then retry); 512 connections
   on the worker port; failed authentications beyond 200 per second are answered after a delay (never a valid token).

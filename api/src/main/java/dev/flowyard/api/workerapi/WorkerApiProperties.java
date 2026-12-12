@@ -27,8 +27,8 @@ import org.springframework.boot.context.properties.bind.DefaultValue;
  * @param maxLogLinesPerSecond      task log lines per credential and second, per replica, beyond the first 10 of
  *                                  each attempt
  * @param requestsPerSecond         calls per credential and second, per replica, on top of one per lease the
- *                                  credential may hold (burst 2x); calls that claimed tasks or recorded an outcome
- *                                  do not count
+ *                                  credential may hold (burst 2x); calls that recorded an outcome, or claimed
+ *                                  tasks without reconciling, do not count
  * @param maxAuthFailuresPerSecond  failed authentications per second and replica before they are delayed
  * @param maxAuthDelayed            failed authentications delayed at once before they are refused with 429
  * @param maxLargeBodies            requests with a body over 64 KiB read at once on this replica, and fan-in reads

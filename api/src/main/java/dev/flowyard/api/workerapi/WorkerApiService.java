@@ -100,7 +100,8 @@ public class WorkerApiService {
     /**
      * Joined into an insert of task log lines: its commit does not wait for the WAL flush. Every other commit still
      * does, and a flush covers all WAL before it, so lines written before an outcome are durable when the outcome is;
-     * only the newest lines (under a second) can be lost, and only when the database server itself crashes. Without
+     * only the newest lines (under a second) can be lost, and only when the database server itself crashes; the line
+     * "attempt N succeeded" follows its outcome, so it can be lost although the success is kept. Without
      * it a short task holds connections of this small pool for three flushes instead of one, and the disk's flush
      * time decides a fleet's throughput (ADR 0012, deviation 24).
      */
@@ -134,7 +135,7 @@ public class WorkerApiService {
     private final Map<String, ReentrantLock> credentialLocks = new ConcurrentHashMap<>();
     /** Until when ({@link System#nanoTime}) a credential's claims go straight to the serialised path. */
     private final Map<String, Long> serialised = new ConcurrentHashMap<>();
-    /** Claim transactions at once on this replica: half the pool, so heartbeats and outcomes keep the other half. */
+    /** Claim transactions at once on this replica: half the pool, so they cannot take all of it. */
     private final Semaphore claimSlots;
     private final Map<String, WorkerAuthFilter.TokenBucket> logRates = new ConcurrentHashMap<>();
 
@@ -161,8 +162,9 @@ public class WorkerApiService {
      * keeps its leases within the session's concurrency. While the concurrencies of the credential's live sessions add
      * up to no more than {@code maxLeases}, the credential's cap follows from that, and its sessions claim in parallel
      * (a shared lock of the credential). Beyond that sum the credential's claims are serialised (the exclusive lock)
-     * and its leases counted. Every wait happens in this JVM and holds no connection of the worker API's pool, and at
-     * most half of that pool runs claims, so heartbeats and outcomes always find connections.
+     * and its leases counted. A claim waits for its turn in this JVM and holds no connection of the worker API's pool
+     * meanwhile, and at most half of that pool runs claim transactions. The other half is not reserved for anyone:
+     * heartbeats and outcomes share it with logs, registrations and the statements around a claim.
      */
     public ClaimResult claim(Session session, int maxLeases, int max, boolean reconcile, List<UUID> held) {
         if (reconcile) {

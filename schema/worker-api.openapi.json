@@ -1251,7 +1251,8 @@
             "maximum": 1000
           },
           "reconcile": {
-            "type": "boolean"
+            "type": "boolean",
+            "description": "First hand back every task of this worker that is not in held: for the first claim of a session and after a claim whose reply was lost. Such a claim always counts against the request rate."
           },
           "held": {
             "type": "array",

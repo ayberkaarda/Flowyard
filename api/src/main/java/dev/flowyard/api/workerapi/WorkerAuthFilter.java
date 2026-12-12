@@ -25,11 +25,12 @@ import org.springframework.web.filter.OncePerRequestFilter;
  * {@code flowyard.security.allow-anonymous} says: the check is a lookup in the {@link CredentialSnapshot}. A valid
  * credential is then held to its request rate per replica: {@code requests-per-second} plus one per lease it may hold
  * ({@code maxLeases}), burst 2x. The rate is for calls that get nothing done: a call that handed out tasks or recorded
- * an outcome gives its token back ({@link #productive}), since such calls are bounded by the tasks there are and by the
- * leases the credential may hold, and a fleet of short tasks must not be slowed by the number of its calls. Failed checks are counted per
- * replica: beyond {@code max-auth-failures-per-second} their {@code 401} is delayed by up to one second, and beyond
- * {@code max-auth-delayed} delayed answers at once they are refused with {@code 429}. A valid token is never delayed
- * or refused by that throttle.
+ * an outcome gives its token back ({@link #productive}): it took a task from the queue or ended an attempt, and a
+ * fleet of short tasks must not be slowed by the number of its calls. A claim that reconciles always counts, since it
+ * can hand back and claim the same tasks without end. Failed checks are counted per replica: beyond {@code
+ * max-auth-failures-per-second} their {@code 401} is delayed by up to one second, and beyond {@code max-auth-delayed}
+ * delayed answers at once they are refused with {@code 429}. A valid token is never delayed or refused by that
+ * throttle.
  */
 public class WorkerAuthFilter extends OncePerRequestFilter {
 
