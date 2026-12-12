@@ -66,6 +66,14 @@ export function connection(env: NodeJS.ProcessEnv, tokenFile: string | undefined
       }
     }
   }
+  if (token !== undefined) {
+    token = token.replace(/^\uFEFF/, '');
+    // A token that cannot be a header value would make fetch fail with a message quoting the header, token included.
+    if (!/^[\x21-\x7E]+$/.test(token)) {
+      throw new ConnectionError('the token holds whitespace, control or non-ASCII characters; check FLOWYARD_TOKEN '
+        + 'or the token file', 2);
+    }
+  }
   if (token !== undefined && url.protocol === 'http:' && !isLoopback(url) && env.FLOWYARD_ALLOW_HTTP !== '1') {
     throw new ConnectionError(`refusing to send the token over plain http to ${url.host}; use https, or set `
       + 'FLOWYARD_ALLOW_HTTP=1 if the network is trusted', 3);
@@ -89,14 +97,16 @@ export async function request(conn: Connection, method: 'GET' | 'POST', path: st
   if (body !== undefined) {
     headers['Content-Type'] = 'application/json';
   }
-  const target = new URL(path, conn.url);
+  // Joined to the base path, so FLOWYARD_URL may point below the host root (https://host/flowyard).
+  const base = conn.url.pathname.replace(/\/+$/, '');
+  const target = new URL(`${base}${path}`, conn.url);
   let response: Response;
   try {
     response = await fetch(target, { method, headers, redirect: 'error', ...(body === undefined ? {} : { body }) });
   } catch (e) {
-    const cause = e instanceof Error && e.cause instanceof Error ? e.cause.message : e instanceof Error ? e.message
-      : String(e);
-    throw new ConnectionError(`cannot reach ${target.origin}: ${cause}`, 3);
+    // Never the error's message: fetch quotes header values in some of them. Only a system error code is shown.
+    const cause = e instanceof Error ? (e.cause as { code?: unknown } | undefined)?.code : undefined;
+    throw new ConnectionError(`cannot reach ${target.origin}${typeof cause === 'string' ? ` (${cause})` : ''}`, 3);
   }
   return { status: response.status, body: await response.text() };
 }

@@ -45,7 +45,7 @@ function parse(argv: readonly string[]): Args {
   const positional: string[] = [];
   for (let i = 0; i < rest.length; i++) {
     const a = rest[i] ?? '';
-    if (a === '--token') {
+    if (/^--token(?:=|$)/.test(a)) {
       throw new UsageError('there is no --token option, so the token never appears in a process list or shell '
         + 'history; set FLOWYARD_TOKEN or use --token-file');
     }
@@ -75,6 +75,15 @@ function parse(argv: readonly string[]): Args {
 function str(args: Args, name: string): string | undefined {
   const v = args.options.get(name);
   return typeof v === 'string' ? v : undefined;
+}
+
+/** A response body as JSON, or undefined when it is not JSON (a proxy's page). */
+function responseJson(body: string): JsonValue | undefined {
+  try {
+    return readJson(body).value;
+  } catch {
+    return undefined;
+  }
 }
 
 /** A string member of an API response, or the fallback. */
@@ -240,7 +249,11 @@ class Cli {
       this.io.err(`flowyard: ${failure.message}\n`);
       return failure.code;
     }
-    const body = readJson(reply.body).value;
+    const body = responseJson(reply.body);
+    if (body === undefined) {
+      this.io.err(`flowyard: the server answered ${String(reply.status)} without a JSON body; is FLOWYARD_URL the API?\n`);
+      return 3;
+    }
     const fields = isObject(body) ? body : new Map<string, JsonValue>();
     const version = fields.get('version');
     const name = textOf(fields.get('name'), '');
@@ -281,7 +294,11 @@ class Cli {
       this.io.err(`flowyard: ${failure.message}\n`);
       return failure.code;
     }
-    const body = readJson(reply.body).value;
+    const body = responseJson(reply.body);
+    if (body === undefined) {
+      this.io.err('flowyard: the server answered without a JSON body; is FLOWYARD_URL the API?\n');
+      return 3;
+    }
     const stored = isObject(body) ? (version === undefined ? body.get('latest') : body) : undefined;
     const definition = isObject(stored) ? stored.get('definition') : undefined;
     const storedVersion = isObject(stored) ? stored.get('version') : undefined;

@@ -146,6 +146,44 @@ describe('CLI (test 17)', () => {
   });
 });
 
+describe('CLI, review findings', () => {
+  it('never prints a token that is not a valid header value (finding 3)', async () => {
+    const file = join(dir, 'two-line-token');
+    writeFileSync(file, 'SECRET456\nline2\n');
+    const fromFile = await cli(['register', yaml, '--token-file', file]);
+    expect(fromFile.code).toBe(2);
+    expect(fromFile.out + fromFile.err).not.toContain('SECRET456');
+    const fromEnv = await cli(['register', yaml], { FLOWYARD_TOKEN: 'SECRET789\r\rx' });
+    expect(fromEnv.code).toBe(2);
+    expect(fromEnv.out + fromEnv.err).not.toContain('SECRET789');
+  });
+
+  it('does not echo --token=<value> (finding 4)', async () => {
+    const r = await cli(['register', yaml, '--token=SECRET123']);
+    expect(r.code).toBe(2);
+    expect(r.out + r.err).not.toContain('SECRET123');
+  });
+
+  it('exits 3 for a 2xx answer that is not JSON', async () => {
+    reply = (_req, res) => { res.writeHead(200, { 'Content-Type': 'text/html' }).end('<html>proxy</html>'); };
+    const r = await cli(['register', yaml]);
+    expect(r.code).toBe(3);
+    expect(r.err).toContain('without a JSON body');
+  });
+
+  it('keeps the base path of FLOWYARD_URL', async () => {
+    reply = json(201, { name: 'w', version: 1 });
+    await cli(['register', yaml], { FLOWYARD_URL: `${base}/flowyard/` });
+    expect(seen.at(-1)?.url).toBe('/flowyard/workflows');
+  });
+
+  it('names only the origin and a system code when the server cannot be reached', async () => {
+    const r = await cli(['register', yaml], { FLOWYARD_URL: 'http://127.0.0.1:1' });
+    expect(r.code).toBe(3);
+    expect(r.err).toMatch(/^flowyard: cannot reach http:\/\/127\.0\.0\.1:1( \([A-Z]+\))?\n$/);
+  });
+});
+
 describe('token rules', () => {
   const warn = (): void => undefined;
 
