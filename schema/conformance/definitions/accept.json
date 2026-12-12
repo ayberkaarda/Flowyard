@@ -1,0 +1,27 @@
+[
+  {"name": "minimal", "expect": "accept", "definition": {"name": "a", "tasks": [{"key": "a", "handler": "echo"}]}},
+  {"name": "every member", "expect": "accept", "definition": {"$schema": "../schema.json", "name": "w.1_x-y",
+    "scheduling": {"tenant": "team-a", "priority": 9},
+    "tasks": [
+      {"key": "a", "handler": "http.call", "dependsOn": [], "input": {"url": "https://example.org/", "n": [1, 2.5, null, true]},
+       "maxAttempts": 100, "idempotencyKey": "{workflow}:{runId}:{taskKey}", "backoffMillis": 0, "maxBackoffMillis": 3600000,
+       "timeoutMillis": 86400000},
+      {"key": "b", "handler": "echo", "dependsOn": ["a"], "maxAttempts": 1, "timeoutMillis": 1, "idempotencyKey": "x { {{runId}} }"},
+      {"key": "f", "handler": "sleep", "fanOut": {"from": "a", "path": "$.items.x", "maxItems": 1000},
+       "input": {"millis": "${item.millis}", "file": "t/${index}-${item.name}", "lit": "$${item} and $$", "deep": [{"k": "${item}"}], "n": 5},
+       "idempotencyKey": "{runId}-{index}"},
+      {"key": "j", "handler": "collect", "dependsOn": ["f", "b"]}
+    ]}},
+  {"name": "null for every optional member", "expect": "accept", "definition": {"name": "n", "scheduling": null, "tasks": [
+    {"key": "a", "handler": "echo", "dependsOn": null, "input": null, "maxAttempts": null, "idempotencyKey": null,
+     "backoffMillis": null, "maxBackoffMillis": null, "timeoutMillis": null, "fanOut": null},
+    {"key": "f", "handler": "echo", "fanOut": {"from": "a", "path": null, "maxItems": null}}]}},
+  {"name": "null scheduling members", "expect": "accept", "definition": {"name": "s", "scheduling": {"tenant": null, "priority": null},
+    "tasks": [{"key": "a", "handler": "echo"}]}},
+  {"name": "fan-out with null dependsOn and key", "expect": "accept", "definition": {"name": "f", "tasks": [
+    {"key": "a", "handler": "echo"}, {"key": "f", "handler": "echo", "dependsOn": null, "idempotencyKey": null, "fanOut": {"from": "a"}}]}},
+  {"name": "placeholder text outside a fan-out", "expect": "accept", "definition": {"name": "p", "tasks": [
+    {"key": "a", "handler": "echo", "input": "${anything} ${"}]}},
+  {"name": "non-breaking space is not blank", "expect": "accept", "definition": {"name": "b", "tasks": [
+    {"key": "a", "handler": "echo", "idempotencyKey": " "}]}}
+]

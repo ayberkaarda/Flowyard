@@ -1,0 +1,10 @@
+[
+  {"name": "unknown handler", "expect": "reject-server", "definition": {"name": "a", "tasks": [{"key": "a", "handler": "teleport"}]}},
+  {"name": "duplicate task key", "expect": "reject-server", "definition": {"name": "a", "tasks": [{"key": "a", "handler": "echo"}, {"key": "a", "handler": "echo"}]}},
+  {"name": "missing dependency", "expect": "reject-server", "definition": {"name": "a", "tasks": [{"key": "a", "handler": "echo", "dependsOn": ["ghost"]}]}},
+  {"name": "self dependency", "expect": "reject-server", "definition": {"name": "a", "tasks": [{"key": "a", "handler": "echo", "dependsOn": ["a"]}]}},
+  {"name": "cycle", "expect": "reject-server", "definition": {"name": "a", "tasks": [{"key": "a", "handler": "echo", "dependsOn": ["b"]}, {"key": "b", "handler": "echo", "dependsOn": ["a"]}]}},
+  {"name": "nested fan-out", "expect": "reject-server", "definition": {"name": "a", "tasks": [{"key": "a", "handler": "echo"}, {"key": "f", "handler": "echo", "fanOut": {"from": "a"}}, {"key": "g", "handler": "echo", "fanOut": {"from": "f"}}]}},
+  {"name": "fan-out from itself", "expect": "reject-server", "definition": {"name": "a", "tasks": [{"key": "f", "handler": "echo", "fanOut": {"from": "f"}}]}},
+  {"name": "nul character", "expect": "reject-server", "definition": {"name": "a", "tasks": [{"key": "a", "handler": "echo", "input": {"m": "x\u0000"}}]}}
+]

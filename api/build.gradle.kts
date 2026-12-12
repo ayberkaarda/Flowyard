@@ -29,6 +29,8 @@ dependencies {
     testImplementation("org.testcontainers:junit-jupiter")
     testImplementation("org.testcontainers:postgresql")
     testImplementation("io.opentelemetry:opentelemetry-sdk-testing")
+    // Reference JSON Schema validator for the schema conformance test (ADR 0011); test only.
+    testImplementation("com.networknt:json-schema-validator:1.5.6")
     // In-process claim loops for end-to-end tests: the worker's classes only (its application.yml stays out).
     testImplementation(workerClasses)
     testRuntimeOnly("org.junit.platform:junit-platform-launcher")
