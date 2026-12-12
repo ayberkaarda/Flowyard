@@ -25,7 +25,8 @@ export function definitionFile(
   format: DefinitionFormat,
   yaml: YamlSdk | null,
 ): { fileName: string; text: string; type: string } | null {
-  const header = [`${name} version ${version}, stored form (defaults filled in)`];
+  // One comment line whatever the name holds: a line break would end the comment and start YAML.
+  const header = [`${name.replace(/[\r\n\u0085\u2028\u2029]+/g, ' ')} version ${version}, stored form (defaults filled in)`];
   const text = renderDefinition(value, format, yaml, format === 'yaml' ? header : []);
   if (text === null) return null;
   return { fileName: downloadName(name, version, format), text, type: format === 'yaml' ? 'application/yaml' : 'application/json' };
@@ -44,4 +45,10 @@ export function saveFile(fileName: string, text: string, type: string): void {
   setTimeout(() => {
     URL.revokeObjectURL(url);
   }, 0);
+}
+
+/** The definition's own name (what the API stored), or the fallback when it has none. */
+export function definitionName(value: JsonValue | null, fallback: string): string {
+  const name = value instanceof Map ? value.get('name') : undefined;
+  return typeof name === 'string' && name !== '' ? name : fallback;
 }

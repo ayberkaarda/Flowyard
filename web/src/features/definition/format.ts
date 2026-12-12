@@ -50,5 +50,6 @@ export const FORMAT_LABEL: Record<DefinitionFormat, string> = { json: 'JSON', ya
 
 /** `etl-nightly-v3.json` or `etl-nightly-v3.flowyard.yaml`: the suffix editors associate with the schema. */
 export function downloadName(name: string, version: number, format: DefinitionFormat): string {
-  return `${name}-v${version}${format === 'yaml' ? '.flowyard.yaml' : '.json'}`;
+  // Workflow names are [A-Za-z0-9._-]; anything else would not belong in a file name.
+  return `${name.replace(/[^A-Za-z0-9._-]/g, '_')}-v${version}${format === 'yaml' ? '.flowyard.yaml' : '.json'}`;
 }

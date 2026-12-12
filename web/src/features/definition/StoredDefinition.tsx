@@ -4,7 +4,7 @@ import { Icon } from '../../components/icons';
 import { useToast } from '../../components/toastContext';
 import { Skeleton } from '../../components/ui';
 import { FanOutTemplates } from '../workflows/FanOutTemplates';
-import { definitionFile, saveFile, storedValue } from './exportDefinition';
+import { definitionFile, definitionName, saveFile, storedValue } from './exportDefinition';
 import { FORMAT_LABEL, downloadName, useDefinitionFormat } from './format';
 import { FormatSwitch } from './FormatSwitch';
 import { highlightLine } from './highlight';
@@ -33,7 +33,9 @@ export function StoredDefinition({
   const value = useMemo(() => (definition === undefined ? null : storedValue(definitionText, definition)), [definition, definitionText]);
   const text = useMemo(() => (value === null ? null : renderDefinition(value, format, yaml)), [value, format, yaml]);
   const ready = text !== null && version !== null;
-  const fileName = downloadName(name, version ?? 0, format);
+  // Files are named after the stored definition's own name, as the API sent it.
+  const fileBase = definitionName(value, name);
+  const fileName = downloadName(fileBase, version ?? 0, format);
 
   return (
     <div className="stored">
@@ -66,7 +68,7 @@ export function StoredDefinition({
               title={fileName}
               onClick={() => {
                 if (value === null || version === null) return;
-                const file = definitionFile(value, name, version, format, yaml);
+                const file = definitionFile(value, fileBase, version, format, yaml);
                 if (!file) return;
                 saveFile(file.fileName, file.text, file.type);
                 toast.show({ tone: 'success', message: `Downloaded ${file.fileName}.` });
