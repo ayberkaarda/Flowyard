@@ -51,16 +51,25 @@ public class ApiTokenFilter extends OncePerRequestFilter {
     private final EventTickets tickets;
     private final ObjectMapper mapper;
 
+    /** Requests this filter leaves to another (the worker API's port, ADR 0012); none by default. */
+    private final java.util.function.Predicate<HttpServletRequest> elsewhere;
+
     public ApiTokenFilter(String token, EventTickets tickets, ObjectMapper mapper) {
+        this(token, tickets, mapper, request -> false);
+    }
+
+    public ApiTokenFilter(String token, EventTickets tickets, ObjectMapper mapper,
+            java.util.function.Predicate<HttpServletRequest> elsewhere) {
         this.tokenDigest = digest(token);
         this.tickets = tickets;
         this.mapper = mapper;
+        this.elsewhere = elsewhere;
     }
 
     /** Requests of the worker port are authenticated by the worker API's own filter (ADR 0012). */
     @Override
     protected boolean shouldNotFilter(HttpServletRequest request) {
-        return dev.flowyard.api.workerapi.WorkerPort.marked(request);
+        return elsewhere.test(request);
     }
 
     @Override

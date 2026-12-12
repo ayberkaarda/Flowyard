@@ -54,14 +54,18 @@ class SecurityConfig {
     }
 
     /**
-     * Runs first among the operator filters, before any other filter reads or buffers the request; only the worker
-     * API's port filter runs before it (ADR 0012), and requests of the worker port skip it.
+     * Runs first, before any other filter reads or buffers the request. Requests that arrived on the worker API's port
+     * skip it: the worker API's own filters authenticate them (ADR 0012).
      */
     @Bean
-    FilterRegistrationBean<ApiTokenFilter> apiTokenFilter(EventTickets tickets, ObjectMapper mapper) {
+    FilterRegistrationBean<ApiTokenFilter> apiTokenFilter(EventTickets tickets, ObjectMapper mapper,
+            org.springframework.beans.factory.ObjectProvider<dev.flowyard.api.workerapi.WorkerPort> workerPort) {
         FilterRegistrationBean<ApiTokenFilter> registration = new FilterRegistrationBean<>(
-                new ApiTokenFilter(properties.enforced() ? properties.apiToken() : "", tickets, mapper));
-        registration.setOrder(Ordered.HIGHEST_PRECEDENCE + 1);
+                new ApiTokenFilter(properties.enforced() ? properties.apiToken() : "", tickets, mapper, request -> {
+                    dev.flowyard.api.workerapi.WorkerPort port = workerPort.getIfAvailable();
+                    return port != null && port.isWorkerRequest(request);
+                }));
+        registration.setOrder(Ordered.HIGHEST_PRECEDENCE);
         registration.setEnabled(properties.enforced());
         return registration;
     }

@@ -37,10 +37,13 @@ class WorkerApiConfig {
 
     private static final Logger log = LoggerFactory.getLogger(WorkerApiConfig.class);
 
-    /** Order of the port filter: before the operator token filter ({@code HIGHEST_PRECEDENCE + 1}). */
-    static final int PORT_FILTER_ORDER = Ordered.HIGHEST_PRECEDENCE;
-    /** Order of the worker authentication filter: after the operator token filter, before the size filter. */
-    static final int AUTH_FILTER_ORDER = Ordered.HIGHEST_PRECEDENCE + 2;
+    /**
+     * Order of the port filter: right after the operator token filter ({@code HIGHEST_PRECEDENCE}), which skips every
+     * request of the worker port by its port, so nothing reads a worker request before this filter.
+     */
+    static final int PORT_FILTER_ORDER = Ordered.HIGHEST_PRECEDENCE + 2;
+    /** Order of the worker authentication filter: after the port filter, before the size filter (+ 10). */
+    static final int AUTH_FILTER_ORDER = Ordered.HIGHEST_PRECEDENCE + 3;
 
     /** The strict reader and exact writer of the worker API, kept out of the application's ObjectMapper bean. */
     record WorkerApiJson(ObjectMapper mapper) {
