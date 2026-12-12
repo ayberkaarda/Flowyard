@@ -57,6 +57,12 @@ public class ApiTokenFilter extends OncePerRequestFilter {
         this.mapper = mapper;
     }
 
+    /** Requests of the worker port are authenticated by the worker API's own filter (ADR 0012). */
+    @Override
+    protected boolean shouldNotFilter(HttpServletRequest request) {
+        return dev.flowyard.api.workerapi.WorkerPort.marked(request);
+    }
+
     @Override
     protected void doFilterInternal(HttpServletRequest request, HttpServletResponse response, FilterChain chain)
             throws ServletException, IOException {

@@ -53,12 +53,15 @@ class SecurityConfig {
         return new EventTickets(properties.enforced() ? properties.apiToken() : null, properties.ticketTtl(), jdbc);
     }
 
-    /** Runs first, before any other filter reads or buffers the request. */
+    /**
+     * Runs first among the operator filters, before any other filter reads or buffers the request; only the worker
+     * API's port filter runs before it (ADR 0012), and requests of the worker port skip it.
+     */
     @Bean
     FilterRegistrationBean<ApiTokenFilter> apiTokenFilter(EventTickets tickets, ObjectMapper mapper) {
         FilterRegistrationBean<ApiTokenFilter> registration = new FilterRegistrationBean<>(
                 new ApiTokenFilter(properties.enforced() ? properties.apiToken() : "", tickets, mapper));
-        registration.setOrder(Ordered.HIGHEST_PRECEDENCE);
+        registration.setOrder(Ordered.HIGHEST_PRECEDENCE + 1);
         registration.setEnabled(properties.enforced());
         return registration;
     }
