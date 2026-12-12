@@ -255,8 +255,9 @@ no separate keepalive: the heartbeat, sent every `heartbeatMillis` even with no 
   function, a second fair claim when short and the tail was full, then the plain backstop; the one-lane claim while
   a single lane is open. Claims of one worker id on one replica are serialised by that state's `ReentrantLock` (not
   `synchronized`: the lock is held across JDBC calls, and a monitor would pin the virtual thread on JDK 21). The
-  state lives in a bounded map (10,000 worker ids, least recently used evicted). The settings are `ClaimLoop`'s defaults (`fair`,
-  slack 16, 32 tenants, recheck 100 ms); `flowyard.worker-api.claim-*` exist only to mirror a deployment that changed
+  state lives in a bounded map (10,000 worker ids, least recently used evicted). The settings are `ClaimLoop`'s
+  defaults (`fair`, slack 16, 32 tenants, recheck 100 ms); `flowyard.worker-api.claim-*` exist only to mirror a
+  deployment that changed
   its Java workers' settings, and the API logs at startup when they differ from the defaults, since one fleet should
   have one fair order.
 - **It returns at once**, with zero or more tasks. The worker backs off on empty claims with `pollMillis` doubling to
@@ -1070,9 +1071,9 @@ all pass on the merge commit.
 
 - ADR 0001 to 0011: no change to `task_instance`, its indexes, the claim statements and functions, completion
   locking, events, history, triggers, scheduling or the definition format. Run creation gains one check (handlers of
-  the expanded run against the effective set), which refuses nothing while the set is the default one. The worker API calls the same code with the
-  same SQL; its own statements are new and touch only the rows a fenced call names and the credential and session
-  tables.
+  the expanded run against the effective set), which refuses nothing while the set is the default one. The worker
+  API calls the same code with the same SQL; its own statements are new and touch only the rows a fenced call names
+  and the credential and session tables.
 - History records a remote worker's transitions exactly like a Java worker's: worker API transactions leave
   `flowyard.history_cause` unset, as worker transactions do.
 - The reaper, the sweep and the dead-letter requeue are unchanged and treat remote leases like any other.
