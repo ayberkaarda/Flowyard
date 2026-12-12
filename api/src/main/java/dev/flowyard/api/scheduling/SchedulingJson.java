@@ -12,7 +12,8 @@ import java.io.IOException;
 /**
  * Reads a definition's {@code scheduling} block strictly (ADR 0010): {@code tenant} a string, {@code priority} a JSON
  * integer, without Jackson's default coercion of {@code 9.7} or {@code "7"}. The common module has no Jackson, so the
- * rule lives here, registered on the application's mapper. Unknown fields are ignored like elsewhere in definitions.
+ * rule lives here, registered on the application's mapper. Unknown members follow {@code FAIL_ON_UNKNOWN_PROPERTIES}:
+ * refused in a posted definition, skipped when stored rows are read leniently (ADR 0011).
  */
 final class SchedulingJson {
 
@@ -26,6 +27,14 @@ final class SchedulingJson {
                 JsonNode node = p.readValueAsTree();
                 if (node == null || !node.isObject()) {
                     return (Scheduling) ctxt.reportInputMismatch(Scheduling.class, "scheduling: expected an object");
+                }
+                for (java.util.Iterator<String> names = node.fieldNames(); names.hasNext(); ) {
+                    String name = names.next();
+                    if (!name.equals("tenant") && !name.equals("priority")) {
+                        // Throws UnrecognizedPropertyException (path scheduling.<name>) when unknown properties fail,
+                        // as for definitions posted to the API; skips it when stored rows are read leniently.
+                        ctxt.handleUnknownProperty(p, this, Scheduling.class, name);
+                    }
                 }
                 JsonNode tenant = node.get("tenant");
                 if (tenant != null && !tenant.isNull() && !tenant.isTextual()) {

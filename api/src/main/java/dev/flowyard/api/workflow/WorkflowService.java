@@ -50,11 +50,59 @@ public class WorkflowService {
         this.registerTx.setIsolationLevel(TransactionDefinition.ISOLATION_READ_COMMITTED);
     }
 
+    /** What a dry run found (ADR 0011): the outcome a registration would have, without writing anything. */
+    public record DryRun(String name, Outcome outcome, int version, String definition) {
+    }
+
+    /** Outcome of a dry run. */
+    public enum Outcome {
+        NEW_WORKFLOW, NEW_VERSION, UNCHANGED;
+
+        /** The JSON form, {@code new-workflow}, {@code new-version} or {@code unchanged}. */
+        public String json() {
+            return name().toLowerCase(java.util.Locale.ROOT).replace('_', '-');
+        }
+    }
+
     /**
      * Stores the definition as the next version of its name. Re-posting a definition identical to the latest
      * version returns that version instead of creating a new one.
      */
     public Registration register(WorkflowDefinition definition) {
+        String body = check(definition);
+        for (int attempt = 1; ; attempt++) {
+            try {
+                return registerTx.execute(status -> store(definition.name(), body));
+            } catch (DuplicateKeyException e) {
+                if (attempt >= REGISTER_ATTEMPTS) {
+                    throw e;
+                }
+            }
+        }
+    }
+
+    /**
+     * Validates like {@link #register} and reports what it would do, without a lock and without writing. Advisory:
+     * a concurrent registration can change the answer.
+     */
+    @Transactional(readOnly = true)
+    public DryRun dryRun(WorkflowDefinition definition) {
+        String body = check(definition);
+        Optional<StoredWorkflow> latest = workflows.findLatest(definition.name());
+        if (latest.isEmpty()) {
+            return new DryRun(definition.name(), Outcome.NEW_WORKFLOW, 1, body);
+        }
+        if (workflows.sameDefinition(latest.get().id(), body)) {
+            return new DryRun(definition.name(), Outcome.UNCHANGED, latest.get().version(), body);
+        }
+        return new DryRun(definition.name(), Outcome.NEW_VERSION, latest.get().version() + 1, body);
+    }
+
+    /**
+     * Every check of a registration: the validator, input sizes and U+0000. Returns the stored form (defaults filled
+     * in) as JSON, or throws {@link InvalidWorkflowException} with every violation.
+     */
+    public String check(WorkflowDefinition definition) {
         List<Violation> violations = new ArrayList<>(validator.validate(definition));
         if (definition != null && definition.tasks() != null) {
             checkInputSizes(definition.tasks(), violations);
@@ -68,16 +116,7 @@ public class WorkflowService {
         if (!violations.isEmpty()) {
             throw new InvalidWorkflowException(violations);
         }
-        String body = json.write(definition.normalized(limits.maxFanOutItems()));
-        for (int attempt = 1; ; attempt++) {
-            try {
-                return registerTx.execute(status -> store(definition.name(), body));
-            } catch (DuplicateKeyException e) {
-                if (attempt >= REGISTER_ATTEMPTS) {
-                    throw e;
-                }
-            }
-        }
+        return json.write(definition.normalized(limits.maxFanOutItems()));
     }
 
     private Registration store(String name, String body) {

@@ -7,6 +7,7 @@ import com.fasterxml.jackson.databind.exc.InvalidFormatException;
 import com.fasterxml.jackson.databind.exc.MismatchedInputException;
 import com.fasterxml.jackson.databind.exc.UnrecognizedPropertyException;
 import java.net.URI;
+import java.util.List;
 import java.util.stream.Collectors;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -16,11 +17,14 @@ import org.springframework.dao.DuplicateKeyException;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.HttpStatusCode;
+import org.springframework.http.MediaType;
 import org.springframework.http.ProblemDetail;
 import org.springframework.http.ResponseEntity;
 import org.springframework.http.converter.HttpMessageNotReadableException;
 import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.bind.annotation.RestControllerAdvice;
+import org.springframework.web.HttpMediaTypeNotSupportedException;
+import org.springframework.web.context.request.ServletWebRequest;
 import org.springframework.web.context.request.WebRequest;
 import org.springframework.web.method.annotation.MethodArgumentTypeMismatchException;
 import org.springframework.web.servlet.mvc.method.annotation.ResponseEntityExceptionHandler;
@@ -54,6 +58,11 @@ public class ProblemHandler extends ResponseEntityExceptionHandler {
         problem.setTitle("Invalid workflow definition");
         problem.setProperty("violations", ex.violations());
         return problem;
+    }
+
+    @ExceptionHandler(MalformedBodyException.class)
+    ProblemDetail malformedBody(MalformedBodyException ex) {
+        return problem(HttpStatus.BAD_REQUEST, BAD_REQUEST, "Malformed request body", ex.getMessage());
     }
 
     @ExceptionHandler(NotFoundException.class)
@@ -150,6 +159,25 @@ public class ProblemHandler extends ResponseEntityExceptionHandler {
         };
     }
 
+    /** YAML media types that {@code POST /workflows} answers with a pointer to the compiler (ADR 0011). */
+    private static final List<MediaType> YAML = List.of(MediaType.parseMediaType("application/yaml"),
+            MediaType.parseMediaType("application/x-yaml"), MediaType.parseMediaType("text/yaml"));
+
+    static final String YAML_DETAIL = "POST /workflows takes application/json. Compile YAML with the flowyard CLI "
+            + "(flowyard compile or flowyard register), or paste it into the dashboard's Register page.";
+
+    @Override
+    protected ResponseEntity<Object> handleHttpMediaTypeNotSupported(HttpMediaTypeNotSupportedException ex,
+            HttpHeaders headers, HttpStatusCode status, WebRequest request) {
+        MediaType type = ex.getContentType();
+        if (type != null && YAML.stream().anyMatch(y -> y.equalsTypeAndSubtype(type))
+                && request instanceof ServletWebRequest servlet
+                && "/workflows".equals(servlet.getRequest().getRequestURI())) {
+            ex.getBody().setDetail(YAML_DETAIL);
+        }
+        return super.handleHttpMediaTypeNotSupported(ex, headers, status, request);
+    }
+
     /** Points at the offending JSON field without exposing parser or Java type details. */
     @Override
     protected ResponseEntity<Object> handleHttpMessageNotReadable(HttpMessageNotReadableException ex,
@@ -159,7 +187,7 @@ public class ProblemHandler extends ResponseEntityExceptionHandler {
         return handleExceptionInternal(ex, problem, headers, status, request);
     }
 
-    static String describe(Throwable cause) {
+    public static String describe(Throwable cause) {
         if (cause instanceof JsonParseException parse && parse.getLocation() != null) {
             return "body is not valid JSON (line " + parse.getLocation().getLineNr()
                     + ", column " + parse.getLocation().getColumnNr() + ")";
