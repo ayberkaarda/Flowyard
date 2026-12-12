@@ -13,7 +13,7 @@
 
 </div>
 
-> **Yayın öncesi.** Faz 0-5 tamamlandı: döngü tespitli, sürümlenen iş akışı tanımları, çalıştırmalar, SKIP LOCKED ile görev alma döngüsü, fencing'li tamamlama ve alt görevlerin terfisi, heartbeat ile yenilenen lease'ler, lease reaper, full-jitter backoff ile yeniden denemeler, yeniden kuyruğa alınabilen dead-letter kuyruğu, canlı olay akışı ve React dashboard; operatör token'ı ile kimlik doğrulama ve çalıştırma iptali; Faz 5'te de Prometheus metrikleri, OpenTelemetry trace'leri, bir Grafana dashboard'u, bir benchmark ve run kilidi olmadan görev tamamlama. Hepsi entegrasyon, container ve tarayıcı üzerinden uçtan uca testlerle kapsanıyor. Ardından ADR-0005'teki olay outbox'ı satır başına `NOTIFY`'ın yerini aldı. Yedi isteğe bağlı modül de tamamlandı: cron ve webhook tetikleyicileri (M2), dinamik fan-out/fan-in (M3), çalıştırma tekrarı ve bir düğümden yeniden çalıştırma (M4), kiracılar arasında adil zamanlama (M5), yüksek erişilebilir kontrol düzlemi (M6), kaos eylemleri (M7) ve claim planı görünümü (M9); bkz. [Modüller](#modüller). M1 üzerinde çalışılıyor, M8 planlanıyor. Ayrıntılar için [Proje durumu](#proje-durumu).
+> **Yayın öncesi.** Faz 0-5 tamamlandı: döngü tespitli, sürümlenen iş akışı tanımları, çalıştırmalar, SKIP LOCKED ile görev alma döngüsü, fencing'li tamamlama ve alt görevlerin terfisi, heartbeat ile yenilenen lease'ler, lease reaper, full-jitter backoff ile yeniden denemeler, yeniden kuyruğa alınabilen dead-letter kuyruğu, canlı olay akışı ve React dashboard; operatör token'ı ile kimlik doğrulama ve çalıştırma iptali; Faz 5'te de Prometheus metrikleri, OpenTelemetry trace'leri, bir Grafana dashboard'u, bir benchmark ve run kilidi olmadan görev tamamlama. Hepsi entegrasyon, container ve tarayıcı üzerinden uçtan uca testlerle kapsanıyor. Ardından ADR-0005'teki olay outbox'ı satır başına `NOTIFY`'ın yerini aldı. Sekiz isteğe bağlı modül de tamamlandı: YAML, TypeScript ve JSON Schema ile kod olarak iş akışı (M1), cron ve webhook tetikleyicileri (M2), dinamik fan-out/fan-in (M3), çalıştırma tekrarı ve bir düğümden yeniden çalıştırma (M4), kiracılar arasında adil zamanlama (M5), yüksek erişilebilir kontrol düzlemi (M6), kaos eylemleri (M7) ve claim planı görünümü (M9); bkz. [Modüller](#modüller). M8 planlanıyor. Ayrıntılar için [Proje durumu](#proje-durumu).
 
 **Göz atmaya değer:**
 
@@ -190,6 +190,8 @@ Tasarım aşamasından: her görev durumu için renk token'ları, tipografi (IBM
 ### Kod olarak iş akışı (M1)
 
 Tanımlar yorum satırlı YAML ya da tipli TypeScript olarak yazılıp `sdk/ts` içindeki SDK ve `flowyard` CLI ile API'nin aldığı JSON'a derlenebilir. Derleyici bilerek katıdır: yalnızca her YAML sürümünün aynı okuduğu YAML'ı kabul eder (tırnaksız `on`, `0755` ya da `1e5` düzeltme önerisiyle reddedilir, anchor'lar ve tag'ler reddedilir, hiçbir şey genişletilmez), varsayılan eklemez ve sayıları birebir korur; bu yüzden aynı iş akışı YAML, TypeScript ya da JSON ile yazılsa da aynı sürüm olarak kaydedilir. Java modelinden üretilen bir JSON Schema editörlere tamamlama ve satır içi hata verir; `POST /workflows?dryRun=true` geri kalan her şeyi (handler'lar, sınırlar, döngüler) hiçbir şey yazmadan denetler. Her örnek üç gösterimde de var; CI hepsinin aynı JSON'a derlendiğini ve API'nin hepsini aynı sürüm olarak sakladığını kanıtlar ([ADR-0011](docs/adr/0011-workflow-as-code.md), [docs/workflow-as-code.md](docs/workflow-as-code.md)).
+
+Dashboard'da Register sayfası JSON'un yanı sıra YAML da alır, onu tarayıcıda derler ve her reddi kendi satırında işaretler; *Check* deneme kaydını çalıştırıp kaydın iş akışını oluşturacağını, yeni bir sürüm yapacağını ya da hiçbir şeyi değiştirmeyeceğini gösterir. Workflows sayfası kayıtlı bir sürümü JSON ya da YAML olarak gösterir, kopyalar ve indirir; sayılar birebir korunur.
 
 Deneyin: SDK'yı derleyin (`cd sdk/ts && pnpm install && pnpm build`), ardından `FLOWYARD_TOKEN=... node sdk/ts/dist/cli/main.js register examples/yaml/fanout-thumbnails.flowyard.yaml`; sonra `examples/fanout-thumbnails.json` kaydedildiğinde aynı sürüm değişmeden bildirilir.
 
@@ -454,7 +456,7 @@ Yığının tamamı için bir güvenlik incelemesi yapıldı ve bulguları düze
 | M6 | Yüksek erişilebilir kontrol düzlemi: birden çok API kopyası, PostgreSQL advisory lock ile lider seçimi, kopyalar arasında paylaşılan akış biletleri, failover demosu (ADR-0007) | Tamamlandı |
 | M7 | Kaos eylemleri: dashboard'dan bir worker'ı öldürmek ya da veritabanını durdurmak, kurtarma zaman çizelgesi ([docs/chaos.md](docs/chaos.md)) | Tamamlandı |
 | M9 | Claim planı görünümü: Internals sayfasında claim sorgusunun `EXPLAIN ANALYZE` çıktısı | Tamamlandı |
-| M1 | Kod olarak iş akışı: JSON tanımına derlenen katı bir YAML profili ve TypeScript builder, Java modelinden üretilen bir JSON Schema, `flowyard` CLI ve deneme kaydı (dry run) (ADR-0011, [docs/workflow-as-code.md](docs/workflow-as-code.md)); dashboard'da YAML desteği sırada | Devam ediyor |
+| M1 | Kod olarak iş akışı: JSON tanımına derlenen katı bir YAML profili ve TypeScript builder, Java modelinden üretilen bir JSON Schema, `flowyard` CLI, deneme kaydı (dry run) ve dashboard'un Register ve Workflows sayfalarında Check ile YAML (ADR-0011, [docs/workflow-as-code.md](docs/workflow-as-code.md)) | Tamamlandı |
 | M8 | Çok dilli worker: Java dışındaki dillerde yazılmış görev handler'ları | Planlandı |
 
 ### Bilinen sınırlamalar

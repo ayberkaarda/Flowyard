@@ -13,7 +13,7 @@ English | [Türkçe](README.tr.md)
 
 </div>
 
-> **Pre-release.** Phases 0 to 5 are done: versioned workflow definitions with cycle detection, runs, the SKIP LOCKED claim loop, fenced completion and child promotion, heartbeated leases, the lease reaper, retries with full-jitter backoff, the dead-letter queue with requeue, the live event stream and the React dashboard, operator-token authentication and run cancellation, and in Phase 5 Prometheus metrics, OpenTelemetry traces, a Grafana dashboard, a benchmark and task completion without the run lock, all covered by integration, container and browser end-to-end tests. The event outbox of ADR-0005 has since replaced per-row `NOTIFY`. Seven optional modules are done as well: cron and webhook triggers (M2), dynamic fan-out/fan-in (M3), run replay and re-run from a node (M4), fair scheduling between tenants (M5), a highly available control plane (M6), chaos actions (M7) and the claim plan view (M9); see [Modules](#modules). M1 is in progress and M8 is planned. See [Project status](#project-status).
+> **Pre-release.** Phases 0 to 5 are done: versioned workflow definitions with cycle detection, runs, the SKIP LOCKED claim loop, fenced completion and child promotion, heartbeated leases, the lease reaper, retries with full-jitter backoff, the dead-letter queue with requeue, the live event stream and the React dashboard, operator-token authentication and run cancellation, and in Phase 5 Prometheus metrics, OpenTelemetry traces, a Grafana dashboard, a benchmark and task completion without the run lock, all covered by integration, container and browser end-to-end tests. The event outbox of ADR-0005 has since replaced per-row `NOTIFY`. Eight optional modules are done as well: workflow-as-code with YAML, TypeScript and a JSON Schema (M1), cron and webhook triggers (M2), dynamic fan-out/fan-in (M3), run replay and re-run from a node (M4), fair scheduling between tenants (M5), a highly available control plane (M6), chaos actions (M7) and the claim plan view (M9); see [Modules](#modules). M8 is planned. See [Project status](#project-status).
 
 **Worth a look:**
 
@@ -190,6 +190,8 @@ Optional modules built on top of the core engine. Each one has its own decision 
 ### Workflow-as-code (M1)
 
 Definitions can be written as commented YAML or typed TypeScript and compiled to the JSON the API takes, with the SDK and `flowyard` CLI in `sdk/ts`. The compiler is strict on purpose: it accepts only YAML that every YAML version reads the same way (`on`, `0755` or `1e5` unquoted are refused with the fix, anchors and tags are refused, nothing is ever expanded), never adds defaults and keeps numbers exactly, so the same workflow in YAML, TypeScript or JSON registers as the same version. A JSON Schema generated from the Java model gives editors completion and inline errors, and `POST /workflows?dryRun=true` checks everything else (handlers, limits, cycles) without writing. Every example exists in all three notations, and CI proves that they compile to the same JSON and that the API stores them as the same version ([ADR-0011](docs/adr/0011-workflow-as-code.md), [docs/workflow-as-code.md](docs/workflow-as-code.md)).
+
+In the dashboard, the Register page takes YAML as well as JSON, compiles it in the browser and marks every refusal on its line; *Check* runs the dry run and shows whether registering would create the workflow, make a new version or change nothing. The Workflows page shows, copies and downloads a stored version as JSON or YAML, with numbers kept exactly.
 
 Try it: build the SDK (`cd sdk/ts && pnpm install && pnpm build`), then `FLOWYARD_TOKEN=... node sdk/ts/dist/cli/main.js register examples/yaml/fanout-thumbnails.flowyard.yaml`; registering `examples/fanout-thumbnails.json` afterwards reports the same version, unchanged.
 
@@ -454,7 +456,7 @@ Optional modules ([Modules](#modules)):
 | M6 | Highly available control plane: several API replicas, leader election through a PostgreSQL advisory lock, shared stream tickets, failover demo (ADR-0007) | Done |
 | M7 | Chaos actions: kill a worker or stall the database from the dashboard, recovery timeline ([docs/chaos.md](docs/chaos.md)) | Done |
 | M9 | Claim plan view: `EXPLAIN ANALYZE` of the claim query on the Internals page | Done |
-| M1 | Workflow-as-code: a strict YAML profile and a TypeScript builder compiled to the JSON definition, a JSON Schema generated from the Java model, a `flowyard` CLI and a dry run (ADR-0011, [docs/workflow-as-code.md](docs/workflow-as-code.md)); dashboard YAML support to follow | In progress |
+| M1 | Workflow-as-code: a strict YAML profile and a TypeScript builder compiled to the JSON definition, a JSON Schema generated from the Java model, a `flowyard` CLI, a dry run, and YAML with Check on the dashboard's Register and Workflows pages (ADR-0011, [docs/workflow-as-code.md](docs/workflow-as-code.md)) | Done |
 | M8 | Polyglot worker: task handlers written in languages other than Java | Planned |
 
 ### Known limitations
