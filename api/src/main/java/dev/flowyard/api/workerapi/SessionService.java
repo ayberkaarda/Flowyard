@@ -72,6 +72,7 @@ public class SessionService {
         long expiryMillis = properties.sessionExpiry().toMillis();
         try {
             return tx.execute(status -> {
+                lockWorker(workerId);
                 jdbc.sql("DELETE FROM worker_session WHERE credential = :c AND last_seen < now() - interval '1 hour'")
                         .param("c", credential).update();
                 Map<String, Object> current = jdbc.sql("""
@@ -167,8 +168,20 @@ public class SessionService {
     }
 
     public void end(Session session) {
-        jdbc.sql("UPDATE worker_session SET ended_at = coalesce(ended_at, now()) WHERE session_id = :s "
-                + "AND credential = :c").param("s", session.sessionId()).param("c", session.credential()).update();
+        tx.executeWithoutResult(status -> {
+            lockWorker(session.workerId());
+            jdbc.sql("UPDATE worker_session SET ended_at = coalesce(ended_at, now()) WHERE session_id = :s "
+                    + "AND credential = :c").param("s", session.sessionId()).param("c", session.credential()).update();
+        });
+    }
+
+    /**
+     * Waits for a claim of this worker id that is under way: a session is never replaced or ended in the middle of its
+     * claim, so the claims of other workers may count on its concurrency ({@link WorkerApiService#claim}).
+     */
+    private void lockWorker(String workerId) {
+        jdbc.sql("SELECT pg_advisory_xact_lock(" + WorkerApiService.WORKER_LOCK_CLASS + ", hashtext(:w))")
+                .param("w", workerId).query().listOfRows();
     }
 
     private Session load(UUID sessionId, String credential) {

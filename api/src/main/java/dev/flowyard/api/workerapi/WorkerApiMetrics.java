@@ -32,17 +32,21 @@ public class WorkerApiMetrics {
     }
 
     /**
-     * How long a claim waited before it could claim ({@code flowyard_worker_api_claim_wait_seconds}) and how long its
-     * transaction took, commit included ({@code flowyard_worker_api_claim_transaction_seconds}).
+     * How long a claim waited for its turn ({@code flowyard_worker_api_claim_wait_seconds}) and how long its
+     * transaction took, commit included ({@code flowyard_worker_api_claim_transaction_seconds}), by {@code mode}:
+     * {@code parallel}, or {@code serialised} when the credential's sessions could exceed its {@code maxLeases}.
      */
-    public void claim(long waitNanos, long transactionNanos) {
-        timer("flowyard.worker.api.claim.wait", "Time a claim waited for its turn, holding no connection", waitNanos);
-        timer("flowyard.worker.api.claim.transaction", "Time a claim's transaction took, commit included",
+    public void claim(boolean parallel, long waitNanos, long transactionNanos) {
+        String mode = parallel ? "parallel" : "serialised";
+        timer("flowyard.worker.api.claim.wait", "Time a claim waited for its turn, holding no connection", mode,
+                waitNanos);
+        timer("flowyard.worker.api.claim.transaction", "Time a claim's transaction took, commit included", mode,
                 transactionNanos);
     }
 
-    private void timer(String name, String description, long nanos) {
+    private void timer(String name, String description, String mode, long nanos) {
         Timer.builder(name).description(description)
+                .tag("mode", mode)
                 .publishPercentileHistogram()
                 .minimumExpectedValue(Duration.ofMillis(1))
                 .maximumExpectedValue(Duration.ofSeconds(10))

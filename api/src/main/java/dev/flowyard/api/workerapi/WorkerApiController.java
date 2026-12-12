@@ -161,7 +161,8 @@ class WorkerApiController {
             out.put("fallback", result.fallback());
             out.put("capped", result.capped());
             return ResponseEntity.ok(out);
-        }, r -> r.getBody() != null && r.getBody().path("tasks").isEmpty() ? "empty" : "claimed");
+        }, r -> r.getBody() == null || !r.getBody().path("tasks").isEmpty() ? "claimed"
+                : r.getBody().path("capped").asBoolean() ? "capped" : "empty");
     }
 
     @PostMapping("/worker/v1/heartbeats")

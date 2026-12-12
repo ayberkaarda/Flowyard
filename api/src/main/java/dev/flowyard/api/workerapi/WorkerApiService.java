@@ -23,7 +23,11 @@ import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.Semaphore;
+import java.util.concurrent.ThreadLocalRandom;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
 import org.slf4j.Logger;
@@ -82,8 +86,14 @@ public class WorkerApiService {
      * re-run keys 1179408722).
      */
     static final int CLAIM_LOCK_CLASS = 1179408730;
-    /** How long a claim waits for this JVM's lock of its credential (holding no connection meanwhile). */
-    static final Duration CLAIM_LOCK_WAIT = Duration.ofSeconds(2);
+    /** Class id of the per-worker-id lock: held exclusively by its claims and by a change of its session. */
+    static final int WORKER_LOCK_CLASS = 1179408731;
+    /** How long a claim waits for its turn (holding no connection meanwhile) before it answers empty. */
+    static final Duration CLAIM_WAIT = Duration.ofSeconds(2);
+    /** How long a credential stays on the serialised path before a claim checks again whether it must. */
+    static final Duration SERIALISED_FOR = Duration.ofSeconds(5);
+    /** A claim transaction older than this is rolled back; a session counts as live for twice this beyond expiry. */
+    static final Duration CLAIM_LIMIT = Duration.ofSeconds(30);
 
     private final JdbcClient jdbc;
     private final org.springframework.transaction.support.TransactionTemplate tx;
@@ -94,10 +104,10 @@ public class WorkerApiService {
     private final ObjectMapper mapper;
     private final ClaimSamples samples = new ClaimSamples();
     private final FailureCapture failures;
-    private final Map<String, ClaimStrategy> strategies = Collections.synchronizedMap(
+    private final Map<String, Claimer> claimers = Collections.synchronizedMap(
             new LinkedHashMap<>(16, 0.75f, true) {
                 @Override
-                protected boolean removeEldestEntry(Map.Entry<String, ClaimStrategy> eldest) {
+                protected boolean removeEldestEntry(Map.Entry<String, Claimer> eldest) {
                     return size() > STRATEGIES;
                 }
             });
@@ -109,7 +119,11 @@ public class WorkerApiService {
                 }
             });
     private final Set<UUID> fanInReads = ConcurrentHashMap.newKeySet();
-    private final Map<String, java.util.concurrent.locks.ReentrantLock> credentialLocks = new ConcurrentHashMap<>();
+    private final Map<String, ReentrantLock> credentialLocks = new ConcurrentHashMap<>();
+    /** Until when ({@link System#nanoTime}) a credential's claims go straight to the serialised path. */
+    private final Map<String, Long> serialised = new ConcurrentHashMap<>();
+    /** Claim transactions at once on this replica: half the pool, so heartbeats and outcomes keep the other half. */
+    private final Semaphore claimSlots;
     private final Map<String, WorkerAuthFilter.TokenBucket> logRates = new ConcurrentHashMap<>();
 
     public WorkerApiService(WorkerApiDatabase database, WorkerApiProperties properties, ObjectMapper exactMapper,
@@ -119,6 +133,7 @@ public class WorkerApiService {
         this.tx = database.tx();
         this.store = new TaskStore(database.jdbc(), database.tx());
         this.properties = properties;
+        this.claimSlots = new Semaphore(Math.max(1, properties.dbPoolSize() / 2), true);
         this.mapper = exactMapper;
         this.failures = new FailureCapture(telemetry);
         this.outcomes = new OutcomeRecorder(store, exactMapper, failures);
@@ -129,6 +144,13 @@ public class WorkerApiService {
     /**
      * Claims up to {@code max} tasks for the session, after reconciling a lost reply when asked to; capped by the
      * session's concurrency and the credential's {@code maxLeases} minus their live leases.
+     *
+     * <p>Both caps hold under parallel claims on any number of replicas. Claims of one worker id are serialised, which
+     * keeps its leases within the session's concurrency. While the concurrencies of the credential's live sessions add
+     * up to no more than {@code maxLeases}, the credential's cap follows from that, and its sessions claim in parallel
+     * (a shared lock of the credential). Beyond that sum the credential's claims are serialised (the exclusive lock)
+     * and its leases counted. Every wait happens in this JVM and holds no connection of the worker API's pool, and at
+     * most half of that pool runs claims, so heartbeats and outcomes always find connections.
      */
     public ClaimResult claim(Session session, int maxLeases, int max, boolean reconcile, List<UUID> held) {
         if (reconcile) {
@@ -138,92 +160,181 @@ public class WorkerApiService {
                         session.workerId(), released);
             }
         }
-        ClaimStrategy strategy = strategies.computeIfAbsent(session.workerId(), id -> new ClaimStrategy(store, id,
+        Claimer claimer = claimers.computeIfAbsent(session.workerId(), id -> new Claimer(new ClaimStrategy(store, id,
                 properties.leaseDuration(), properties.claimPolicy(), properties.claimSlack(),
-                properties.claimMaxTenants(), properties.claimRecheck(), samples));
-        // One claim per credential at a time: in this JVM first, so a waiting claim holds no connection of the worker
-        // pool (heartbeats and completes of the same replica keep theirs), then across replicas with a database
-        // try-lock; a claim that misses either gets an empty, capped answer and the worker backs off.
-        java.util.concurrent.locks.ReentrantLock local = credentialLocks.computeIfAbsent(session.credential(),
-                c -> new java.util.concurrent.locks.ReentrantLock());
+                properties.claimMaxTenants(), properties.claimRecheck(), samples), new ReentrantLock()));
+        long deadline = System.nanoTime() + CLAIM_WAIT.toNanos();
+        Claimed claimed = null;
         long waiting = System.nanoTime();
-        boolean locked;
         try {
-            locked = local.tryLock(CLAIM_LOCK_WAIT.toMillis(), java.util.concurrent.TimeUnit.MILLISECONDS);
+            if (claimer.lock().tryLock(CLAIM_WAIT.toNanos(), TimeUnit.NANOSECONDS)) {
+                try {
+                    Long until = serialised.get(session.credential());
+                    if (until == null || System.nanoTime() - until >= 0) {
+                        claimed = claim(session, maxLeases, max, claimer.strategy(), true, waiting, deadline);
+                    }
+                    if (until != null && claimed == null || claimed != null && claimed.needsExclusive()) {
+                        claimed = claimSerialised(session, maxLeases, max, claimer.strategy(), waiting, deadline);
+                    }
+                } finally {
+                    claimer.lock().unlock();
+                }
+            }
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
-            locked = false;
         }
-        if (!locked) {
+        if (claimed == null) {
             return new ClaimResult(List.of(), List.of(), 0, false, true);
         }
-        long waited = System.nanoTime() - waiting;
-        Claimed claimed;
-        long claimedAt = System.nanoTime();
+        return answer(session, claimed);
+    }
+
+    /** One claimer (worker id) on this replica: its claim state and the lock that serialises its claims here. */
+    private record Claimer(ClaimStrategy strategy, ReentrantLock lock) {
+    }
+
+    /**
+     * What a claim's transaction came to. {@code samples} is null when nothing was asked of the queue;
+     * {@code needsExclusive}: the credential's sessions could exceed its {@code maxLeases}, claim again serialised.
+     */
+    private record Claimed(List<ClaimedTask> tasks, ClaimSamples.Collected samples, boolean capped, long claimedAt,
+            boolean missed, boolean needsExclusive) {
+
+        static Claimed nothing(boolean missed, boolean needsExclusive) {
+            return new Claimed(List.of(), null, true, 0, missed, needsExclusive);
+        }
+    }
+
+    /** The claim of a credential whose sessions could exceed {@code maxLeases}: one at a time, its leases counted. */
+    private Claimed claimSerialised(Session session, int maxLeases, int max, ClaimStrategy strategy, long waiting,
+            long deadline) throws InterruptedException {
+        serialised.put(session.credential(), System.nanoTime() + SERIALISED_FOR.toNanos());
+        ReentrantLock local = credentialLocks.computeIfAbsent(session.credential(), c -> new ReentrantLock());
+        if (!local.tryLock(deadline - System.nanoTime(), TimeUnit.NANOSECONDS)) {
+            return null;
+        }
         try {
-            claimed = claimLocked(session, maxLeases, max, strategy, waited, claimedAt);
+            return claim(session, maxLeases, max, strategy, false, waiting, deadline);
         } finally {
             local.unlock();
         }
-        return answer(session, claimed, claimedAt);
     }
 
-    /** What a claim's transaction returned, before the start lines are written and the answer is built. */
-    private record Claimed(List<ClaimedTask> tasks, ClaimSamples.Collected samples, boolean capped) {
-    }
-
-    /** {@link #claim} once this JVM's lock of the credential is held. */
-    private Claimed claimLocked(Session session, int maxLeases, int max, ClaimStrategy strategy, long waited,
-            long claimedAt) {
-        boolean[] capped = {false};
-        ClaimSamples.Collected[] collected = {null};
-        // The caps are counted and the tasks claimed in one transaction that holds a lock per credential (on every
-        // replica alike), so concurrent claims of one credential or one session cannot both pass the same count. The
-        // claim statements join the transaction; their tasks are claimed when it commits.
-        List<ClaimedTask> tasks = tx.execute(status -> {
-            Boolean locked = jdbc.sql("SELECT pg_try_advisory_xact_lock(" + CLAIM_LOCK_CLASS + ", hashtext(:c))")
-                    .param("c", session.credential()).query(Boolean.class).single();
-            if (!Boolean.TRUE.equals(locked)) {
-                // Another replica is claiming for this credential: answer empty rather than wait on a connection.
-                capped[0] = true;
-                return List.<ClaimedTask>of();
+    /** Runs the claim's transaction, again while a database lock is taken elsewhere, until {@code deadline}. */
+    private Claimed claim(Session session, int maxLeases, int max, ClaimStrategy strategy, boolean shared,
+            long waiting, long deadline) throws InterruptedException {
+        while (true) {
+            if (!claimSlots.tryAcquire(deadline - System.nanoTime(), TimeUnit.NANOSECONDS)) {
+                return null;
             }
-            Map<String, Object> counts = jdbc.sql("""
-                    SELECT count(*) FILTER (WHERE worker_id = :w) AS session_leases, count(*) AS credential_leases
-                    FROM task_instance
-                    WHERE state = 'RUNNING' AND worker_id LIKE :prefix""")
-                    .param("w", session.workerId()).param("prefix", session.credential() + ":%")
-                    .query().singleRow();
+            Claimed claimed;
+            long started = System.nanoTime();
+            try {
+                claimed = transact(session, maxLeases, max, strategy, shared, started);
+            } finally {
+                claimSlots.release();
+            }
+            if (!claimed.missed()) {
+                if (!claimed.needsExclusive()) {
+                    metrics.claim(shared, started - waiting, System.nanoTime() - started);
+                }
+                return claimed;
+            }
+            // Another replica holds the lock for the length of its transaction: a few milliseconds. Trying again here
+            // costs less than an empty answer, after which the worker would sleep its idle backoff.
+            long pause = ThreadLocalRandom.current().nextLong(2_000_000, 20_000_000);
+            if (System.nanoTime() + pause - deadline >= 0) {
+                return null;
+            }
+            TimeUnit.NANOSECONDS.sleep(pause);
+        }
+    }
+
+    /**
+     * One claim transaction: the locks (tried, never waited for), the counts on a snapshot taken after them, and the
+     * claim itself; the claim statements join the transaction, so their tasks are claimed when it commits.
+     */
+    private Claimed transact(Session session, int maxLeases, int max, ClaimStrategy strategy, boolean shared,
+            long claimedAt) {
+        return tx.execute(status -> {
+            Boolean locked = jdbc.sql("SELECT pg_try_advisory_xact_lock(" + WORKER_LOCK_CLASS + ", hashtext(:w)) AND "
+                    + (shared ? "pg_try_advisory_xact_lock_shared(" : "pg_try_advisory_xact_lock(") + CLAIM_LOCK_CLASS
+                    + ", hashtext(:c))")
+                    .param("w", session.workerId()).param("c", session.credential()).query(Boolean.class).single();
+            if (!Boolean.TRUE.equals(locked)) {
+                status.setRollbackOnly();
+                return Claimed.nothing(true, false);
+            }
+            Counts counts = counts(session);
+            if (!counts.current()) {
+                // Replaced or ended since the call looked it up; registering and ending take the worker's lock.
+                throw new Problem(HttpStatus.CONFLICT, WorkerProblems.SESSION_REPLACED,
+                        "this session was replaced or ended; the process must stop claiming");
+            }
+            if (shared && counts.possible() > maxLeases) {
+                status.setRollbackOnly();
+                return Claimed.nothing(false, true);
+            }
             int free = Math.min(Math.min(max, properties.maxClaimBatch()),
-                    Math.min(session.concurrency() - ((Number) counts.get("session_leases")).intValue(),
-                            maxLeases - ((Number) counts.get("credential_leases")).intValue()));
-            capped[0] = free < max;
+                    Math.min(session.concurrency() - counts.ofWorker(), maxLeases - counts.ofCredential()));
+            boolean capped = free < max;
             if (free <= 0) {
-                return List.<ClaimedTask>of();
+                return Claimed.nothing(false, false);
             }
             ClaimStrategy.Claim claim;
+            ClaimSamples.Collected collected;
             samples.begin();
             try {
                 claim = strategy.claim(free, claimedAt);
             } finally {
-                collected[0] = samples.end();
+                collected = samples.end();
             }
-            if (claim.unknownClaims()) {
-                // A follow-up statement failed and aborted the transaction: nothing of this claim commits.
+            if (claim.unknownClaims() || System.nanoTime() - claimedAt > CLAIM_LIMIT.toNanos()) {
+                // A follow-up statement failed and aborted the transaction, or the claim stalled for so long that its
+                // session may no longer count among the live ones: nothing of this claim commits.
                 status.setRollbackOnly();
-                return List.<ClaimedTask>of();
+                return Claimed.nothing(false, false);
             }
-            return claim.tasks();
+            return new Claimed(claim.tasks(), collected, capped, claimedAt, false, false);
         });
-        metrics.claim(waited, System.nanoTime() - claimedAt);
-        return new Claimed(tasks, collected[0], capped[0]);
+    }
+
+    /**
+     * The leases a claim is capped by. {@code possible}: the most leases the credential's workers can come to hold by
+     * claiming within their concurrencies: per worker the larger of its live session's concurrency and the leases it
+     * holds (those of a replaced or ended session, or of one that had more slots).
+     */
+    private record Counts(int ofWorker, int ofCredential, long possible, boolean current) {
+    }
+
+    private Counts counts(Session session) {
+        return jdbc.sql("""
+                WITH leases AS (
+                    SELECT worker_id, count(*) AS n FROM task_instance
+                    WHERE state = 'RUNNING' AND worker_id LIKE :prefix GROUP BY worker_id),
+                sessions AS (
+                    SELECT worker_id, session_id, concurrency FROM worker_session
+                    WHERE credential = :c AND ended_at IS NULL AND replaced_at IS NULL
+                      AND last_seen > now() - :window * interval '1 millisecond')
+                SELECT coalesce(sum(l.n) FILTER (WHERE worker_id = :w), 0) AS of_worker,
+                       coalesce(sum(l.n), 0) AS of_credential,
+                       coalesce(sum(greatest(l.n, s.concurrency)), 0) AS possible,
+                       coalesce(bool_or(s.session_id = :s), false) AS current
+                FROM leases l FULL JOIN sessions s USING (worker_id)""")
+                .param("prefix", session.credential() + ":%").param("c", session.credential())
+                .param("w", session.workerId()).param("s", session.sessionId())
+                .param("window", properties.sessionExpiry().plus(CLAIM_LIMIT).plus(CLAIM_LIMIT).toMillis())
+                .query((rs, n) -> new Counts(rs.getInt("of_worker"), rs.getInt("of_credential"),
+                        rs.getLong("possible"), rs.getBoolean("current")))
+                .single();
     }
 
     /** Writes the start lines and builds the answer; holds no claim lock, so the next claim need not wait for it. */
-    private ClaimResult answer(Session session, Claimed claimed, long claimedAt) {
+    private ClaimResult answer(Session session, Claimed claimed) {
         if (claimed.samples() == null) {
             return new ClaimResult(List.of(), List.of(), 0, false, claimed.capped());
         }
+        long claimedAt = claimed.claimedAt();
         List<ClaimedTask> tasks = claimed.tasks();
         if (!tasks.isEmpty()) {
             writeStartLines(session, tasks);
