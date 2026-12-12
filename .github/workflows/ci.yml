@@ -39,15 +39,60 @@ jobs:
         with:
           node-version: "22"
           cache: pnpm
-          cache-dependency-path: web/pnpm-lock.yaml
+          cache-dependency-path: |
+            web/pnpm-lock.yaml
+            sdk/ts/pnpm-lock.yaml
+      # The dashboard links the SDK (link:../sdk/ts), whose own dependencies a link does not install.
+      - name: Install and build the SDK
+        working-directory: sdk/ts
+        run: pnpm install --frozen-lockfile && pnpm build
       - run: pnpm install --frozen-lockfile
       - run: pnpm lint
       - run: pnpm test
       - run: pnpm build
 
+  # The TypeScript SDK and the example twins (ADR 0011), on the oldest supported Node and the current LTS.
+  sdk:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        node: ["22.18.0", "24"]
+    defaults:
+      run:
+        working-directory: sdk/ts
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          package_json_file: sdk/ts/package.json
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+          cache: pnpm
+          cache-dependency-path: |
+            sdk/ts/pnpm-lock.yaml
+            examples/pnpm-lock.yaml
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm lint
+      - run: pnpm typecheck
+      - run: pnpm test
+      - run: pnpm build
+      - name: Install the examples (they import the built SDK)
+        working-directory: examples
+        run: pnpm install --frozen-lockfile
+      - name: Type-check the TypeScript examples
+        run: node node_modules/typescript/bin/tsc -p ../../examples/ts/tsconfig.json
+      - name: Compile a TypeScript example from the clean checkout
+        working-directory: .
+        run: node sdk/ts/dist/cli/main.js compile examples/ts/fanout-thumbnails.ts
+      - run: pnpm check-examples
+      - run: pnpm check-version
+      - run: pnpm emitted-sample --check
+      - run: pnpm check-package
+
   smoke:
     runs-on: ubuntu-latest
-    needs: [backend, web]
+    needs: [backend, web, sdk]
     env:
       # Read by docker-compose.yml and scripts/smoke.sh. A throwaway value for the CI stack, not a secret.
       FLOWYARD_API_TOKEN: ci-flowyard-operator-token-0123456789
@@ -57,6 +102,24 @@ jobs:
         run: docker compose up -d --build --wait --wait-timeout 180
       - name: Smoke test
         run: bash scripts/smoke.sh
+      - uses: pnpm/action-setup@v4
+        with:
+          package_json_file: sdk/ts/package.json
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: pnpm
+          cache-dependency-path: |
+            sdk/ts/pnpm-lock.yaml
+            examples/pnpm-lock.yaml
+      - name: SDK contract tests against the stack (ADR 0011)
+        env:
+          FLOWYARD_URL: http://localhost:8080
+          FLOWYARD_TOKEN: ${{ env.FLOWYARD_API_TOKEN }}
+        run: |
+          (cd sdk/ts && pnpm install --frozen-lockfile && pnpm build)
+          (cd examples && pnpm install --frozen-lockfile)
+          (cd sdk/ts && pnpm test:contract)
       - name: Dump logs
         if: failure()
         run: |
@@ -88,7 +151,9 @@ jobs:
         with:
           node-version: "22"
           cache: pnpm
-          cache-dependency-path: web/pnpm-lock.yaml
+          cache-dependency-path: |
+            web/pnpm-lock.yaml
+            sdk/ts/pnpm-lock.yaml
       - run: pnpm install --frozen-lockfile
       - name: Start stack
         working-directory: .
