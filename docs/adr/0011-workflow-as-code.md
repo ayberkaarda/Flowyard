@@ -671,24 +671,42 @@ Behaviour only; the screens are designed separately as an artboard before they a
 - **Workflows page.** The definition view gets a JSON / YAML switch. Copy and a new Download act on the format
   shown (`<name>-v<version>.json` or `<name>-v<version>.flowyard.yaml`). A note says the view is the stored form,
   with defaults filled in, so it is longer than the source it was registered from.
+- **Exact numbers on that page.** Today the page shows and copies `JSON.stringify` of a value the API client parsed
+  with `JSON.parse`, so an integer above 2^53 in an `input` (which the API stores exactly) is shown and copied
+  rounded, and a download of it would register as a *new* version. The page takes the definition's raw text from
+  the response instead (with `rawMember`, as the re-run panel does for params, ADR 0009) and feeds it to the SDK's
+  exact JSON reader; the JSON view, Copy, Download and the YAML emission all work from that value. This also fixes
+  the existing Copy.
 - No TypeScript view (turning a stored definition into builder code is left for later) and no execution of user
   code in the browser.
 - The YAML code is loaded only by these two pages: the `yaml` library must not be in the entry chunk (checked on
   the build manifest).
-- The web depends on the SDK through `"@flowyard/sdk": "link:../sdk/ts"`. The web image is then built from the
-  repository root (`docker-compose.yml`: `context: .`, `dockerfile: web/Dockerfile`, with a `.dockerignore`), and
-  the Dockerfile builds `sdk/ts` before `web`.
+- The web depends on the SDK through `"@flowyard/sdk": "link:../sdk/ts"`. A `link:` dependency does not install the
+  linked package's own dependencies, so every place that builds the web (the `web` and `e2e` jobs and the image)
+  runs `pnpm install --frozen-lockfile` and `pnpm build` in `sdk/ts` first.
+- **The web image is built from the repository root**: `docker-compose.yml` sets `context: .` and
+  `dockerfile: web/Dockerfile`. Following the convention of `api/Dockerfile.dockerignore` and
+  `worker/Dockerfile.dockerignore`, `web/Dockerfile.dockerignore` is an allowlist: it ignores `**`, then re-includes
+  `web/` and `sdk/ts/` sources and lockfiles, and excludes `node_modules` and `dist` below them again, so local
+  folders (build output, benchmark copies, editor and tooling folders, both `node_modules`) never enter the
+  context. The Dockerfile copies the two `package.json` and lockfile pairs first and installs both (a cached
+  layer), then copies the sources, builds `sdk/ts`, then `web`. `compose.ha.yml` inherits the web service and the
+  benchmark compose file does not start it, so neither changes. (Keeping `context: ./web` with
+  `additional_contexts: {sdk: ./sdk/ts}` would also work; the root context was chosen for consistency with the api
+  and worker images.)
 
 ## CI
 
-- **`backend`** (unchanged command): gains `DefinitionSchemaTest` (golden schema), `DefinitionSchemaConformanceIT`
-  (S1, S2, golden expectations), the strict-parsing and dry-run tests, the YAML 1.1 cross-check of the YAML
-  corpus (below) and the handler-input fixture test in `worker`.
-- **`sdk`** (new, no Docker, Node 22): `pnpm install --frozen-lockfile`, `lint`, `typecheck`, `test` (unit,
-  conformance), `build`, `check-generated` (types equal what the committed schema gives), `check-examples`,
-  `check-version`, and a check that `dependencies` is exactly `yaml` and the builder entry's output imports
-  nothing outside the package.
+- **`backend`** (unchanged command): gains `DefinitionSchemaTest` (golden schema), `DefinitionSchemaConformanceTest`
+  and its IT (S1, S2, patterns), the pinning, strict-parsing, no-leak and dry-run tests, and the YAML 1.1
+  cross-check of the YAML corpus and the emitted sample.
+- **`sdk`** (new, no Docker), on a Node matrix of `22.18.0` (the floor) and `24` (current LTS):
+  `pnpm install --frozen-lockfile`, `lint`, `typecheck` (including the type tests), `test` (unit, conformance),
+  `build`, `check-examples`, `check-version`, the emitted-sample check (the committed sample equals what the
+  emitter produces), a check that `dependencies` is exactly `yaml`, that `private` is true and that the builder
+  entry's output imports nothing outside the package, and the clean-checkout compile of `examples/ts`.
 - **`web`**: installs and builds `sdk/ts` first (the `link:` dependency), then as today; plus the entry-chunk check.
+  `cache-dependency-path` lists `web/pnpm-lock.yaml` and `sdk/ts/pnpm-lock.yaml`; the same in `e2e`.
 - **`smoke`**: after `scripts/smoke.sh`, sets up Node and runs the SDK's contract tests against the stack it already
   started (`FLOWYARD_URL`, `FLOWYARD_TOKEN` from the job's environment). No second stack.
 - **`e2e`**: a new Playwright spec, `workflow-as-code.spec.ts`.
@@ -809,7 +827,8 @@ SDK (`sdk/ts`, vitest):
 Dashboard:
 
 19. **Unit**: format switch and detection, compile errors and API violations marked on YAML lines, the download
-    file names and content.
+    file names and content; a stored definition whose `input` holds `9007199254740993` is shown, copied and
+    downloaded (JSON and YAML) with that exact literal.
 20. **Playwright** (`workflow-as-code.spec.ts`): register `fanout-thumbnails` as YAML through the Register page and
     see it created; Check the JSON version and see "unchanged"; on the Workflows page switch to YAML, download, and
     register the download: unchanged; a YAML with `on: yes` in an input shows `YAML_AMBIGUOUS_SCALAR` on its line.
