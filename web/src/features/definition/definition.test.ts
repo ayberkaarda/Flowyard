@@ -25,6 +25,7 @@ describe('definition format', () => {
   it('names downloads after the workflow, its version and the format', () => {
     expect(downloadName('etl-nightly', 3, 'json')).toBe('etl-nightly-v3.json');
     expect(downloadName('etl-nightly', 3, 'yaml')).toBe('etl-nightly-v3.flowyard.yaml');
+    expect(downloadName('a/b\nc', 1, 'json')).toBe('a_b_c-v1.json');
   });
 });
 
@@ -61,6 +62,10 @@ describe('exact text of a definition', () => {
     // Both read back to the stored value.
     expect(jsonEqual(yaml.compileYaml(asYaml?.text ?? '').value, value)).toBe(true);
     expect(jsonEqual(readJson(json?.text ?? '').value, value)).toBe(true);
+    // A line break in the name stays inside the comment.
+    const odd = definitionFile(value, 'etl\nname: injected', 3, 'yaml', yaml);
+    expect(odd?.text.split('\n')[0]).toBe('# etl name: injected version 3, stored form (defaults filled in)');
+    expect(jsonEqual(yaml.compileYaml(odd?.text ?? '').value, value)).toBe(true);
     // YAML needs the SDK's YAML half.
     expect(definitionFile(value, 'etl', 3, 'yaml', null)).toBeNull();
   });

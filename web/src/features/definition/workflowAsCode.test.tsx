@@ -1,11 +1,24 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { MemoryRouter } from 'react-router';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { App } from '../../App';
 import { storeToken } from '../../auth/token';
 import { Toaster } from '../../components/Toaster';
 import { FORMAT_STORAGE_KEY } from './format';
+
+// Counts compilations, so a test can tell a resend of what failed from a fresh compile of the editor text.
+const compiles = vi.hoisted(() => ({ count: 0 }));
+vi.mock('./text', async (importOriginal) => {
+  const original = await importOriginal<typeof import('./text')>();
+  return {
+    ...original,
+    compileDefinition: (...args: Parameters<typeof original.compileDefinition>) => {
+      compiles.count++;
+      return original.compileDefinition(...args);
+    },
+  };
+});
 
 const EXACT = '9007199254740993';
 const DEFINITION = `{"name":"etl","tasks":[{"key":"extract","handler":"sleep","dependsOn":[],"input":{"millis":500,"sinceOrderId":${EXACT}},"maxAttempts":3,"backoffMillis":1000,"maxBackoffMillis":60000,"timeoutMillis":3600000}]}`;
@@ -300,4 +313,113 @@ describe('Register page', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Try again' }));
     expect(await screen.findByText('Registered etl, version 4.')).toBeInTheDocument();
   });
+
+  it('lets a 409 be sent again as it is, but keeps a refused text refused', async () => {
+    let answer = 0;
+    routes['POST /api/workflows'] = () =>
+      answer++ === 0
+        ? { status: 409, type: 'application/problem+json', body: '{"title":"Conflict","status":409,"detail":"another registration won the version race"}' }
+        : { status: 201, body: '{"id":"w","name":"etl","version":4,"createdAt":"2026-12-12T00:00:00Z","definition":{"name":"etl","tasks":[]}}' };
+    renderAt('/workflows/new');
+    fireEvent.change(await screen.findByRole('textbox', { name: 'Definition JSON' }), { target: { value: DEFINITION } });
+    fireEvent.click(screen.getByRole('button', { name: 'Register' }));
+    expect(await screen.findByText('another registration won the version race')).toBeInTheDocument();
+    const register = screen.getByRole('button', { name: 'Register' });
+    expect(register).toBeEnabled();
+    fireEvent.click(register);
+    expect(await screen.findByText('Registered etl, version 4.')).toBeInTheDocument();
+    expect(posts.map((p) => p.body)).toEqual([DEFINITION, DEFINITION]);
+  });
+
+  it('does not lock the text after a 429', async () => {
+    routes['POST /api/workflows?dryRun=true'] = () => ({ status: 429, type: 'application/problem+json', body: '{"title":"Too many requests","status":429,"detail":"slow down"}' });
+    renderAt('/workflows/new');
+    fireEvent.change(await screen.findByRole('textbox', { name: 'Definition JSON' }), { target: { value: DEFINITION } });
+    fireEvent.click(screen.getByRole('button', { name: 'Check' }));
+    expect(await screen.findByText('slow down')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Check' })).toBeEnabled();
+    expect(screen.getByRole('button', { name: 'Register' })).toBeEnabled();
+  });
+
+  it('retries exactly the failed registration, and drops Try again once the text changes, a new send starts or the page is left', async () => {
+    routes['POST /api/workflows'] = () => 'network';
+    renderAt('/workflows/new');
+    const box = await screen.findByRole('textbox', { name: 'Definition JSON' });
+    fireEvent.change(box, { target: { value: DEFINITION } });
+    compiles.count = 0;
+    fireEvent.click(screen.getByRole('button', { name: 'Register' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Try again' }));
+    await waitFor(() => {
+      expect(posts).toHaveLength(2);
+    });
+    // The very body that failed, not a new compile of whatever the editor holds.
+    expect(posts[1]?.body).toBe(posts[0]?.body);
+    expect(compiles.count).toBe(1);
+
+    // An edit: what Try again would send is no longer what the editor shows.
+    await screen.findByRole('button', { name: 'Try again' });
+    fireEvent.change(box, { target: { value: `${DEFINITION} ` } });
+    expect(screen.queryByRole('button', { name: 'Try again' })).not.toBeInTheDocument();
+
+    // A new Register replaces it.
+    fireEvent.click(screen.getByRole('button', { name: 'Register' }));
+    await screen.findByRole('button', { name: 'Try again' });
+    expect(posts).toHaveLength(3);
+    expect(posts[2]?.body).toBe(`${DEFINITION} `);
+
+    // Leaving the page takes it along: nothing is registered from another page.
+    fireEvent.click(within(screen.getByRole('navigation', { name: 'Breadcrumb' })).getByRole('link', { name: 'Workflows' }));
+    await screen.findByRole('heading', { level: 1, name: 'Workflows' });
+    expect(screen.queryByRole('button', { name: 'Try again' })).not.toBeInTheDocument();
+    expect(posts).toHaveLength(3);
+  });
+
+  it("keeps its own format when another tab changes the remembered one", async () => {
+    renderAt('/workflows/new');
+    fireEvent.change(await screen.findByRole('textbox', { name: 'Definition JSON' }), { target: { value: DEFINITION } });
+    localStorage.setItem(FORMAT_STORAGE_KEY, 'yaml');
+    act(() => {
+      window.dispatchEvent(new StorageEvent('storage', { key: FORMAT_STORAGE_KEY, newValue: 'yaml' }));
+    });
+    expect(screen.getByRole('textbox', { name: 'Definition JSON' })).toHaveValue(DEFINITION);
+  });
+
+  it('announces the Check result in a live region', async () => {
+    routes['POST /api/workflows?dryRun=true'] = () => ({ body: `{"name":"etl","outcome":"new-version","version":4,"definition":${DEFINITION}}` });
+    renderAt('/workflows/new');
+    fireEvent.change(await screen.findByRole('textbox', { name: 'Definition JSON' }), { target: { value: DEFINITION } });
+    fireEvent.click(screen.getByRole('button', { name: 'Check' }));
+    const live = screen.getAllByRole('status').find((el) => el.getAttribute('aria-live') === 'polite' && el.classList.contains('sr-only'));
+    await waitFor(() => {
+      expect(live).toHaveTextContent('Passed the check. Registering makes version 4.');
+    });
+  });
+
+  it('indents on Tab, and lets Escape then Tab leave the editor', async () => {
+    renderAt('/workflows/new');
+    const box = await screen.findByRole('textbox', { name: 'Definition JSON' });
+    fireEvent.change(box, { target: { value: 'ab' } });
+    (box as HTMLTextAreaElement).setSelectionRange(1, 1);
+    expect(fireEvent.keyDown(box, { key: 'Tab' })).toBe(false);
+    expect(box).toHaveValue('a  b');
+    fireEvent.keyDown(box, { key: 'Escape' });
+    expect(fireEvent.keyDown(box, { key: 'Tab' })).toBe(true);
+    expect(box).toHaveValue('a  b');
+    // Only the next Tab: after it, Tab indents again.
+    expect(fireEvent.keyDown(box, { key: 'Tab' })).toBe(false);
+  });
+
+  it('never overwrites text typed while a format switch converts', async () => {
+    renderAt('/workflows/new');
+    const box = await screen.findByRole('textbox', { name: 'Definition JSON' });
+    fireEvent.change(box, { target: { value: DEFINITION } });
+    fireEvent.click(within(screen.getByRole('group', { name: 'Format' })).getByRole('button', { name: 'YAML' }));
+    expect(box).toHaveAttribute('readonly');
+    fireEvent.change(box, { target: { value: '{"name":"typed","tasks":[]}' } });
+    await waitFor(() => {
+      expect(box).not.toHaveAttribute('readonly');
+    });
+    expect(screen.getByRole('textbox', { name: 'Definition JSON' })).toHaveValue('{"name":"typed","tasks":[]}');
+  });
 });
+
