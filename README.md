@@ -187,6 +187,12 @@ Colour tokens for every task state, typography (IBM Plex Sans and Mono) and the 
 
 Optional modules built on top of the core engine. Each one has its own decision record or document, and none of them changes the guarantees of the core.
 
+### Workflow-as-code (M1)
+
+Definitions can be written as commented YAML or typed TypeScript and compiled to the JSON the API takes, with the SDK and `flowyard` CLI in `sdk/ts`. The compiler is strict on purpose: it accepts only YAML that every YAML version reads the same way (`on`, `0755` or `1e5` unquoted are refused with the fix, anchors and tags are refused, nothing is ever expanded), never adds defaults and keeps numbers exactly, so the same workflow in YAML, TypeScript or JSON registers as the same version. A JSON Schema generated from the Java model gives editors completion and inline errors, and `POST /workflows?dryRun=true` checks everything else (handlers, limits, cycles) without writing. Every example exists in all three notations, and CI proves that they compile to the same JSON and that the API stores them as the same version ([ADR-0011](docs/adr/0011-workflow-as-code.md), [docs/workflow-as-code.md](docs/workflow-as-code.md)).
+
+Try it: build the SDK (`cd sdk/ts && pnpm install && pnpm build`), then `FLOWYARD_TOKEN=... node sdk/ts/dist/cli/main.js register examples/yaml/fanout-thumbnails.flowyard.yaml`; registering `examples/fanout-thumbnails.json` afterwards reports the same version, unchanged.
+
 ### Triggers (M2)
 
 A trigger starts a run without an operator calling the run endpoint: a cron schedule or a signed webhook, pointed at a workflow (the latest version or a pinned one) with static run `params`. Schedules are fired by the leader replica in the configured IANA time zone, with a missed-run policy (`SKIP`, `RUN_ONCE` by default, or `RUN_ALL` up to a catch-up limit) and a fixed rule for daylight-saving gaps and repeats. A webhook is called at `POST /hooks/{triggerId}` with its own HMAC-SHA256 secret instead of the operator token, so the sending system never holds a credential that can do everything; the secret is shown once, encrypted at rest and rotated with a 24-hour grace period. Every firing locks the trigger row and is backed by a unique key, so a schedule slot or a delivery starts at most one run, even across a leader handover or a retried request.
@@ -405,8 +411,9 @@ Integration tests start PostgreSQL with Testcontainers, so Docker must be runnin
 One workflow, `ci`, runs on pull requests and on pushes to `main`, with a read-only token:
 
 - **backend:** JDK 21 and `./gradlew build`, including the container tests.
-- **web:** pnpm and Node 22, `pnpm install --frozen-lockfile`, then lint, tests and build.
-- **smoke:** after both, `docker compose up --wait` brings up the whole stack and `scripts/smoke.sh` checks it.
+- **web:** pnpm and Node 22, the SDK installed and built first (the dashboard links it), then `pnpm install --frozen-lockfile`, lint, tests and build.
+- **sdk:** on Node 22.18.0 and 24, the SDK's lint, type check, tests and build, then the example twins: type-checked, compiled from a clean checkout and compared with the committed JSON.
+- **smoke:** after those, `docker compose up --wait` brings up the whole stack, `scripts/smoke.sh` checks it and the SDK's contract tests register every example twin against it.
 - **e2e:** after smoke, the stack is started again and the Playwright tests run headless Chromium against it: a run to success with live updates and latency measurement, a rejected cycle, and a cancelled run.
 - **bench-smoke:** on pushes to `main`, a tiny `scripts/bench.sh` run (1 and 2 workers, 200 tasks) proves the benchmark still works; runner numbers are not comparable.
 
@@ -447,7 +454,7 @@ Optional modules ([Modules](#modules)):
 | M6 | Highly available control plane: several API replicas, leader election through a PostgreSQL advisory lock, shared stream tickets, failover demo (ADR-0007) | Done |
 | M7 | Chaos actions: kill a worker or stall the database from the dashboard, recovery timeline ([docs/chaos.md](docs/chaos.md)) | Done |
 | M9 | Claim plan view: `EXPLAIN ANALYZE` of the claim query on the Internals page | Done |
-| M1 | Workflow-as-code: a DSL or SDK to define workflows in code instead of JSON | Planned |
+| M1 | Workflow-as-code: a strict YAML profile and a TypeScript builder compiled to the JSON definition, a JSON Schema generated from the Java model, a `flowyard` CLI and a dry run (ADR-0011, [docs/workflow-as-code.md](docs/workflow-as-code.md)); dashboard YAML support to follow | In progress |
 | M8 | Polyglot worker: task handlers written in languages other than Java | Planned |
 
 ### Known limitations
@@ -470,11 +477,13 @@ Flowyard/
 ├── worker/                Worker: claim loop, heartbeats, task runner, handler registry, built-in handlers
 ├── common/                Shared execution SQL, retry policy, backoff, lease reaper, dead letters, cancellation, workflow validation
 ├── web/                   React dashboard (Vite, React Flow) and Playwright end-to-end tests
-├── examples/              Example workflow definitions (etl-15.json, fan-out examples)
+├── examples/              Example workflow definitions as JSON, with YAML (yaml/) and TypeScript (ts/) twins
+├── sdk/ts/                TypeScript SDK and flowyard CLI: YAML profile, builder, exact JSON model
+├── schema/                JSON Schema of a definition (generated) and the conformance corpora
 ├── scripts/               smoke.sh for a running stack, bench.sh benchmark, failover-demo.sh, database role setup
 ├── observability/         OTel collector, Prometheus, Tempo and Grafana configuration and dashboard
 ├── docs/                  API, deployment, execution model, definition format, observability, benchmarks, chaos, ADRs, screenshots
-├── .github/workflows/     CI: backend, web, compose smoke test, end-to-end tests, benchmark smoke run
+├── .github/workflows/     CI: backend, web, SDK, compose smoke and contract tests, end-to-end tests, benchmark smoke run
 ├── docker-compose.yml     PostgreSQL, api, worker and web, plus the observability profile
 ├── compose.ha.yml         Override for two API replicas and two workers
 └── build.gradle.kts       Gradle multi-module build
@@ -490,10 +499,11 @@ Flowyard/
 | [docs/execution-model.md](docs/execution-model.md) | Claim, heartbeats, attempt timeout, fencing, completion and promotion, retry policy, lease reaper, dead-letter queue, cancel, safety sweep, shutdown, settings, tests |
 | [docs/observability.md](docs/observability.md) | The `observability` profile, management ports, every metric, example PromQL queries, trace layout, switching tracing on and off |
 | [docs/benchmarks.md](docs/benchmarks.md) | Throughput, claim latency and recovery numbers, before and after ADR-0004, method, why throughput does not grow with workers, caveats |
-| [docs/adr/](docs/adr/) | Architecture decision records: [0001](docs/adr/0001-postgres-skip-locked-queue.md) PostgreSQL SKIP LOCKED as the task queue, [0002](docs/adr/0002-lease-fencing-tokens.md) leases, heartbeats and fencing tokens, [0003](docs/adr/0003-sse-over-websockets.md) Server-Sent Events for the live dashboard, [0004](docs/adr/0004-completion-without-run-lock.md) task completion without the run lock, [0005](docs/adr/0005-event-delivery-without-per-row-notify.md) event delivery without per-row `NOTIFY`, [0006](docs/adr/0006-dynamic-fan-out.md) dynamic fan-out and fan-in, [0007](docs/adr/0007-highly-available-control-plane.md) highly available control plane, [0008](docs/adr/0008-triggers.md) cron and webhook triggers, [0009](docs/adr/0009-run-replay.md) run replay and re-run from a node, [0010](docs/adr/0010-fair-scheduling.md) fair scheduling between tenants |
+| [docs/adr/](docs/adr/) | Architecture decision records: [0001](docs/adr/0001-postgres-skip-locked-queue.md) PostgreSQL SKIP LOCKED as the task queue, [0002](docs/adr/0002-lease-fencing-tokens.md) leases, heartbeats and fencing tokens, [0003](docs/adr/0003-sse-over-websockets.md) Server-Sent Events for the live dashboard, [0004](docs/adr/0004-completion-without-run-lock.md) task completion without the run lock, [0005](docs/adr/0005-event-delivery-without-per-row-notify.md) event delivery without per-row `NOTIFY`, [0006](docs/adr/0006-dynamic-fan-out.md) dynamic fan-out and fan-in, [0007](docs/adr/0007-highly-available-control-plane.md) highly available control plane, [0008](docs/adr/0008-triggers.md) cron and webhook triggers, [0009](docs/adr/0009-run-replay.md) run replay and re-run from a node, [0010](docs/adr/0010-fair-scheduling.md) fair scheduling between tenants, [0011](docs/adr/0011-workflow-as-code.md) workflow-as-code |
 | [docs/chaos.md](docs/chaos.md) | Chaos actions: turning them on, worker kill and database stall, events and timeline, abuse resistance, settings, tests |
 | [docs/triggers.md](docs/triggers.md) | Cron and webhook triggers: cron syntax, missed-run policies, time zones and daylight saving, webhook mappings and signing, secret and wrapping-key rotation, limits, status codes |
 | [docs/replay.md](docs/replay.md) | Run replay and re-run from a node: what is recorded, what the order means, live and at-rest runs, the scrubber, keys and deep links, retention and truncation, the re-run plan, idempotency, limits, settings, metrics, troubleshooting |
+| [docs/workflow-as-code.md](docs/workflow-as-code.md) | Workflow-as-code: the YAML profile and what it refuses, the TypeScript builder, the `flowyard` CLI and its exit codes, editor support, registering from CI |
 | [docs/scheduling.md](docs/scheduling.md) | Fair scheduling: tenants, priority and weights, how the fair share works, priority within a tenant, settings and the `fifo` policy, endpoints, metrics and the Tenants Grafana row, the Scheduling page, limits |
 
 ## Contributing
