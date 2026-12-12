@@ -13,7 +13,7 @@
 
 </div>
 
-> **Yayın öncesi.** Faz 0-5 tamamlandı: döngü tespitli, sürümlenen iş akışı tanımları, çalıştırmalar, SKIP LOCKED ile görev alma döngüsü, fencing'li tamamlama ve alt görevlerin terfisi, heartbeat ile yenilenen lease'ler, lease reaper, full-jitter backoff ile yeniden denemeler, yeniden kuyruğa alınabilen dead-letter kuyruğu, canlı olay akışı ve React dashboard; operatör token'ı ile kimlik doğrulama ve çalıştırma iptali; Faz 5'te de Prometheus metrikleri, OpenTelemetry trace'leri, bir Grafana dashboard'u, bir benchmark ve run kilidi olmadan görev tamamlama. Hepsi entegrasyon, container ve tarayıcı üzerinden uçtan uca testlerle kapsanıyor. Ardından ADR-0005'teki olay outbox'ı satır başına `NOTIFY`'ın yerini aldı. Sekiz isteğe bağlı modül de tamamlandı: YAML, TypeScript ve JSON Schema ile kod olarak iş akışı (M1), cron ve webhook tetikleyicileri (M2), dinamik fan-out/fan-in (M3), çalıştırma tekrarı ve bir düğümden yeniden çalıştırma (M4), kiracılar arasında adil zamanlama (M5), yüksek erişilebilir kontrol düzlemi (M6), kaos eylemleri (M7) ve claim planı görünümü (M9); bkz. [Modüller](#modüller). M8 planlanıyor. Ayrıntılar için [Proje durumu](#proje-durumu).
+> **Yayın öncesi.** Faz 0-5 tamamlandı: döngü tespitli, sürümlenen iş akışı tanımları, çalıştırmalar, SKIP LOCKED ile görev alma döngüsü, fencing'li tamamlama ve alt görevlerin terfisi, heartbeat ile yenilenen lease'ler, lease reaper, full-jitter backoff ile yeniden denemeler, yeniden kuyruğa alınabilen dead-letter kuyruğu, canlı olay akışı ve React dashboard; operatör token'ı ile kimlik doğrulama ve çalıştırma iptali; Faz 5'te de Prometheus metrikleri, OpenTelemetry trace'leri, bir Grafana dashboard'u, bir benchmark ve run kilidi olmadan görev tamamlama. Hepsi entegrasyon, container ve tarayıcı üzerinden uçtan uca testlerle kapsanıyor. Ardından ADR-0005'teki olay outbox'ı satır başına `NOTIFY`'ın yerini aldı. Dokuz isteğe bağlı modülün tamamı da tamamlandı: YAML, TypeScript ve JSON Schema ile kod olarak iş akışı (M1), cron ve webhook tetikleyicileri (M2), dinamik fan-out/fan-in (M3), çalıştırma tekrarı ve bir düğümden yeniden çalıştırma (M4), kiracılar arasında adil zamanlama (M5), yüksek erişilebilir kontrol düzlemi (M6), kaos eylemleri (M7), HTTP worker API'si konuşan Go ile yazılmış çok dilli worker (M8) ve claim planı görünümü (M9); bkz. [Modüller](#modüller). Ayrıntılar için [Proje durumu](#proje-durumu).
 
 **Göz atmaya değer:**
 
@@ -276,6 +276,16 @@ FLOWYARD_CHAOS_ENABLED=true docker compose up -d --build --wait --scale worker=2
 
 Eylemler, ayarlar ve kötüye kullanıma karşı önlemler: [docs/chaos.md](docs/chaos.md).
 
+### Çok dilli worker (M8)
+
+Worker'lar HTTP ve JSON konuşan herhangi bir dilde yazılabilir. API, kendi portunda, kendi kimlik bilgileri ve kendi veritabanı havuzuyla küçük bir worker API'si sunar ve her çağrı için Java worker'ın kendi claim ve sonuç kodunu çalıştırır: aynı adil claim, aynı tamamlama işlemi, aynı yeniden deneme politikası. Durumu koruyan her şeye sunucu karar verir (lease süresi, heartbeat aralığı, deneme zaman aşımı, yeniden denemeler, bırakma sınırı, çıktı denetimleri); her görev çağrısı lease token'ıyla fencing'lenir ve görevi alan worker'a bağlıdır; uzak bir worker veritabanı kimlik bilgisi tutmaz. `worker-go/`, üçüncü taraf bağımlılığı olmayan, Go ile yazılmış bir worker'dır; `echo`, `sleep`, `fail.randomly` ve `collect` handler'larını Java davranışıyla çalıştırır ve bu davranış iki dilin de koştuğu handler vektörleriyle sabitlenmiştir. Bir uygunluk paketi; çökme, duraklatma, yinelenen tamamlama, iptal, yeniden deneme, fan-out, zaman aşımı, kapanış ve kaybolan yanıt senaryolarını yalnız Go'dan oluşan ve karma worker filolarına karşı koşar. Denemek için:
+
+```sh
+bash scripts/polyglot.sh --scale worker=0
+```
+
+Protokol, kimlik bilgileri, TLS, karma filolar ve başka bir dilde worker yazmak: [docs/polyglot-worker.md](docs/polyglot-worker.md), [ADR-0012](docs/adr/0012-polyglot-worker.md).
+
 ### Claim planı görünümü (M9)
 
 *Internals* sayfası, worker'ın claim sorgusunu `EXPLAIN (ANALYZE, BUFFERS)` ile çalıştırır ve planı, sürelerini ve buffer sayılarını gösterir; claim'in `READY` görevler üzerindeki kısmi (partial) indeksi kullanıp kullanmadığını da söyler. Kullanıyorsa sorgu, tablo ne kadar geçmiş tutarsa tutsun yalnızca alınabilir satırlara dokunur. Ölçüm her zaman geri alınan bir transaction içinde yapılır: hiçbir şey alınmış ya da kilitli kalmaz. Aynı veri `GET /internals/claim-plan` ile de sunulur.
@@ -417,8 +427,10 @@ Tek bir workflow, `ci`, pull request'lerde ve `main` dalına yapılan push'larda
 - **backend:** JDK 21 ve `./gradlew build`, container testleri dahil.
 - **web:** pnpm ve Node 22, önce SDK kurulup derlenir (dashboard ona bağlıdır), ardından `pnpm install --frozen-lockfile`, lint, testler ve build.
 - **sdk:** Node 22.18.0 ve 24 üzerinde SDK'nın lint, tip denetimi, testleri ve build'i; ardından örneklerin YAML ve TypeScript ikizleri tip denetiminden geçer, temiz bir checkout'tan derlenir ve commit'lenmiş JSON ile karşılaştırılır.
-- **smoke:** bunlardan sonra `docker compose up --wait` bütün yığını ayağa kaldırır, `scripts/smoke.sh` kontrol eder ve SDK'nın sözleşme testleri her örnek ikizini ona karşı kaydeder.
+- **smoke:** bunlardan sonra `docker compose up --wait` bütün yığını ayağa kaldırır, `scripts/smoke.sh` kontrol eder ve SDK'nın sözleşme testleri her örnek ikizini ona karşı kaydeder; ardından `polyglot` profili fan-out örneklerini yalnız Go worker'larıyla ve karma bir filoyla çalıştırır.
 - **e2e:** smoke'tan sonra yığın yeniden başlatılır ve Playwright testleri ona karşı headless Chromium ile çalışır: canlı güncellemeler ve gecikme ölçümüyle başarıyla biten bir çalıştırma, reddedilen bir döngü ve iptal edilen bir çalıştırma.
+- **worker-go:** Go worker'ı: `gofmt`, `go vet`, race testleri, `govulncheck`, üçüncü taraf modül içermeyen bir modül grafiği, statik derleme.
+- **conformance:** protokol uygunluk senaryoları, yalnız Go'dan oluşan ve karma filolarla (yalnız Java filosu gecelik `conformance-nightly` workflow'unda).
 - **bench-smoke:** `main` dalına yapılan push'larda küçük bir `scripts/bench.sh` çalıştırması (1 ve 2 worker, 200 görev) benchmark'ın hâlâ çalıştığını gösterir; runner üzerindeki rakamlar karşılaştırılabilir değildir.
 
 Bir pull request ancak CI yeşilken birleştirilir.
@@ -459,7 +471,7 @@ Yığının tamamı için bir güvenlik incelemesi yapıldı ve bulguları düze
 | M7 | Kaos eylemleri: dashboard'dan bir worker'ı öldürmek ya da veritabanını durdurmak, kurtarma zaman çizelgesi ([docs/chaos.md](docs/chaos.md)) | Tamamlandı |
 | M9 | Claim planı görünümü: Internals sayfasında claim sorgusunun `EXPLAIN ANALYZE` çıktısı | Tamamlandı |
 | M1 | Kod olarak iş akışı: JSON tanımına derlenen katı bir YAML profili ve TypeScript builder, Java modelinden üretilen bir JSON Schema, `flowyard` CLI, deneme kaydı (dry run) ve dashboard'un Register ve Workflows sayfalarında Check ile YAML (ADR-0011, [docs/workflow-as-code.md](docs/workflow-as-code.md)) | Tamamlandı |
-| M8 | Çok dilli worker: Java dışındaki dillerde yazılmış görev handler'ları | Planlandı |
+| M8 | Çok dilli worker: kendi portunda worker kimlik bilgileriyle çalışan ve Java worker'ın claim ve sonuç kodunu kullanan bir HTTP worker API'si; `echo`, `sleep`, `fail.randomly` ve `collect` çalıştıran bir Go worker'ı; paylaşılan handler vektörleri ve yalnız Go ile karma filolara karşı koşan bir protokol uygunluk paketi (ADR-0012, [docs/polyglot-worker.md](docs/polyglot-worker.md)) | Tamamlandı |
 
 ### Bilinen sınırlamalar
 
@@ -483,7 +495,9 @@ Flowyard/
 ├── web/                   React dashboard (Vite, React Flow) ve Playwright uçtan uca testleri
 ├── examples/              JSON örnek iş akışı tanımları, YAML (yaml/) ve TypeScript (ts/) ikizleriyle
 ├── sdk/ts/                TypeScript SDK ve flowyard CLI: YAML profili, builder, birebir JSON modeli
-├── schema/                Bir tanımın JSON Schema'sı (üretilir) ve uygunluk derlemleri
+├── worker-go/             Worker API'sini konuşan Go worker'ı: claim döngüsü, denetçi, dört handler, metrikler
+├── conformance/           Protokol uygunluk senaryoları ve Java ile Go worker'larının paylaştığı handler vektörleri
+├── schema/                Bir tanımın JSON Schema'sı (üretilir), worker API'sinin OpenAPI belgesi ve uygunluk derlemleri
 ├── scripts/               Çalışan yığın için smoke.sh, bench.sh benchmark'ı, failover-demo.sh, veritabanı rollerinin kurulumu
 ├── observability/         OTel collector, Prometheus, Tempo ve Grafana yapılandırması ve dashboard'u
 ├── docs/                  API, dağıtım, yürütme modeli, tanım formatı, gözlemlenebilirlik, benchmark'lar, kaos, ADR'ler, ekran görüntüleri
@@ -505,11 +519,12 @@ Belgeler İngilizcedir.
 | [docs/execution-model.md](docs/execution-model.md) | Claim, heartbeat'ler, deneme zaman aşımı, fencing, tamamlama ve terfi, yeniden deneme politikası, lease reaper, dead-letter kuyruğu, iptal, güvenlik taraması, kapanış, ayarlar, testler |
 | [docs/observability.md](docs/observability.md) | `observability` profili, yönetim portları, bütün metrikler, örnek PromQL sorguları, trace yapısı, tracing'i açıp kapatma |
 | [docs/benchmarks.md](docs/benchmarks.md) | İş hacmi, claim gecikmesi ve kurtarma rakamları, ADR-0004 öncesi ve sonrası, yöntem, iş hacminin worker sayısıyla neden artmadığı, çekinceler |
-| [docs/adr/](docs/adr/) | Mimari karar kayıtları: [0001](docs/adr/0001-postgres-skip-locked-queue.md) görev kuyruğu olarak PostgreSQL SKIP LOCKED, [0002](docs/adr/0002-lease-fencing-tokens.md) lease'ler, heartbeat'ler ve fencing token'lar, [0003](docs/adr/0003-sse-over-websockets.md) canlı dashboard için Server-Sent Events, [0004](docs/adr/0004-completion-without-run-lock.md) run kilidi olmadan görev tamamlama, [0005](docs/adr/0005-event-delivery-without-per-row-notify.md) satır başına `NOTIFY` olmadan olay teslimi, [0006](docs/adr/0006-dynamic-fan-out.md) dinamik fan-out ve fan-in, [0007](docs/adr/0007-highly-available-control-plane.md) yüksek erişilebilir kontrol düzlemi, [0008](docs/adr/0008-triggers.md) cron ve webhook tetikleyicileri, [0009](docs/adr/0009-run-replay.md) çalıştırma tekrarı ve bir düğümden yeniden çalıştırma, [0010](docs/adr/0010-fair-scheduling.md) tenant'lar arasında adil zamanlama, [0011](docs/adr/0011-workflow-as-code.md) kod olarak iş akışı |
+| [docs/adr/](docs/adr/) | Mimari karar kayıtları: [0001](docs/adr/0001-postgres-skip-locked-queue.md) görev kuyruğu olarak PostgreSQL SKIP LOCKED, [0002](docs/adr/0002-lease-fencing-tokens.md) lease'ler, heartbeat'ler ve fencing token'lar, [0003](docs/adr/0003-sse-over-websockets.md) canlı dashboard için Server-Sent Events, [0004](docs/adr/0004-completion-without-run-lock.md) run kilidi olmadan görev tamamlama, [0005](docs/adr/0005-event-delivery-without-per-row-notify.md) satır başına `NOTIFY` olmadan olay teslimi, [0006](docs/adr/0006-dynamic-fan-out.md) dinamik fan-out ve fan-in, [0007](docs/adr/0007-highly-available-control-plane.md) yüksek erişilebilir kontrol düzlemi, [0008](docs/adr/0008-triggers.md) cron ve webhook tetikleyicileri, [0009](docs/adr/0009-run-replay.md) çalıştırma tekrarı ve bir düğümden yeniden çalıştırma, [0010](docs/adr/0010-fair-scheduling.md) tenant'lar arasında adil zamanlama, [0011](docs/adr/0011-workflow-as-code.md) kod olarak iş akışı, [0012](docs/adr/0012-polyglot-worker.md) çok dilli worker |
 | [docs/chaos.md](docs/chaos.md) | Kaos eylemleri: açma, worker öldürme ve veritabanını durdurma, olaylar ve zaman çizelgesi, kötüye kullanıma karşı önlemler, ayarlar, testler |
 | [docs/triggers.md](docs/triggers.md) | Cron ve webhook tetikleyicileri: cron sözdizimi, kaçırılan çalıştırma politikaları, saat dilimleri ve yaz saati, webhook eşlemeleri ve imzalama, sır ve şifreleme anahtarı yenileme, sınırlar, durum kodları |
 | [docs/replay.md](docs/replay.md) | Çalıştırma tekrarı ve bir düğümden yeniden çalıştırma: neyin kaydedildiği, sıranın anlamı, süren ve durulmuş çalıştırmalar, kaydırıcı, tuşlar ve doğrudan bağlantılar, saklama süresi ve kesme, yeniden çalıştırma planı, idempotency, sınırlar, ayarlar, metrikler, sorun giderme |
 | [docs/workflow-as-code.md](docs/workflow-as-code.md) | Kod olarak iş akışı: YAML profili ve neleri reddettiği, TypeScript builder, `flowyard` CLI ve çıkış kodları, editör desteği, CI'dan kayıt |
+| [docs/polyglot-worker.md](docs/polyglot-worker.md) | Çok dilli worker: worker API'si ve protokolü, worker kimlik bilgileri ve rotasyonu, TLS ve ağ yerleşimi, karma filolar ve handler kümesi, başka bir dilde worker yazmak, uygunluk paketi, Go worker'ının ayarları |
 | [docs/scheduling.md](docs/scheduling.md) | Adil zamanlama: kiracılar, öncelik ve ağırlıklar, adil payın işleyişi, kiracı içinde öncelik, ayarlar ve `fifo` politikası, uç noktalar, metrikler ve Grafana Tenants satırı, Scheduling sayfası, sınırlar |
 
 ## Katkı
