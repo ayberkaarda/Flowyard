@@ -27,6 +27,7 @@ public class CredentialSnapshot {
     private final Clock clock;
     private volatile Map<String, Credential> byName = Map.of();
     private volatile boolean loaded;
+    private volatile Thread reloader;
     private final Map<String, Long> touchedAt = new ConcurrentHashMap<>();
 
     public CredentialSnapshot(CredentialRepository repository, Clock clock) {
@@ -42,6 +43,30 @@ public class CredentialSnapshot {
             loaded = true;
         } catch (RuntimeException e) {
             log.warn("Could not reload the worker credentials (keeping the previous snapshot): {}", e.getMessage());
+        }
+    }
+
+    /** Starts reloading every {@link #RELOAD} on a daemon thread of its own. */
+    public void start() {
+        Thread thread = Thread.ofPlatform().name("worker-credentials").daemon().unstarted(() -> {
+            while (!Thread.currentThread().isInterrupted()) {
+                try {
+                    Thread.sleep(RELOAD);
+                } catch (InterruptedException e) {
+                    return;
+                }
+                reload();
+            }
+        });
+        reloader = thread;
+        thread.start();
+    }
+
+    /** Stops reloading. */
+    public void close() {
+        Thread thread = reloader;
+        if (thread != null) {
+            thread.interrupt();
         }
     }
 

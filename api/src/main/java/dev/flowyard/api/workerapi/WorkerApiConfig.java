@@ -10,9 +10,6 @@ import io.micrometer.core.instrument.MeterRegistry;
 import jakarta.servlet.DispatcherType;
 import java.time.Clock;
 import java.util.EnumSet;
-import java.util.concurrent.Executors;
-import java.util.concurrent.ScheduledExecutorService;
-import java.util.concurrent.TimeUnit;
 import org.apache.catalina.connector.Connector;
 import org.apache.coyote.AbstractProtocol;
 import org.apache.coyote.http11.AbstractHttp11Protocol;
@@ -99,17 +96,11 @@ class WorkerApiConfig {
             return new WorkerApiMetrics(registry);
         }
 
-        /** The credentials in memory, after the bootstrap credential (if any) was inserted; reloaded every 5 s. */
-        @Bean(destroyMethod = "shutdownNow")
-        ScheduledExecutorService credentialReloader(CredentialSnapshot snapshot) {
-            ScheduledExecutorService executor = Executors.newSingleThreadScheduledExecutor(
-                    Thread.ofPlatform().name("worker-credentials").daemon().factory());
-            executor.scheduleWithFixedDelay(snapshot::reload, CredentialSnapshot.RELOAD.toMillis(),
-                    CredentialSnapshot.RELOAD.toMillis(), TimeUnit.MILLISECONDS);
-            return executor;
-        }
-
-        @Bean
+        /**
+         * The credentials in memory, after the bootstrap credential (if any) was inserted; reloaded every 5 s on the
+         * snapshot's own daemon thread (not a ScheduledExecutorService bean, which would replace Spring's scheduler).
+         */
+        @Bean(destroyMethod = "close")
         CredentialSnapshot credentialSnapshot(WorkerApiDatabase database, WorkerApiProperties properties) {
             // A 2 s query timeout: a stalled database must not hold the reload (the previous snapshot stays).
             org.springframework.jdbc.core.JdbcTemplate timed =
@@ -124,6 +115,7 @@ class WorkerApiConfig {
             }
             CredentialSnapshot snapshot = new CredentialSnapshot(repository, Clock.systemUTC());
             snapshot.reload();
+            snapshot.start();
             return snapshot;
         }
 

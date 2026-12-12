@@ -265,7 +265,7 @@ public class WorkerApiService {
             return cancelled(lease.taskId()) ? CANCELLED : "lost";
         }
         if ("RUNNING".equals(bound.state()) && bound.overdue()) {
-            String result = recordTimeout(bound.task());
+            String result = recordTimeout(bound.task()).result();
             return SUCCEEDED.equals(result) || RETRY_SCHEDULED.equals(result) || DEAD.equals(result)
                     || RELEASED.equals(result) ? "timeout" : result.equals(CANCELLED) ? CANCELLED : "lost";
         }
@@ -332,7 +332,7 @@ public class WorkerApiService {
         }
         writeLines(session, bound.task(), lines);
         if (bound.overdueWithGrace()) {
-            return result(recordTimeout(bound.task()));
+            return recordTimeout(bound.task());
         }
         long started = System.nanoTime();
         String outcome = failures.capture(() -> outcomes.success(bound.task(), output, (level, message) -> {
@@ -419,10 +419,9 @@ public class WorkerApiService {
                 .param("id", taskId).query(Boolean.class).optional().orElse(false));
     }
 
-    private String recordTimeout(ClaimedTask task) {
-        TaskResult result = result(failures.capture(() -> outcomes.failure(task, FailureKind.ATTEMPT_TIMEOUT,
+    private TaskResult recordTimeout(ClaimedTask task) {
+        return result(failures.capture(() -> outcomes.failure(task, FailureKind.ATTEMPT_TIMEOUT,
                 "attempt timed out after " + task.timeoutMillis() + " ms")));
-        return result.result();
     }
 
     /**
