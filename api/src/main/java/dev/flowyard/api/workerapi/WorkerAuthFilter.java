@@ -95,7 +95,7 @@ public class WorkerAuthFilter extends OncePerRequestFilter {
         chain.doFilter(request, response);
     }
 
-    /** Gives the request's token back: the call claimed tasks or recorded an outcome. */
+    /** Gives the request's token back: the call claimed tasks (without reconciling) or recorded an outcome. */
     static void productive(HttpServletRequest request) {
         if (request.getAttribute(RATE) instanceof TokenBucket rate) {
             rate.giveBack();

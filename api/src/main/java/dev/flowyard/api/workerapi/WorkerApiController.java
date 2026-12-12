@@ -152,7 +152,9 @@ class WorkerApiController {
                 throw invalid("held lists more tasks than the session's concurrency");
             }
             ClaimResult result = service.claim(session, credential.maxLeases(), max, reconcile, held);
-            if (!result.tasks().isEmpty()) {
+            // A reconciling claim always counts: it can hand back and claim the same tasks for ever without spending an
+            // attempt, so the request rate is what bounds it.
+            if (!reconcile && !result.tasks().isEmpty()) {
                 WorkerAuthFilter.productive(request);
             }
             ObjectNode out = mapper.createObjectNode();

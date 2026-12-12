@@ -3,6 +3,7 @@ package dev.flowyard.api;
 import static org.assertj.core.api.Assertions.assertThat;
 
 import dev.flowyard.api.WorkerClient.Response;
+import java.util.List;
 import java.util.UUID;
 import org.junit.jupiter.api.Test;
 import org.springframework.test.context.TestPropertySource;
@@ -47,6 +48,38 @@ class WorkerApiLimitsIT extends WorkerApiITBase {
             refused += client.complete(last, "1").status() == 429 ? 1 : 0;
         }
         assertThat(refused).isPositive();
+    }
+
+    /** Handing back and claiming the same tasks again spends no attempt: the request rate has to end such a loop. */
+    @Test
+    void reconcilingClaimsCountAgainstTheRateEvenWhenTheyClaimTasks() {
+        WorkerClient client = new WorkerClient(workerPort.port(), newCredential("loop", 1));
+        assertThat(client.register("w", UUID.randomUUID(), 1).status()).isEqualTo(201);
+        startEchoTasks(1);
+        // What an honest worker does: the first claim of a session reconciles, and so does the one after a lost reply.
+        Response first = client.reconcile(1, List.of());
+        assertThat(first.body().path("tasks").size()).isEqualTo(1);
+        Response recovered = client.reconcile(1, List.of());
+        assertThat(recovered.body().path("tasks").size()).isEqualTo(1);
+        assertThat(recovered.body().path("tasks").get(0).path("attempt").asInt()).isEqualTo(1);
+        int claimed = 0;
+        int refused = 0;
+        for (int i = 0; i < 60; i++) {
+            Response response = client.reconcile(1, List.of());
+            if (response.status() == 429) {
+                refused++;
+            } else {
+                assertThat(response.status()).isEqualTo(200);
+                claimed += response.body().path("tasks").size();
+            }
+        }
+        assertThat(claimed).as("the loop does claim tasks").isPositive();
+        assertThat(refused).isPositive();
+        // Once the bucket has tokens again the same session goes on, and its outcome is recorded.
+        sleep(1000);
+        Response after = client.reconcile(1, List.of());
+        assertThat(after.body().path("tasks").size()).isEqualTo(1);
+        assertThat(client.complete(after.body().path("tasks").get(0), "1").result()).isEqualTo("succeeded");
     }
 
     @Test
