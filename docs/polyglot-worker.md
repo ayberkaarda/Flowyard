@@ -82,17 +82,20 @@ curl -s -X POST -H "Authorization: Bearer $FLOWYARD_API_TOKEN" \
   `expiresAt` is checked on every request. The tasks a revoked credential's workers hold are not released by the API
   (a handler may still be running): their leases expire and the reaper reclaims them, spending the attempt. Drain the
   workers before revoking when that matters.
-- **Limits:** `maxLeases` live leases per credential (set at creation, default 256); a session holds at most its
-  `concurrency`; 200 requests per second per credential and replica; 1,000 task log lines per second per credential
-  and replica; 10,000 log lines per attempt; at most 4 requests with a body over 64 KiB, and separately at most 4
-  fan-in reads, at once per replica (`429` beyond). These two bounds are per replica, not per credential: one busy
-  credential can take every permit, and other credentials' large calls then get `429` and retry. 512 connections on
-  the worker port.
-- **Claims of one credential are serialised cluster-wide**, so the lease caps hold across sessions and replicas: one
-  at a time per replica (waiting in memory, holding no database connection), and one at a time across replicas (a
-  database try-lock; a claim that misses it gets an empty answer and its worker backs off). A fleet that needs many
-  claims in parallel, for example many workers on several replicas, should use several credentials. Failed authentications beyond 200 per second and replica are answered
-  after a delay (never a valid token).
+- **Limits that follow the work:** a credential holds at most `maxLeases` live leases (set at creation, default 256)
+  and a session at most its `concurrency`. Calls that claim tasks or record an outcome are bounded by that and have no
+  rate limit. Every other call (empty claims, heartbeats, log and fan-in calls, repeats, refused outcomes) counts
+  against a rate per credential and replica: 200 per second plus one per lease of `maxLeases`, burst twice that, then
+  `429`.
+- **Task logs:** 10,000 lines per attempt, and 1,000 lines per second per credential and replica (burst twice that),
+  which the first 10 lines of each attempt do not count against.
+- **Per replica, shared by all credentials:** at most 4 requests with a body over 64 KiB, and separately at most 4
+  fan-in reads, at once (`429` beyond; one busy credential can take every permit, others then retry); 512 connections
+  on the worker port; failed authentications beyond 200 per second are answered after a delay (never a valid token).
+- **`maxLeases` and throughput:** size it to at least the sum of the concurrencies of the workers that share the
+  credential (the default fits 32 workers of 8 slots). Up to that sum the workers claim in parallel. Beyond it the
+  credential's claims run one at a time across all replicas, because its leases must be counted: still correct, but
+  slower for very short tasks. `flowyard_worker_api_claim_transaction_seconds{mode="serialised"}` shows it happening.
 - **Bootstrap:** `FLOWYARD_WORKER_API_BOOTSTRAP_TOKEN` (a full token) is inserted at startup when its name is free;
   it never replaces a stored digest or clears a revocation. The compose default (`compose`) is public knowledge:
   revoke it, or set another value, before the worker port is reachable by anyone else.

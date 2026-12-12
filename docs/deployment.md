@@ -28,7 +28,9 @@ when the data volume is first initialised; changing them later means `ALTER ROLE
   `FLOWYARD_WORKER_API_ADDRESS` (default `127.0.0.1`). As soon as it is reachable from outside the host or a private
   network, put a TLS reverse proxy in front of it. Worker credentials travel in a header; change or revoke the
   public compose bootstrap credential (`FLOWYARD_WORKER_API_BOOTSTRAP_TOKEN`) before anyone else can reach the port.
-  With the worker API on, each API replica opens 8 more database connections (`FLOWYARD_WORKER_API_DB_POOL_SIZE`).
+  With the worker API on, each API replica opens up to 8 more database connections (`FLOWYARD_WORKER_API_DB_POOL_SIZE`). Fleets of very
+  short tasks finish somewhat more per second with 16; count them against PostgreSQL's `max_connections` (100 by
+  default) together with 20 per Java worker.
 - The management ports (API `9464`, worker `9465`) serve the Prometheus scrape (`/actuator/prometheus`) **without
   authentication**. They are only reachable inside the compose network and must never be published; scrape them
   from a Prometheus on the same private network ([observability.md](observability.md)). A negative

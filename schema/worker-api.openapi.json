@@ -1388,7 +1388,8 @@
             "type": "boolean"
           },
           "capped": {
-            "type": "boolean"
+            "type": "boolean",
+            "description": "Fewer tasks than max were asked of the queue: the session's concurrency, the credential's maxLeases or the batch limit is reached, or the claim did not get its turn in time."
           }
         },
         "required": [

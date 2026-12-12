@@ -44,9 +44,13 @@ Names as Prometheus shows them. Worker meters carry a `worker_id` label and a `w
 the Go worker of [polyglot-worker.md](polyglot-worker.md), which exports the Java worker's claim, completion,
 heartbeat, busy-slot, queue-wait and task-duration meters with the same names and bucket boundaries on its own
 management port, `9466`, at `/metrics`). With the worker API on, the API adds
-`flowyard_worker_api_requests_seconds{call, result}` (every worker API call; `result` is the task result or the HTTP
+`flowyard_worker_api_requests_seconds{call, result}` (every worker API call; a claim is `claimed`, `empty` or `capped`; `result` is the task result or the HTTP
 status class) and `flowyard_worker_api_rejected_total{reason}` (`unauthorized`, `auth_throttled`, `rate_limited`,
-`too_large`, `invalid`, `log_budget`, `large_bodies`). The API may run as several replicas
+`too_large`, `invalid`, `log_budget`, `large_bodies`,
+`log_rate`), `flowyard_worker_api_claim_wait_seconds{mode}` and `flowyard_worker_api_claim_transaction_seconds{mode}`
+(`parallel`, or `serialised` when a credential's workers have more slots than its `maxLeases`), and the `hikaricp_*`
+meters of the worker API's own pool with `pool="worker-api"`. A growing `hikaricp_connections_acquire_seconds` there
+means the pool is the limit. The API may run as several replicas
 ([deployment.md](deployment.md#several-api-replicas)), each scraped on its own: per-replica counters (reaper,
 retries, events) are summed as before, the database gauges are exported by the control-plane leader only and are
 aggregated with `max by (state)`, so the seconds in which two replicas overlap during a failover cannot double a
