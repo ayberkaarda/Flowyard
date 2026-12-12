@@ -639,6 +639,49 @@ public final class ExecutionSql {
                 lease_until = NULL, lease_token = NULL, worker_id = NULL, release_count = 0, updated_at = now()
             WHERE id = :id AND lease_token = :leaseToken AND state = 'RUNNING'""";
 
+    /**
+     * {@link #LOCK_FAILED_ATTEMPT} for many tasks: locks, in ascending id, those still held with their token and with
+     * attempts left, and tags the transaction with the failure reason. Parameters: {@code ids} and
+     * {@code leaseTokens} (PostgreSQL uuid array literals of the same length), {@code reason}.
+     */
+    public static final String LOCK_FAILED_ATTEMPTS = """
+            SELECT t.id, t.run_id, t.lease_token, t.attempt, t.max_attempts, t.backoff_base_ms, t.backoff_cap_ms,
+                   set_config('flowyard.history_failure', :reason, true) AS history_failure
+            FROM task_instance t
+            WHERE (t.id, t.lease_token) IN (SELECT f.id, f.token
+                                            FROM unnest(CAST(:ids AS uuid[]), CAST(:leaseTokens AS uuid[]))
+                                                AS f(id, token))
+              AND t.state = 'RUNNING' AND t.attempt < t.max_attempts
+            ORDER BY t.id
+            FOR NO KEY UPDATE OF t""";
+
+    /**
+     * {@link #SCHEDULE_RETRY} for many tasks, each with its own delay, for rows locked by
+     * {@link #LOCK_FAILED_ATTEMPTS}. Parameters: {@code ids}, {@code leaseTokens}, {@code delays} (array literals of
+     * the same length), {@code error}.
+     */
+    public static final String SCHEDULE_RETRIES = """
+            UPDATE task_instance t
+            SET state = 'READY', available_at = now() + f.delay * interval '1 millisecond', error = :error,
+                lease_until = NULL, lease_token = NULL, worker_id = NULL, release_count = 0, updated_at = now()
+            FROM unnest(CAST(:ids AS uuid[]), CAST(:leaseTokens AS uuid[]), CAST(:delays AS bigint[]))
+                AS f(id, token, delay)
+            WHERE t.id = f.id AND t.lease_token = f.token AND t.state = 'RUNNING'""";
+
+    /**
+     * The log lines of {@link #SCHEDULE_RETRIES}, unfenced like {@link #INSERT_LOG_LOCKED}. Parameters: {@code ids},
+     * {@code attempts}, {@code maxAttempts}, {@code delays} (array literals of the same length), {@code reason},
+     * {@code error}.
+     */
+    public static final String INSERT_RETRY_LOGS = """
+            INSERT INTO task_log (task_instance_id, attempt, level, message)
+            SELECT f.id, f.attempt, 'WARN',
+                   left('attempt ' || f.attempt || ' of ' || f.max_attempts || ' failed (' || CAST(:reason AS text)
+                        || '): ' || CAST(:error AS text) || '; retry in ' || f.delay || ' ms', %d)
+            FROM unnest(CAST(:ids AS uuid[]), CAST(:attempts AS int[]), CAST(:maxAttempts AS int[]),
+                        CAST(:delays AS bigint[])) WITH ORDINALITY AS f(id, attempt, max_attempts, delay, n)
+            ORDER BY f.n""".formatted(AttemptFailures.MAX_ERROR_CHARS);
+
     /** Terminal failure after the last attempt. Parameters: {@code id}, {@code leaseToken}, {@code error}. */
     public static final String MARK_DEAD = """
             UPDATE task_instance

@@ -1,9 +1,13 @@
 package dev.flowyard.common.execution;
 
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.function.Function;
 import java.util.random.RandomGenerator;
+import java.util.stream.Collectors;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.transaction.support.TransactionSynchronization;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
@@ -135,6 +139,57 @@ public final class AttemptFailures {
                 + kind + "): " + message + "; retry in " + delay + " ms");
         afterCommit(() -> listener.retryScheduled(kind));
         return new Outcome(Result.RETRY_SCHEDULED, number, maxAttempts, delay);
+    }
+
+    /**
+     * {@link #record} for many attempts that failed for the same reason, in three statements however many there are.
+     * Only attempts whose task is still held with their token and has attempts left are recorded, as scheduled
+     * retries; the others are left alone (a last attempt needs the run lock before any task row, so it goes through
+     * {@link #record} in a transaction of its own). Must run inside a transaction, which may hold locks on these task
+     * rows already if it took them in ascending id. Returns the tasks whose retry was scheduled.
+     */
+    public List<UUID> recordRetries(List<FailedAttempt> attempts, FailureKind kind, String error) {
+        if (attempts.isEmpty()) {
+            return List.of();
+        }
+        String message = storable(error == null || error.isBlank() ? kind.name() : error);
+        List<Map<String, Object>> rows = jdbc.sql(ExecutionSql.LOCK_FAILED_ATTEMPTS)
+                .param("ids", array(attempts, FailedAttempt::taskId))
+                .param("leaseTokens", array(attempts, FailedAttempt::leaseToken))
+                .param("reason", kind.name())
+                .query().listOfRows();
+        if (rows.isEmpty()) {
+            return List.of();
+        }
+        List<Long> delays = new ArrayList<>();
+        synchronized (random) {
+            for (Map<String, Object> row : rows) {
+                delays.add(Backoff.fullJitterMillis(((Number) row.get("attempt")).intValue(),
+                        ((Number) row.get("backoff_base_ms")).longValue(),
+                        ((Number) row.get("backoff_cap_ms")).longValue(), random));
+            }
+        }
+        jdbc.sql(ExecutionSql.SCHEDULE_RETRIES)
+                .param("ids", array(rows, row -> row.get("id")))
+                .param("leaseTokens", array(rows, row -> row.get("lease_token")))
+                .param("delays", array(delays, delay -> delay))
+                .param("error", message)
+                .update();
+        jdbc.sql(ExecutionSql.INSERT_RETRY_LOGS)
+                .param("ids", array(rows, row -> row.get("id")))
+                .param("attempts", array(rows, row -> row.get("attempt")))
+                .param("maxAttempts", array(rows, row -> row.get("max_attempts")))
+                .param("delays", array(delays, delay -> delay))
+                .param("reason", kind.name())
+                .param("error", message)
+                .update();
+        afterCommit(() -> rows.forEach(row -> listener.retryScheduled(kind)));
+        return rows.stream().map(row -> (UUID) row.get("id")).toList();
+    }
+
+    /** A PostgreSQL array literal of uuids or numbers, which need no quoting. */
+    private static <T> String array(List<T> items, Function<T, Object> value) {
+        return items.stream().map(item -> value.apply(item).toString()).collect(Collectors.joining(",", "{", "}"));
     }
 
     /**
