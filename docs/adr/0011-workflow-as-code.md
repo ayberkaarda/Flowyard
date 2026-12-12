@@ -181,9 +181,10 @@ YAML support shows the same values the compiler produces.
 | Duplicate key in any mapping, `input` included (compared after resolution, so `a` and `"a"` are duplicates) | `YAML_DUPLICATE_KEY` | YAML forbids them; some libraries keep the last one. |
 | Complex key (`? [a, b]`), or a plain key that resolves to a non-string (`200:`, `true:`) | `YAML_NON_STRING_KEY` | JSON object members are strings. `"200":` is fine. |
 | Empty document, or a root that is not a mapping | `YAML_ROOT` | A definition is an object. |
-| U+0085, U+2028 or U+2029 written raw anywhere | `YAML_LINE_BREAK` | Line breaks in YAML 1.1, ordinary characters in 1.2. Write them as ` ` inside a double-quoted string. |
+| U+0085, U+2028 or U+2029 written raw anywhere | `YAML_LINE_BREAK` | Line breaks in YAML 1.1, ordinary characters in 1.2. Write them as the escapes `\\u0085`, `\\u2028` and `\\u2029` inside a double-quoted string. |
 | A byte sequence that is not UTF-8, or a byte order mark other than a leading UTF-8 one | `INVALID_ENCODING` | YAML also allows UTF-16 and UTF-32; the profile does not. |
 | A lone surrogate from a `\uD800` escape | `INVALID_ENCODING` | Cannot be encoded as UTF-8, so cannot be sent. |
+| The escapes `\/` and backslash-tab in a double-quoted scalar | `YAML_ESCAPE` | Added in YAML 1.2 for JSON compatibility; YAML 1.1 does not define them, and a 1.1 reader refuses the file. Write `/` and `\t`. |
 | Syntax errors of the parser (tabs as indentation, unclosed flow collections, bad indentation) | `YAML_SYNTAX` | Reported with the parser's message and position. |
 
 A plain scalar starting with `{` or `[` is a flow collection in YAML, so the idempotency key template
@@ -199,6 +200,7 @@ The compiler's limits bound what one call can cost; within them its output is ex
 | Source size | 1 MiB (the API's default `max-body-bytes`; `--max-bytes` raises it) | `TOO_LARGE` |
 | Nesting depth of collections | 64 (a definition needs about 6 plus the depth of its `input`) | `TOO_DEEP` |
 | Length of a number literal | 1,000 characters, the longest the API's JSON parser accepts by default (Jackson's `StreamReadConstraints`; checked at implementation) | `NUMBER_TOO_LONG` |
+| Magnitude of a number with a fraction or exponent | Within the finite `double` range; the API binds such numbers in `input` as `Double` and would store an overflow as the string `"Infinity"` (see [Strict definition parsing](#strict-definition-parsing)) | `NUMBER_OUT_OF_RANGE` |
 | Compiled JSON size | Reported, not enforced: the API's `413` decides | |
 
 The depth limit is checked while walking the parse tree with an explicit stack. Should the parser library itself
@@ -214,14 +216,25 @@ run) answers with violations, the CLI and the dashboard look up each violation's
 present in the source (a missing `dependsOn` maps to its task), and show the YAML line. A malformed-body `detail`
 (`tasks[0].depends_on: unknown field`) is mapped the same way through its leading path.
 
+The API's paths are not escaped: `FanOutTemplate` and the validator join member names with `.` and indexes with
+`[n]`, so an `input` key containing `.` or `[` makes a path ambiguous (`tasks[0].input.a.b` is member `a.b` or
+member `b` of `a`). The lookup therefore matches the path segment by segment against the source tree and uses the
+longest prefix that resolves to exactly one node; when even `tasks[i]` is ambiguous or absent it falls back to the
+line of the task (or of `tasks`). The compiler's own error paths are built the same way, so they are equally
+readable, and the line and column of a compile error come from the node itself, never from a path lookup.
+
 ### Emitting YAML
 
 `export` and the dashboard turn a JSON value into YAML with the SDK's own emitter (block style, two-space indent,
 members in their JSON order). A string is written plain only when the profile would read the plain text back as
-the same string; otherwise it is written double-quoted with JSON escapes (valid YAML 1.2 double-quoted syntax,
-including `\/`), as are empty strings, strings with leading or trailing spaces, line breaks, `: `, ` #`, a leading
-indicator character, and every refused or number-like form. Numbers are written with their literal. A property
-test requires `compile(emit(v))` to equal `v` (see [Tests](#tests-that-must-exist)).
+the same string; otherwise it is written double-quoted, as are empty strings, strings with leading or trailing
+spaces, line breaks, `: `, ` #`, a leading indicator character, and every refused or number-like form. Inside
+double quotes the emitter uses only escapes that YAML 1.1 and 1.2 both define: `\"`, `\\`, `\n`, `\t`, `\r`,
+`\b`, `\f` and `\uXXXX` for other control characters and for U+0085, U+2028 and U+2029; never `\/` (JSON does not
+require it, and YAML 1.1 does not define it). Numbers are written with their literal. A property test requires
+`compile(emit(v))` to equal `v`, and a sample of the emitted documents is also read by a YAML 1.1 implementation
+(see [Tests](#tests-that-must-exist)), so "means the same to a 1.1 reader" is checked for the emitter's output,
+not only for hand-written input.
 
 ## JSON Schema
 
@@ -748,7 +761,10 @@ API (`api`, Testcontainers as usual):
    in the corpus why it is refused (its YAML 1.1 reading, its YAML 1.2 core reading, or only a spelling JSON does
    not have); the test checks the recorded YAML 1.1 reading against SnakeYAML, so the table's claims about YAML 1.1
    are measured, not assumed. (Implementations differ from the 1.1 spec's regular expressions in places, such as
-   `1.2.3`; the profile refuses what either the spec or a common implementation reads as non-string.)
+   `1.2.3`; the profile refuses what either the spec or a common implementation reads as non-string.) The same
+   test reads the YAML twins of the examples and 1,000 documents emitted by the SDK's emitter (a fixed-seed sample
+   of test 10's values, committed under `schema/conformance/yaml/emitted/` by an SDK script and checked current in
+   the `sdk` job) and requires each to equal its JSON under SnakeYAML.
 SDK (`sdk/ts`, vitest):
 
 8. **Profile conformance**: every case in `schema/conformance/yaml/` gives its expected JSON or its error code,
@@ -759,10 +775,12 @@ SDK (`sdk/ts`, vitest):
 10. **Emitter property**: `compile(emit(v))` equals `v` for 10,000 generated JSON values (fixed seed), with strings
     drawn from a list of hard cases (`yes`, `No`, `~`, `null`, `""`, `" a"`, `"a "`, `a: b`, `a #b`, `- x`,
     `? x`, `0755`, `1e5`, `1_000`, `2026-12-12`, `1:30`, `.inf`, `<<`, `=`, `{runId}`, `*x`, `&x`, `!x`, `%x`,
-    `@x`, a backtick, U+2028, U+0085, tabs, line breaks, astral characters) mixed with random text.
-11. **Exact numbers**: `9007199254740993`, `0.1000000000000000055`, `-0`, `1.0e+400` keep their literals through
-    the JSON reader, the profile and the emitter; the builder refuses `NaN`, `Infinity`, unsafe integers and lone
-    surrogates with paths, and `exact()` writes its literal.
+    `@x`, a backtick, `/`, U+2028, U+0085, tabs, line breaks, astral characters) mixed with random text; no
+    emitted document contains `\/`.
+11. **Exact numbers**: `9007199254740993`, `0.1000000000000000055`, `-0`, `1.0e+300` keep their literals through
+    the JSON reader, the profile and the emitter; `1.0e+400` is `NUMBER_OUT_OF_RANGE`; the builder refuses `NaN`,
+    `Infinity`, unsafe integers and lone surrogates with paths, and `exact()` writes its literal (and refuses one
+    out of range).
 12. **Duplicates**: duplicate keys in YAML and duplicate members in JSON sources are refused with the path of the
     second occurrence.
 13. **Security inputs** (each must end in the stated error within 2 s, with no uncaught exception): a billion-laughs
@@ -775,7 +793,8 @@ SDK (`sdk/ts`, vitest):
     preserved; no `null` is ever emitted; `workflow()` lists every problem; a workflow built by a second copy of the
     SDK module is recognised by the brand, and a newer format version is refused.
 16. **Source map**: API violation paths (including `tasks`, `tasks[3].dependsOn` when absent, `scheduling.tenant`
-    and `detail` paths) map to the expected YAML lines.
+    and `detail` paths) map to the expected YAML lines; `input` keys containing `.` and `[` map to the longest
+    unambiguous prefix, and to the task line when nothing below it is unambiguous.
 17. **CLI** (against a local stub server): argument errors (exit 2); the token rules (no `--token`; the token file's
     trailing line break trimmed; refusal for plain `http` to a non-loopback host without the opt-in, with
     `localhost`, `127.0.0.2` and `[::1]` allowed and a host name resolving to `127.0.0.1` refused; no redirect
