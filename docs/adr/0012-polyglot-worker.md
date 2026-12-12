@@ -226,7 +226,8 @@ call gets the same kind of answer as the first. HTTP errors are reserved for the
   same incarnation registering again (a lost reply) gets the same session back. This is stronger than the Java
   worker's warning, because two processes under one id could hand back each other's tasks through reconciliation.
 - **Response** (`201`): `sessionId`, `workerId`, `leaseMillis` (30,000), `heartbeatMillis` (10,000),
-  `pollMillis` (200), `maxPollMillis` (2,000), `maxClaimBatch` (32), `maxOutputBytes`, `maxLogLinesPerCall`,
+  `pollMillis` (200, `flowyard.worker-api.poll-interval`), `maxPollMillis` (2,000,
+  `flowyard.worker-api.max-poll-interval`), `maxClaimBatch` (32), `maxOutputBytes`, `maxLogLinesPerCall`,
   `maxLogMessageChars`, `features` (empty). The worker must use these values; it has no lease setting of its own.
 - `concurrency` (1 to `maxClaimBatch`) is the session's live-lease cap (see [Claim](#claim)).
 - **Replaced and ended sessions** still resolve for *task calls* of the same credential (their rows are kept until
@@ -901,17 +902,20 @@ API, which shares the host's CPUs with PostgreSQL in the benchmark.
 
 | # | Gate | Kind | Measured |
 |---|---|---|---|
-| B2 | The extraction costs the Java worker nothing: the full existing gate suite (`scripts/bench.sh --gate`, every case of ADR 0009 and 0010, F1 to F7, held snapshot) passes against `main` at the existing thresholds and kinds, with the worker API enabled and no remote worker. | Hard, manual (A10) | `scripts/bench/baseline.sh main` and `--gate --label branch`, `compare.sh` |
+| B2 | The Java worker and the API pay nothing: the full existing gate suite (`scripts/bench.sh --gate`, every case of ADR 0009 and 0010, F1 to F7, held snapshot) passes against `main` at the existing thresholds and kinds. Run **twice**: (a) on the extraction's pull request (part 1: the Java worker change only; the worker API does not exist yet), and (b) on the final M8 pull request with the worker API enabled and idle (no remote worker), because the later changes (second connector, filters, worker pool) live in the API process the history and settle cases measure. | Hard, manual (A10) | `scripts/bench/baseline.sh main` and `--gate --label branch`, `compare.sh` |
 | B1 | Go-only tasks/s against Java-only tasks/s with the same slots (2,000 and 8,000 `echo` tasks; 4 and 8 workers of 8 slots), 5 repetitions. | Report only, with a sanity floor of 0.5x (below it the design is broken and M8 is not done) | Gate mode with `--worker-kind go` and `--worker-kind java`; tasks/s from database timestamps only |
-| B3 | Claim-to-start latency on a chain probe (each task's `started_at - available_at`, root left out, 30 links): Go p50 at most Java p50 plus 50 ms. | Hard, manual (A10) | A chain probe added to gate mode, per worker kind |
+| B3 | Chain step time on a chain probe of 30 `echo` links, 1 worker of 8 slots per kind: for each link, `child.finished_at - parent.finished_at` (the root left out). It covers the poll wait, the claim, the response's HTTP hop, the handler, the `complete` request's hop and the commit, so the remote path's whole extra cost per step is in it. p50 and p99 per kind. | Report only | A chain probe added to gate mode, per worker kind |
 
-The report of B1 records the API's CPU share, worker API pool waits and database wait events, so that a later real
-threshold (set under Deviations after the first measurement) has a basis. Bench changes: `compose.bench.yml` gains
-the Go service (with the bootstrap credential and the narrowed handler set for its runs); `--worker-kind
-java|go|mixed`; gate mode gains the chain probe; metric scraping (`completion_buckets`) stays Java-only because the
-distroless Go image has no `curl` and B1 and B3 need only database timestamps; the recovery case keeps matching Java
-workers only (C2 covers remote recovery). `compare.sh` gains a cross-kind comparison for B3 and a `floor:0.5` kind
-for B1.
+For B1 and B3 the bench sets the worker API's poll settings to the Java workers' values in gate mode
+(`flowyard.worker-api.poll-interval` and `max-poll-interval`, sent to the Go worker as `pollMillis` and
+`maxPollMillis`; the Java workers run with `max-poll-interval` 200 ms in gate mode), so the kinds differ only in
+transport. The report of B1 records the API's CPU share, worker API pool waits and database wait events, so that a
+later real threshold (set under Deviations after the first measurement) has a basis. Bench changes:
+`compose.bench.yml` gains the Go service (with the bootstrap credential and the narrowed handler set for its runs);
+`--worker-kind java|go|mixed`; gate mode gains the chain probe; metric scraping (`completion_buckets`) stays
+Java-only because the distroless Go image has no `curl` and B1 and B3 need only database timestamps; the recovery
+case keeps matching Java workers only (C2 covers remote recovery). `compare.sh` gains a `floor:0.5` kind for B1; B3
+is tabled, not compared.
 
 ## Tests that must exist
 
@@ -1014,7 +1018,7 @@ all pass on the merge commit.
 | A7 | Go: format, vet, race tests, vulnerability check, module graph on the allowlist, vectors equal to Java's | `worker-go`: tests 19, 20 |
 | A8 | Every scenario meets its declared end state on the Go and mixed fleets | `conformance`: test 22 |
 | A9 | The compose profile runs the examples on Go only and mixed | `smoke`: test 24 |
-| A10 | Manual: B2 and B3 pass and B1 is at least 0.5x, reports attached (B2 on the extraction's pull request) | `scripts/bench.sh` gate mode |
+| A10 | Manual: B2 passes on the extraction's pull request and again on the final M8 pull request; B1 is at least 0.5x; B1 and B3 reports attached | `scripts/bench.sh` gate mode |
 | A11 | Manual: no SQL text in `ExecutionSql` or a migration before V17 changed | review of the diff |
 
 ## Invariants kept
@@ -1053,7 +1057,7 @@ all pass on the merge commit.
 | D17 | Lease length for remote workers | The server's, sent in the session; not configurable on the worker. |
 | D18 | Worker identity | `<credential>:<instance>`, one current session per worker id; Java ids may not contain `:`. |
 | D19 | Fairness rotation across replicas | Per replica, no shared state; accepted. |
-| D20 | Benchmark | B2 (the existing suite against `main`) and B3 hard; B1 report-only with a 0.5x floor. |
+| D20 | Benchmark | B2 (the existing suite against `main`, on the extraction PR and on the final PR) is the only hard gate; B1 report-only with a 0.5x floor; B3 report-only. |
 
 ## Consequences
 
@@ -1155,7 +1159,7 @@ One independent review of the first version (keep the direction, revise with cha
 | F12 | Fail-closed authentication against `allow-anonymous` and the filter order unspecified | Resolved: filter order stated (`PortRouteFilter`, `ApiTokenFilter` skipping the worker port, `WorkerAuthFilter`), worker authentication independent of `allow-anonymous`, `/error` and actuator `404` on the worker port. Test 1. |
 | F13 | Lease counting called index-backed; session concurrency capped only one claim | Resolved: wording corrected (the `RUNNING` partial index filtered by `worker_id`); live leases capped per session at its `concurrency` and per credential at `maxLeases`. Test 4. |
 | F14 | Second connector's executor and the pool's acquire timeout | Resolved: virtual-thread executor set on the added connector; worker pool `connection-timeout` 2 s mapped to `503`; the pool is held by a non-`DataSource` holder bean (revised after verification N1). Tests 1, 13. |
-| F15 | Bench gates not measurable as written; thresholds guessed | Resolved: B2 is the full existing gate suite against `main` at existing thresholds; B1 report-only with a 0.5x floor and a breakdown; B3 is claim-to-start latency on a chain probe added to gate mode; B4 dropped; metric scraping stays Java-only. |
+| F15 | Bench gates not measurable as written; thresholds guessed | Resolved: B2 is the full existing gate suite against `main` at existing thresholds; B1 report-only with a 0.5x floor and a breakdown; B3 is a report-only chain step time that includes the HTTP hops, with poll settings equal to Java's (revised after verification N3); B4 dropped; metric scraping stays Java-only. |
 | F16 | `complete` accepted past the attempt deadline | Resolved: the binding read returns the deadline; `complete` past it plus one heartbeat interval records `ATTEMPT_TIMEOUT`. Test 8. |
 | F17 | R2's justification inaccurate | Resolved: reworded (`MARK_DEAD` and `CANCEL_TASKS` keep `worker_id`; safety rests on fresh tokens and token-fenced writes). |
 | F18 | Statement shapes of the binding read and heartbeats unspecified | Resolved: the binding read returns the columns to rebuild `ClaimedTask`; heartbeats renew in one autocommit update and classify only missing rows; start lines best effort. |
@@ -1171,7 +1175,7 @@ One independent review of the first version (keep the direction, revise with cha
   worker's Spring configuration into the API.
 - Micrometer's default bucket boundaries for the worker's timers in the version in use, to copy into Go.
 - Whether the Java worker's Jackson configuration reads floats as `double` (test 18 records it).
-- The cost of the binding read and the batched start-line insert on claim-to-start latency (B3).
+- The cost of the binding read and the batched start-line insert on the chain step time (B3).
 - The plan of the lease-count statement (the `RUNNING` partial index filtered by `worker_id`) with thousands of
   running tasks.
 - The plan of the log budget count on `ix_task_log_task` for an attempt near its budget.
