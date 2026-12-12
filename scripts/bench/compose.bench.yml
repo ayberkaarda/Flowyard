@@ -25,10 +25,3 @@ services:
       FLOWYARD_WORKER_MAX_POLL_INTERVAL: "${FYBENCH_WORKER_MAX_POLL_INTERVAL:-2s}"
       # A/B of the claim policy on one build (ADR 0010): FYBENCH_WORKER_CLAIM_POLICY=fifo; ignored by older code.
       FLOWYARD_WORKER_CLAIM_POLICY: "${FYBENCH_WORKER_CLAIM_POLICY:-fair}"
-
-  # The polyglot measurement (scripts/bench/polyglot.sh, ADR 0012 B1 and B3). The worker API's poll settings follow
-  # the Java workers' so the two kinds differ only in transport.
-  worker-go:
-    restart: "no"
-    environment:
-      FLOWYARD_WORKER_CONCURRENCY: "${FYBENCH_WORKER_CONCURRENCY:-8}"

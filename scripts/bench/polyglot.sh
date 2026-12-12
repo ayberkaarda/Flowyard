@@ -39,7 +39,8 @@ export FLOWYARD_WORKER_API_ENABLED=true
 export FLOWYARD_HANDLERS_KNOWN=echo,sleep,fail.randomly,collect
 API="http://127.0.0.1:${FYBENCH_API_PORT}"
 
-dc() { docker compose -p fybench -f docker-compose.yml -f scripts/bench/compose.bench.yml --profile polyglot "$@"; }
+dc() { docker compose -p fybench -f docker-compose.yml -f scripts/bench/compose.bench.yml \
+  -f scripts/bench/compose.polyglot.yml --profile polyglot "$@"; }
 sql() { dc exec -T postgres psql -U postgres -d flowyard -X -A -t -q -F '|' -v ON_ERROR_STOP=1 -c "$1" | tr -d '\r'; }
 log() { printf '[polyglot %s] %s\n' "$(date +%H:%M:%S)" "$*" >&2; }
 trap 'dc down -v --remove-orphans >/dev/null 2>&1 || true' EXIT

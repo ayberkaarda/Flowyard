@@ -952,7 +952,7 @@ For B1 and B3 the bench sets the worker API's poll settings to the Java workers'
 `maxPollMillis`; the Java workers run with `max-poll-interval` 200 ms in gate mode), so the kinds differ only in
 transport. The report of B1 records the API's CPU share, worker API pool waits and database wait events, so that a
 later real threshold (set under Deviations after the first measurement) has a basis. Bench changes:
-`compose.bench.yml` gains the Go service (with the bootstrap credential and the narrowed handler set for its runs);
+`compose.polyglot.yml` holds the Go service (with the bootstrap credential and the narrowed handler set for its runs);
 `--worker-kind java|go|mixed`; gate mode gains the chain probe; metric scraping (`completion_buckets`) stays
 Java-only because the distroless Go image has no `curl` and B1 and B3 need only database timestamps; the recovery
 case keeps matching Java workers only (C2 covers remote recovery). `compare.sh` gains a `floor:0.5` kind for B1; B3
