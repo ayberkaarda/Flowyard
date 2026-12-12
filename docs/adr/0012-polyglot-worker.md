@@ -225,6 +225,10 @@ call gets the same kind of answer as the first. HTTP errors are reserved for the
   `409 WORKER_ID_IN_USE`; after expiry the new registration takes over and the old session is marked replaced. The
   same incarnation registering again (a lost reply) gets the same session back. This is stronger than the Java
   worker's warning, because two processes under one id could hand back each other's tasks through reconciliation.
+  A worker that crashed and restarts under the same id gets `WORKER_ID_IN_USE` until its dead session expires (up to
+  30 s): it retries registration with backoff (1 s doubling to 5 s) instead of exiting, and the **first claim of
+  every new session reconciles** (`reconcile: true`, `held: []`), which hands back the dead incarnation's leases at
+  once instead of leaving them to count against the session's cap until the reaper finds them.
 - **Response** (`201`): `sessionId`, `workerId`, `leaseMillis` (30,000), `heartbeatMillis` (10,000),
   `pollMillis` (200, `flowyard.worker-api.poll-interval`), `maxPollMillis` (2,000,
   `flowyard.worker-api.max-poll-interval`), `maxClaimBatch` (32), `maxOutputBytes`, `maxLogLinesPerCall`,
@@ -249,8 +253,9 @@ no separate keepalive: the heartbeat, sent every `heartbeatMillis` even with no 
 - **The claim is the Java worker's claim.** The API keeps one `ClaimStrategy` state per worker id on the replica
   (the fair `startKey`, plain mode and its lane, `plainUntil`) and runs exactly `ClaimLoop`'s sequence: the fair
   function, a second fair claim when short and the tail was full, then the plain backstop; the one-lane claim while
-  a single lane is open. Claims of one worker id on one replica are serialised by that state's lock. The state lives
-  in a bounded map (10,000 worker ids, least recently used evicted). The settings are `ClaimLoop`'s defaults (`fair`,
+  a single lane is open. Claims of one worker id on one replica are serialised by that state's `ReentrantLock` (not
+  `synchronized`: the lock is held across JDBC calls, and a monitor would pin the virtual thread on JDK 21). The
+  state lives in a bounded map (10,000 worker ids, least recently used evicted). The settings are `ClaimLoop`'s defaults (`fair`,
   slack 16, 32 tenants, recheck 100 ms); `flowyard.worker-api.claim-*` exist only to mirror a deployment that changed
   its Java workers' settings, and the API logs at startup when they differ from the defaults, since one fleet should
   have one fair order.
@@ -506,8 +511,19 @@ no separate fairness scenario runs in CI.
   with the missing names in the log. Java workers keep relying on configuration, as today.
 - **The `polyglot` profile narrows the handler set.** The Go worker runs `echo`, `sleep`, `fail.randomly` and
   `collect`. With the profile, the API is started with `FLOWYARD_HANDLERS_KNOWN=echo,sleep,fail.randomly,collect`
-  (`HandlerProperties.known` replaces the built-in set), so it refuses definitions with `http.call` and every worker,
-  Java or Go, can run every task. No example uses `http.call`. Without the profile nothing changes.
+  (`HandlerProperties.known` replaces the built-in set), so it refuses new definitions with `http.call`. No example
+  uses `http.call`. Without the profile nothing changes.
+- **Stored definitions are checked when runs are created.** Handler names are validated today only when a workflow
+  is registered, so a definition stored before the set was narrowed (an existing volume, a trigger pointing at an old
+  version) would still create `http.call` tasks, which Go workers would dead-letter. `RunCreator`, the one path that
+  creates runs (API, trigger firing and re-run all go through it), checks the expanded run's handlers, fan-out
+  templates included, against the effective set before inserting anything: the API and re-run answer
+  `409 HANDLER_UNAVAILABLE` naming the tasks and handlers; a trigger firing is recorded as failed with the same
+  reason, like other firing errors. The check is a set lookup per task on data the creator already holds. In
+  addition, at startup with a narrowed set, the API logs one warning listing the stored workflows whose latest
+  version uses a handler outside the set. Refusing to start was rejected: old data that can no longer run should not
+  take the whole API down, and the run-creation check already makes it harmless. With both, "every worker can run
+  every task" holds on old databases too.
 - **A task may move between kinds**: attempt 1 on a Java worker, attempt 2 on a Go worker after a crash. Leases, the
   reaper, retries and the dead-letter queue are shared, so this is the same as moving between two Java workers.
 - **Same outputs**: the four handlers have one specification (the Java behaviour, pinned by shared vectors, see
@@ -710,6 +726,11 @@ worker-go/
   one flush per task in flight at a time, so their order is kept.
 - **Outputs** larger than `maxOutputBytes` or containing U+0000 are reported as failures with the Java worker's
   messages (the server checks again).
+- **`401`**: a credential that was just created may take up to one snapshot reload (5 s) to appear on a replica, and
+  a revoked or expired one never comes back. The worker retries a `401` with backoff (1 s doubling to 10 s) for 30 s,
+  keeping its tasks under the give-up rule meanwhile, then logs the failure and exits with code 2.
+- **Registration**: `WORKER_ID_IN_USE` is retried (see [Sessions](#sessions)); `HANDLERS_MISSING` and
+  `PROTOCOL_VERSION` end the process with code 2.
 - **Traces**: none in M8. The worker sends the task's `traceParent` as the `traceparent` header on its task calls,
   so that tracing added later on either side has the context; nothing else.
 
@@ -962,7 +983,12 @@ API (`api`, Testcontainers):
    `<credential>:<instance>` whatever the body says; a Java worker id with `:` fails startup; `WORKER_ID_IN_USE`
    while live, takeover after expiry, `SESSION_REPLACED` on the old session's claim while its task calls are still
    honoured; the same incarnation gets the same session; `PROTOCOL_VERSION`; **a session id used with another valid
-   credential is `404 SESSION_UNKNOWN` on every call**.
+   credential is `404 SESSION_UNKNOWN` on every call**; a new incarnation's first claim reconciles the dead
+   incarnation's leases.
+3a. **Stored definitions and a narrowed handler set**: with `FLOWYARD_HANDLERS_KNOWN` narrowed, a run of a definition
+   stored before (inserted with SQL) that uses `http.call`, directly or in a fan-out template, is
+   `409 HANDLER_UNAVAILABLE` with no row written, through `POST /workflows/{name}/runs`, a re-run and a trigger firing
+   (recorded as a failed firing); the startup warning lists the workflow; with the default set nothing changes.
 4. **Claim parity**: on one database state, `ClaimStrategy` called directly and the worker API claim return the same
    rows in the same order for fair, second fair, backstop and plain mode, with one `claimMillis` entry per
    sub-claim; every `ClaimedTask` field is in the response; `input` and `params` with `9007199254740993` and
@@ -1043,7 +1069,8 @@ all pass on the merge commit.
 ## Invariants kept
 
 - ADR 0001 to 0011: no change to `task_instance`, its indexes, the claim statements and functions, completion
-  locking, events, history, triggers, scheduling or the definition format. The worker API calls the same code with the
+  locking, events, history, triggers, scheduling or the definition format. Run creation gains one check (handlers of
+  the expanded run against the effective set), which refuses nothing while the set is the default one. The worker API calls the same code with the
   same SQL; its own statements are new and touch only the rows a fenced call names and the credential and session
   tables.
 - History records a remote worker's transitions exactly like a Java worker's: worker API transactions leave
@@ -1185,6 +1212,22 @@ One independent review of the first version (keep the direction, revise with cha
 | F19 | Bootstrap upsert could un-revoke or replace a digest | Resolved: `INSERT ... ON CONFLICT DO NOTHING`, a warning on a differing digest, banner kept. Test 2. |
 | F20 | Chaos halt without worker opt-in | Moot for M8 (remote chaos deferred); the opt-in is recorded as a requirement for when it comes. |
 | F21 | One claim policy, fan-in read cost, Go dependency graph, replaced sessions, NUL check memory | Resolved: `ClaimLoop`'s defaults with a startup warning on divergence; fan-in reads limited per lease; tracing deferred so the module graph is `client_golang` only, checked as a whole; task calls of replaced sessions honoured; streaming U+0000 check. |
+
+### Verification of the revision
+
+A second, short pass over the revised text found nine points, folded in:
+
+| # | Point | Answer |
+|---|---|---|
+| N1 | A second `DataSource` bean switches off Boot's pooled datasource auto-configuration and `JdbcConnectionDetails` | The worker pool lives in a holder bean (`WorkerApiDatabase`), not a `DataSource` bean; no `@Primary`; test 1 confirms the auto-configured beans are unchanged against Spring Boot 3.5. |
+| N2 | The per-address pre-authentication throttle could lock out valid workers behind the proxy | Authenticate first (in-memory snapshot); only failed checks are throttled, per replica, by delaying their `401`; a valid token is never refused. |
+| N3 | B3 failed by construction (different poll backoff) and missed the HTTP hop | `flowyard.worker-api.poll-interval` and `max-poll-interval`, set by the bench to the Java values; B3 is a report-only chain step time (`child.finished_at - parent.finished_at`) that includes both hops; fixed worker count and slots. |
+| N4 | Filter order undefined; `ERROR` dispatch bypassed the port filter; Tomcat limits only on the main connector | Explicit orders (`ApiTokenFilter` moves to `HIGHEST_PRECEDENCE + 10`); `PortRouteFilter` on `REQUEST` and `ERROR`; worker filters never call `sendError`; Tomcat limits copied to the added connector. |
+| N5 | The 3 s lease risked flaky attempt counts; fleet sizes unstated | Short timings only for the fault group (C2, C3, C9, C10, C12); the normal group runs with lease 10 s and heartbeat 2 s; fleets started once per group and awaited; Go-only is 2 workers, mixed is one of each. |
+| N6 | B2 was defined for a state that does not exist on the extraction's pull request | B2 runs twice: on the extraction PR and on the final M8 PR with the worker API enabled and idle. |
+| N7 | The database log-budget count read every line of the task and raced | An in-memory counter per lease token on the replica, taken atomically; approximate across replicas by design. |
+| N8 | Narrowing the handler set did not cover stored definitions | `RunCreator` checks the expanded run's handlers at run creation, trigger firing and re-run (`409 HANDLER_UNAVAILABLE`); a startup warning lists affected workflows; refusing to start rejected. Test 3a. |
+| N9 | Restart under the same id; fan-in on a finished task; credential expiry and `401`; virtual-thread pinning | Registration retried until the old session expires and the first claim reconciles; fan-in requires `RUNNING`; `expires_at` checked per request and the worker's `401` behaviour specified; the claim lock is a `ReentrantLock`. Optional trims also taken: B3 report-only, the per-token fan-in read count dropped. |
 
 ## Open points to check at implementation
 
