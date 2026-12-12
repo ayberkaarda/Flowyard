@@ -144,6 +144,8 @@ class FaultScenariosTest {
     @ParameterizedTest
     @MethodSource("fleets")
     void c10GracefulShutdownHandsTheTaskBack(Fleet.Kind kind) throws Exception {
+        // Process.destroy() is SIGTERM only on Unix; on Windows it terminates the process at once.
+        assumeTrue(WorkerProcess.signalsSupported(), "SIGTERM needs a Unix host");
         try (Fleet fleet = Fleet.start(kind, stack, Duration.ofSeconds(1))) {
             UUID run = sleepRun("c10", 5_000, null);
             String holder = awaitHolder(run);

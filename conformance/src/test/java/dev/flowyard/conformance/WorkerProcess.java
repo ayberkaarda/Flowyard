@@ -95,7 +95,7 @@ final class WorkerProcess implements AutoCloseable {
         return process.pid();
     }
 
-    /** SIGTERM: a graceful stop. */
+    /** SIGTERM on Unix: a graceful stop (on Windows the process is terminated at once). */
     void stop() {
         process.destroy();
     }
