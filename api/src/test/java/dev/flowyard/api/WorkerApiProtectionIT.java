@@ -208,9 +208,13 @@ class WorkerApiProtectionIT extends WorkerApiITBase {
             assertThat(http.getForEntity("/runs?size=1", String.class).getStatusCode().value()).isEqualTo(200);
             assertThat((System.nanoTime() - started) / 1_000_000).isLessThan(1000);
             postJson("/worker-credentials/" + name + "/revoke", "");
+            // A call that passes authentication waits 2 s for the pool, so one started just before the reload ends
+            // after the deadline with 503: the call that decides is the first one started after it.
             long deadline = System.nanoTime() + 6_000_000_000L;
             int status = 0;
-            while (System.nanoTime() < deadline && status != 401) {
+            boolean afterDeadline = false;
+            while (status != 401 && !afterDeadline) {
+                afterDeadline = System.nanoTime() >= deadline;
                 status = revoked.claim(1).status();
                 Thread.sleep(250);
             }
