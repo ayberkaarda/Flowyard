@@ -28,8 +28,14 @@ dependencies {
     testRuntimeOnly("org.junit.platform:junit-platform-launcher")
 }
 
+// A plain library jar beside the boot jar, for the API's worker API (ADR 0012): the classes only, without the
+// worker's application configuration, so it can never shadow the API's. The API uses dev.flowyard.worker.exec.
 tasks.named<Jar>("jar") {
-    enabled = false
+    enabled = true
+    archiveClassifier = "plain"
+    // Outside build/libs, where the image build expects exactly one jar (the boot jar).
+    destinationDirectory = layout.buildDirectory.dir("plain-libs")
+    exclude("application*.yml", "application*.yaml", "application*.properties")
 }
 
 // Integration tests apply the API's Flyway migrations, the single owner of the schema.
