@@ -552,6 +552,8 @@ class WorkerApiIT extends WorkerApiITBase {
         long until = System.nanoTime() + 10_000_000_000L;
         // The worker keeps claiming, as an idle one does: that must not keep the credential serialised.
         while (claims("parallel") == parallel && System.nanoTime() < until) {
+            // Keeps the session alive: it expires after 6 s here, and the credential stays serialised for 5 s.
+            assertThat(stays.heartbeat(List.of()).status()).isEqualTo(200);
             assertThat(stays.claim(1).status()).isEqualTo(200);
             sleep(100);
         }
