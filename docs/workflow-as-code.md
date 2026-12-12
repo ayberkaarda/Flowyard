@@ -189,6 +189,27 @@ violations are mapped back to the line of the value they name. `--json` prints m
 | 3 | Connection failure, `401`, `403`, `404`, a server error, or an answer that is not JSON |
 | 4 | `409` (a registration lost a version race; retrying is safe) or `413` (larger than `max-body-bytes`) |
 
+## In the dashboard
+
+The Register page takes a definition as JSON or YAML; the switch beside the editor sets the format and is remembered
+per browser (the Workflows page shares it). YAML is compiled in the browser by the same SDK the CLI uses, and only the
+compiled JSON is sent. With text in the editor the switch converts it exactly, or, when the text does not compile,
+keeps it as it is and shows why. Pasting text that does not start with `{` into an empty JSON editor offers to read it
+as YAML.
+
+- **Check** asks the dry run and shows what registering would do: create the workflow (v1), make a new version, or
+  change nothing. The stored form it would produce, with defaults filled in, is shown in the editor's format. Nothing
+  is written; the answer is advisory.
+- **Refusals** list every problem with its line: the compiler's own (with the column, for example
+  `YAML_AMBIGUOUS_SCALAR` for `on: yes`) and the API's violations, which are looked up in the source map so a YAML
+  source is marked on its YAML lines. The line is marked in the gutter, the token is underlined, and the line button
+  puts the caret there. The marks go away on the first edit.
+
+The Workflows page shows a stored version as JSON or YAML, with **Copy** and **Download**
+(`<name>-v<version>.json` or `<name>-v<version>.flowyard.yaml`, the YAML with a comment naming its source, as
+`flowyard export` writes it). The view is the stored form, read from the API's exact text, so a number such as
+`9007199254740993` in an `input` is shown, copied and downloaded as itself, and a download registers as `unchanged`.
+
 ## Editor support
 
 The JSON Schema of a definition is [`schema/workflow-definition.schema.json`](../schema/workflow-definition.schema.json)
