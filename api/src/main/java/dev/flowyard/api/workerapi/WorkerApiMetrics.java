@@ -56,7 +56,7 @@ public class WorkerApiMetrics {
 
     /**
      * A refused request: {@code unauthorized}, {@code auth_throttled}, {@code rate_limited}, {@code too_large},
-     * {@code invalid} or {@code log_budget}.
+     * {@code invalid}, {@code large_bodies}, {@code log_rate} or {@code log_budget}.
      */
     public void rejected(String reason) {
         Counter.builder("flowyard.worker.api.rejected")

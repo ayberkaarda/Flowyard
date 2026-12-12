@@ -134,12 +134,32 @@ class WorkerApiProtectionIT extends WorkerApiITBase {
         WorkerClient client = registered("lines", 1);
         JsonNode task = claimTaskOf(client, startOneTask("echo", "1", null));
         List<String> lines = new ArrayList<>();
-        for (int i = 0; i < 20; i++) {
+        for (int i = 0; i < 30; i++) {
             lines.add("line " + i);
         }
-        Response limited = client.logs(task, lines);
+        // The first 10 lines of an attempt are free; the other 20 are over the burst of 10.
+        assertThat(client.logs(task, lines.subList(0, 10)).result()).isEqualTo("written");
+        Response limited = client.logs(task, lines.subList(10, 30));
         assertThat(limited.status()).isEqualTo(429);
         assertThat(limited.headers().firstValue("Retry-After")).isPresent();
+    }
+
+    /** Every outcome carries a line at a rate of 5 lines per second: the line rate does not hold the tasks back. */
+    @Test
+    void theLinesOfShortTasksDoNotCountAgainstTheLineRate() {
+        WorkerClient client = registered("short", 10);
+        startEchoTasks(30);
+        for (int done = 0; done < 30;) {
+            Response claimed = client.claim(10);
+            assertThat(claimed.status()).isEqualTo(200);
+            for (JsonNode task : claimed.body().path("tasks")) {
+                Response completed = client.post("/worker/v1/tasks/" + task.path("taskId").asText() + "/complete",
+                        "{\"leaseToken\":\"" + task.path("leaseToken").asText() + "\",\"attempt\":1,\"output\":1,"
+                                + "\"logs\":[{\"level\":\"INFO\",\"message\":\"echo\"}]}");
+                assertThat(completed.status()).isEqualTo(200);
+                done++;
+            }
+        }
     }
 
     @Test

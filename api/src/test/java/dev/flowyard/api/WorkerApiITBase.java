@@ -82,8 +82,14 @@ abstract class WorkerApiITBase {
 
     /** A new credential, visible to this replica at once (the snapshot is reloaded). */
     protected String newCredential(String prefix) {
+        return newCredential(prefix, 256);
+    }
+
+    /** A new credential with a lease allowance. */
+    protected String newCredential(String prefix, int maxLeases) {
         String name = prefix + "-" + UUID.randomUUID().toString().substring(0, 8);
-        ResponseEntity<String> created = postJson("/worker-credentials", "{\"name\":\"" + name + "\"}");
+        ResponseEntity<String> created = postJson("/worker-credentials", "{\"name\":\"" + name
+                + "\",\"maxLeases\":" + maxLeases + "}");
         assertThat(created.getStatusCode().value()).as(created.getBody()).isEqualTo(201);
         credentials.reload();
         return json(created).path("token").asText();
@@ -106,6 +112,17 @@ abstract class WorkerApiITBase {
         UUID run = UUID.fromString(json(started).path("id").asText());
         runs.add(run);
         return run;
+    }
+
+    /** A run of {@code n} independent echo tasks. */
+    protected UUID startEchoTasks(int n) {
+        StringBuilder tasks = new StringBuilder();
+        for (int i = 0; i < n; i++) {
+            tasks.append(i == 0 ? "" : ",").append("{\"key\":\"t").append(i)
+                    .append("\",\"handler\":\"echo\",\"input\":1}");
+        }
+        return startRun("{\"name\":\"many-" + UUID.randomUUID().toString().substring(0, 8) + "\",\"tasks\":["
+                + tasks + "]}");
     }
 
     /** A one-task workflow with a unique name. */

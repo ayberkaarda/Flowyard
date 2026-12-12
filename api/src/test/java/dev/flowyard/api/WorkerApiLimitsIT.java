@@ -14,7 +14,8 @@ class WorkerApiLimitsIT extends WorkerApiITBase {
 
     @Test
     void overTheCredentialsRateIs429WithRetryAfter() {
-        WorkerClient client = client();
+        // 5 per second and one per lease it may hold: 6, burst 12.
+        WorkerClient client = new WorkerClient(workerPort.port(), newCredential("rate", 1));
         boolean limited = false;
         for (int i = 0; i < 30 && !limited; i++) {
             Response response = client.claim(1);
@@ -25,6 +26,27 @@ class WorkerApiLimitsIT extends WorkerApiITBase {
             }
         }
         assertThat(limited).isTrue();
+    }
+
+    /** 120 productive calls at a rate of 6 per second (burst 12) pass; calls that get nothing done do not. */
+    @Test
+    void callsThatClaimTasksOrRecordOutcomesDoNotCountAgainstTheRate() {
+        WorkerClient client = new WorkerClient(workerPort.port(), newCredential("work", 1));
+        assertThat(client.register("w", UUID.randomUUID(), 1).status()).isEqualTo(201);
+        startEchoTasks(60);
+        com.fasterxml.jackson.databind.JsonNode last = null;
+        for (int i = 0; i < 60; i++) {
+            Response claimed = client.claim(1);
+            assertThat(claimed.status()).isEqualTo(200);
+            last = claimed.body().path("tasks").get(0);
+            assertThat(client.complete(last, "1").result()).isEqualTo("succeeded");
+        }
+        int refused = 0;
+        for (int i = 0; i < 40; i++) {
+            // A replay records nothing: it counts.
+            refused += client.complete(last, "1").status() == 429 ? 1 : 0;
+        }
+        assertThat(refused).isPositive();
     }
 
     @Test

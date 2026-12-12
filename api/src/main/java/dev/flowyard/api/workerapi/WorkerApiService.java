@@ -46,6 +46,8 @@ public class WorkerApiService {
     private static final Logger log = LoggerFactory.getLogger(WorkerApiService.class);
     private static final int STRATEGIES = 10_000;
     private static final int LOG_COUNTERS = 100_000;
+    /** Task log lines of an attempt that do not count against the credential's line rate. */
+    static final int FREE_LOG_LINES = 10;
 
     /** Task-level results of the protocol. */
     public static final String SUCCEEDED = "succeeded";
@@ -613,21 +615,25 @@ public class WorkerApiService {
 
     /**
      * Inserts lines for a running attempt of the session, in order, all or nothing; within the attempt's budget
-     * (counted in memory per lease token on this replica) and the credential's line rate.
+     * (counted in memory per lease token on this replica) and the credential's line rate. The first
+     * {@link #FREE_LOG_LINES} lines of an attempt do not count against the rate: they are bounded by the attempts there
+     * are, and the rate must not decide how many short tasks a fleet can finish.
      */
     private String writeLines(Session session, ClaimedTask task, List<LogLine> lines) {
         if (lines == null || lines.isEmpty()) {
             return "written";
         }
-        long wait = logRates.computeIfAbsent(session.credential(), c -> new WorkerAuthFilter.TokenBucket(
-                properties.maxLogLinesPerSecond(), 2.0 * properties.maxLogLinesPerSecond())).tryTake(lines.size());
+        AtomicInteger count = logLines.computeIfAbsent(task.leaseToken(), t -> new AtomicInteger());
+        int charged = Math.min(lines.size(), Math.max(0, count.get() + lines.size() - FREE_LOG_LINES));
+        long wait = charged == 0 ? 0 : logRates.computeIfAbsent(session.credential(),
+                c -> new WorkerAuthFilter.TokenBucket(properties.maxLogLinesPerSecond(),
+                        2.0 * properties.maxLogLinesPerSecond())).tryTake(charged);
         if (wait > 0) {
             metrics.rejected("log_rate");
             throw new Problem(HttpStatus.TOO_MANY_REQUESTS, WorkerProblems.RATE_LIMITED,
                     "over the credential's task log line rate", wait);
         }
         int budget = properties.maxLogLinesPerAttempt();
-        AtomicInteger count = logLines.computeIfAbsent(task.leaseToken(), t -> new AtomicInteger());
         List<LogLine> toWrite;
         String result;
         while (true) {

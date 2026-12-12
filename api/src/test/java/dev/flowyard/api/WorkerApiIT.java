@@ -429,6 +429,128 @@ class WorkerApiIT extends WorkerApiITBase {
                 Integer.class, client.workerId)).isLessThanOrEqualTo(2);
     }
 
+    /**
+     * Claims of several sessions at once, again and again, while finished tasks make room: the credential never holds
+     * more leases than {@code maxLeases}, read by a watcher all along, and every task is finished.
+     */
+    private void claimInParallel(int maxLeases, int sessions, int concurrency, int tasks) throws Exception {
+        String token = newCredential("caps", maxLeases);
+        String credential = token.substring(4, token.indexOf('_', 4));
+        List<WorkerClient> clients = new ArrayList<>();
+        for (int i = 0; i < sessions; i++) {
+            WorkerClient c = new WorkerClient(workerPort.port(), token);
+            assertThat(c.register("s" + i, UUID.randomUUID(), concurrency).status()).isEqualTo(201);
+            clients.add(c);
+        }
+        UUID run = startEchoTasks(tasks);
+        long until = System.nanoTime() + 30_000_000_000L;
+        java.util.concurrent.atomic.AtomicInteger done = new java.util.concurrent.atomic.AtomicInteger();
+        java.util.concurrent.ConcurrentLinkedQueue<String> problems = new java.util.concurrent.ConcurrentLinkedQueue<>();
+        List<Thread> threads = new ArrayList<>();
+        for (WorkerClient c : clients) {
+            // Two claim loops per session: a client that claims in parallel with itself is held to its cap as well.
+            for (int loop = 0; loop < 2; loop++) {
+                threads.add(Thread.ofVirtual().start(() -> {
+                    while (done.get() < tasks && System.nanoTime() < until) {
+                        Response r = c.claim(concurrency);
+                        if (r.status() != 200) {
+                            problems.add(r.status() + " " + r.body());
+                            return;
+                        }
+                        sleep(5);
+                        r.body().path("tasks").forEach(t -> {
+                            if ("succeeded".equals(c.complete(t, "null").result())) {
+                                done.incrementAndGet();
+                            }
+                        });
+                    }
+                }));
+            }
+        }
+        int most = 0;
+        int mostOfOne = 0;
+        while (done.get() < tasks && System.nanoTime() < until) {
+            most = Math.max(most, jdbc.queryForObject("SELECT count(*) FROM task_instance WHERE state = 'RUNNING' "
+                    + "AND worker_id LIKE ?", Integer.class, credential + ":%"));
+            mostOfOne = Math.max(mostOfOne, jdbc.queryForObject("SELECT coalesce(max(n), 0) FROM (SELECT count(*) "
+                    + "AS n FROM task_instance WHERE state = 'RUNNING' AND worker_id LIKE ? GROUP BY worker_id) x",
+                    Integer.class, credential + ":%"));
+        }
+        for (Thread thread : threads) {
+            thread.join();
+        }
+        assertThat(problems).isEmpty();
+        assertThat(done.get()).isEqualTo(tasks);
+        assertThat(most).as("leases of the credential").isBetween(1, maxLeases);
+        assertThat(mostOfOne).as("leases of one worker").isBetween(1, concurrency);
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM task_instance WHERE run_id = ? AND attempt <> 1",
+                Integer.class, run)).isZero();
+    }
+
+    @Test
+    void sessionsClaimingInParallelStayWithinTheCapsWhenTheirConcurrenciesFitTheAllowance() throws Exception {
+        claimInParallel(32, 8, 4, 300);
+    }
+
+    @Test
+    void sessionsClaimingInParallelStayWithinTheAllowanceWhenTheirConcurrenciesExceedIt() throws Exception {
+        claimInParallel(5, 8, 4, 150);
+    }
+
+    @org.springframework.beans.factory.annotation.Autowired
+    io.micrometer.core.instrument.MeterRegistry meters;
+
+    private long serialisedClaims() {
+        io.micrometer.core.instrument.Timer timer = meters.find("flowyard.worker.api.claim.transaction")
+                .tag("mode", "serialised").timer();
+        return timer == null ? 0 : timer.count();
+    }
+
+    @Test
+    void aSessionThatRegistersWithFewerSlotsCountsWithTheLeasesItStillHolds() {
+        // Leases of 4 left from a session that had 4 slots, then 1 slot; another worker may take what is left of 5.
+        String token = newCredential("shrink", 5);
+        WorkerClient first = new WorkerClient(workerPort.port(), token);
+        assertThat(first.register("a", UUID.randomUUID(), 4).status()).isEqualTo(201);
+        startEchoTasks(12);
+        assertThat(first.claim(4).body().path("tasks").size()).isEqualTo(4);
+        jdbc.update("UPDATE worker_session SET last_seen = now() - interval '10 minutes' WHERE session_id = ?",
+                first.session);
+        WorkerClient second = new WorkerClient(workerPort.port(), token);
+        assertThat(second.register("a", UUID.randomUUID(), 1).status()).isEqualTo(201);
+        assertThat(second.claim(1).body().path("tasks").size()).isZero();
+        WorkerClient other = new WorkerClient(workerPort.port(), token);
+        assertThat(other.register("b", UUID.randomUUID(), 4).status()).isEqualTo(201);
+        // The slots add up to 5, but with the 4 leases still held 8 are possible: this claim must not run in parallel.
+        long before = serialisedClaims();
+        Response claimed = other.claim(4);
+        assertThat(serialisedClaims()).isEqualTo(before + 1);
+        assertThat(claimed.body().path("tasks").size()).isEqualTo(1);
+        assertThat(claimed.body().path("capped").asBoolean()).isTrue();
+    }
+
+    @Test
+    void aClaimThatMeetsAnotherReplicasLockTriesAgainInsteadOfAnsweringEmpty() throws Exception {
+        WorkerClient client = registered("meet", 1);
+        startEchoTasks(1);
+        String credential = client.token.substring(4, client.token.indexOf('_', 4));
+        try (java.sql.Connection replica = java.sql.DriverManager.getConnection(POSTGRES.getJdbcUrl(),
+                POSTGRES.getUsername(), POSTGRES.getPassword())) {
+            replica.setAutoCommit(false);
+            try (java.sql.PreparedStatement lock = replica.prepareStatement(
+                    "SELECT pg_advisory_xact_lock(1179408730, hashtext(?))")) {
+                lock.setString(1, credential);
+                lock.execute();
+            }
+            java.util.concurrent.CompletableFuture<Response> claim =
+                    java.util.concurrent.CompletableFuture.supplyAsync(() -> client.claim(1));
+            Thread.sleep(300);
+            assertThat(claim).isNotDone();
+            replica.commit();
+            assertThat(claim.get().body().path("tasks").size()).isEqualTo(1);
+        }
+    }
+
     @Test
     void manyClaimersOfOneCredentialNeverStarveTheirHeartbeats() throws Exception {
         String token = newCredential("crowd");

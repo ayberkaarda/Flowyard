@@ -24,7 +24,8 @@ import org.springframework.boot.context.properties.bind.DefaultValue;
  * @param maxLogLinesPerCall        task log lines in one call
  * @param maxLogMessageChars        characters of one task log line
  * @param maxLogLinesPerAttempt     task log lines of one attempt, counted per replica
- * @param maxLogLinesPerSecond      task log lines per credential and second, per replica
+ * @param maxLogLinesPerSecond      task log lines per credential and second, per replica, beyond the first 10 of
+ *                                  each attempt
  * @param requestsPerSecond         calls per credential and second, per replica, on top of one per lease the
  *                                  credential may hold (burst 2x); calls that claimed tasks or recorded an outcome
  *                                  do not count
