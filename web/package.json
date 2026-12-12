@@ -14,7 +14,8 @@
     "lint": "eslint . --max-warnings 0",
     "typecheck": "tsc -b --noEmit",
     "test": "vitest run",
-    "e2e": "playwright test"
+    "e2e": "playwright test",
+    "check-entry": "vite build --manifest --outDir node_modules/.tmp/entry-check --emptyOutDir --logLevel warn && node scripts/check-entry-chunk.mjs node_modules/.tmp/entry-check"
   },
   "dependencies": {
     "@dagrejs/dagre": "^3.1.4",

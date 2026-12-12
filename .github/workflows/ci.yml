@@ -50,6 +50,8 @@ jobs:
       - run: pnpm lint
       - run: pnpm test
       - run: pnpm build
+      # Gate A10 (ADR 0011): the yaml library stays out of the entry chunk.
+      - run: pnpm check-entry
 
   # The TypeScript SDK and the example twins (ADR 0011), on the oldest supported Node and the current LTS.
   sdk:
