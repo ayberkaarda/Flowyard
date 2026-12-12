@@ -65,12 +65,12 @@ independent() { local i out=""; for ((i = 0; i < $1; i++)); do out+="${out:+,}{\
 chain() { local i out='{"key":"c0","handler":"echo","input":{"i":0}}'; for ((i = 1; i < $1; i++)); do out+=",{\"key\":\"c$i\",\"handler\":\"echo\",\"dependsOn\":[\"c$((i - 1))\"],\"input\":{\"i\":$i}}"; done; printf '%s' "$out"; }
 median() { tr ' ' '\n' | grep -E '^[0-9.]+$' | sort -g | awk '{a[NR]=$1} END {if (NR==0) {print "n/a"; exit} if (NR%2) print a[(NR+1)/2]; else printf "%.1f\n", (a[NR/2]+a[NR/2+1])/2}'; }
 
+# Compose refuses --scale for a service that is not among those being started, so the other kind is removed first.
 fleet() { # kind workers
-  if [ "$1" = java ]; then
-    dc up -d --wait --wait-timeout 300 --scale "worker=$2" --scale worker-go=0 postgres api worker >&2
-  else
-    dc up -d --wait --wait-timeout 300 --scale worker=0 --scale "worker-go=$2" postgres api worker-go >&2
-  fi
+  local service=worker other=worker-go
+  [ "$1" = java ] || { service=worker-go; other=worker; }
+  dc rm -sf "$other" >&2
+  dc up -d --wait --wait-timeout 300 --scale "$service=$2" postgres api "$service" >&2
 }
 
 log "building images"
