@@ -66,6 +66,8 @@ class WorkerApiController {
      * 4 MiB body can take tens of MB of heap, so their number is bounded and the next one is refused with 429.
      */
     private final java.util.concurrent.Semaphore largeBodies;
+    /** Fan-in reads at once on this replica (each answer up to max-fan-in-bytes); the sibling of largeBodies. */
+    private final java.util.concurrent.Semaphore largeFanIns;
 
     static final long LARGE_BODY_BYTES = 64 * 1024;
     private static final String LARGE_BODY = WorkerApiController.class.getName() + ".largeBody";
@@ -78,6 +80,7 @@ class WorkerApiController {
         this.metrics = metrics;
         this.mapper = json.mapper();
         this.largeBodies = new java.util.concurrent.Semaphore(properties.maxLargeBodies());
+        this.largeFanIns = new java.util.concurrent.Semaphore(properties.maxLargeBodies());
     }
 
     // ---- Sessions ----
@@ -189,7 +192,18 @@ class WorkerApiController {
             Credential credential = credential(request);
             Body body = body(request, properties.maxRequestBytes(), Set.of("leaseToken"));
             Session session = sessions.identify(sessionId(request), credential.name());
-            return ResponseEntity.ok(service.fanIn(session, taskId, body.uuid("leaseToken", true)));
+            // A fan-in answer can be as large as max-fan-in-bytes (built as a tree here): as many are served at once
+            // per replica as there are permits, beyond that 429.
+            if (!largeFanIns.tryAcquire()) {
+                metrics.rejected("large_bodies");
+                throw new Problem(HttpStatus.TOO_MANY_REQUESTS, WorkerProblems.RATE_LIMITED,
+                        "too many fan-in reads at once on this server; retry", 1000L);
+            }
+            try {
+                return ResponseEntity.ok(service.fanIn(session, taskId, body.uuid("leaseToken", true)));
+            } finally {
+                largeFanIns.release();
+            }
         }, r -> r.getBody() == null ? "error" : r.getBody().path("result").asText());
     }
 

@@ -28,7 +28,9 @@ import org.springframework.boot.context.properties.bind.DefaultValue;
  * @param requestsPerSecond         calls per credential and second, per replica (burst 2x)
  * @param maxAuthFailuresPerSecond  failed authentications per second and replica before they are delayed
  * @param maxAuthDelayed            failed authentications delayed at once before they are refused with 429
- * @param maxLargeBodies            requests with a body over 64 KiB read at once on this replica (429 beyond)
+ * @param maxLargeBodies            requests with a body over 64 KiB read at once on this replica, and fan-in reads
+ *                                  answered at once on it, each a separate budget (429 beyond); per replica, not per
+ *                                  credential
  * @param maxConnections            connections the worker connector accepts
  * @param bootstrapToken            a full worker credential inserted at startup when its name is free (compose, CI)
  * @param claimPolicy               the claim policy; the Java workers' default
