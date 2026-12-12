@@ -23,6 +23,12 @@ when the data volume is first initialised; changing them later means `ALTER ROLE
   reverse proxy with TLS in front of them; the token travels in a header and must not cross a network in clear text.
 - PostgreSQL is not published at all; only the services on the compose network reach it.
 - The worker's actuator (`8081`) is not published either.
+- The worker API (`8082`, off unless `FLOWYARD_WORKER_API_ENABLED=true`, [polyglot-worker.md](polyglot-worker.md)) is
+  bound inside the API container and only exposed to the compose network. Outside compose it binds to
+  `FLOWYARD_WORKER_API_ADDRESS` (default `127.0.0.1`). As soon as it is reachable from outside the host or a private
+  network, put a TLS reverse proxy in front of it. Worker credentials travel in a header; change or revoke the
+  public compose bootstrap credential (`FLOWYARD_WORKER_API_BOOTSTRAP_TOKEN`) before anyone else can reach the port.
+  With the worker API on, each API replica opens 8 more database connections (`FLOWYARD_WORKER_API_DB_POOL_SIZE`).
 - The management ports (API `9464`, worker `9465`) serve the Prometheus scrape (`/actuator/prometheus`) **without
   authentication**. They are only reachable inside the compose network and must never be published; scrape them
   from a Prometheus on the same private network ([observability.md](observability.md)). A negative
