@@ -1,0 +1,252 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:flowyard:schema:workflow-definition:1",
+  "title": "Flowyard workflow definition",
+  "description": "A workflow definition as POST /workflows takes it. Generated from the model; do not edit by hand (docs/adr/0011-workflow-as-code.md). Rules that need the whole document or the server's configuration (known handlers, limits, missing dependencies, cycles) are checked by the API, for example with POST /workflows?dryRun=true.",
+  "type": "object",
+  "required": [
+    "name",
+    "tasks"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "$schema": {
+      "description": "Lets editors find this schema. Accepted at the root only, ignored and never stored.",
+      "type": "string"
+    },
+    "name": {
+      "description": "Workflow name, used in URLs.",
+      "type": "string",
+      "pattern": "^(?:[A-Za-z0-9][A-Za-z0-9._-]{0,99})(?![\\s\\S])"
+    },
+    "tasks": {
+      "description": "The tasks, at least one (at most max-tasks on the server).",
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "$ref": "#/$defs/task"
+      }
+    },
+    "scheduling": {
+      "$ref": "#/$defs/scheduling"
+    }
+  },
+  "$defs": {
+    "task": {
+      "description": "One task, or a fan-out template when fanOut is set.",
+      "type": "object",
+      "required": [
+        "key",
+        "handler"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "key": {
+          "description": "Unique within the workflow; same pattern as the workflow name.",
+          "type": "string",
+          "pattern": "^(?:[A-Za-z0-9][A-Za-z0-9._-]{0,99})(?![\\s\\S])"
+        },
+        "handler": {
+          "description": "Handler that executes the task. The server's known handler set decides (built-ins plus flowyard.handlers.additional).",
+          "type": "string",
+          "pattern": "[^\\u0009-\\u000D\\u001C-\\u0020\\u1680\\u2000-\\u2006\\u2008-\\u200A\\u2028\\u2029\\u205F\\u3000]",
+          "examples": [
+            "collect",
+            "echo",
+            "fail.randomly",
+            "http.call",
+            "sleep"
+          ]
+        },
+        "dependsOn": {
+          "description": "Keys of tasks that must succeed first (at most max-depends-on). Omitted or empty means a root task.",
+          "type": [
+            "array",
+            "null"
+          ],
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "pattern": "[^\\u0009-\\u000D\\u001C-\\u0020\\u1680\\u2000-\\u2006\\u2008-\\u200A\\u2028\\u2029\\u205F\\u3000]"
+          }
+        },
+        "input": {
+          "description": "Any JSON value, passed to the handler unchanged (at most max-input-bytes when serialized). In a fan-out, strings are templates: ${item}, ${item.a.b}, ${index}; $${ for a literal ${."
+        },
+        "maxAttempts": {
+          "description": "Executions before the task is dead-lettered.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 1,
+          "maximum": 100,
+          "default": 3
+        },
+        "idempotencyKey": {
+          "description": "Template rendered once per run. Placeholders: {runId}, {workflow}, {taskKey}; a fan-out also {index} and must use {taskKey} or {index}. Default {runId}:{taskKey}.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "[^\\u0009-\\u000D\\u001C-\\u0020\\u1680\\u2000-\\u2006\\u2008-\\u200A\\u2028\\u2029\\u205F\\u3000]"
+        },
+        "backoffMillis": {
+          "description": "Base of the retry backoff.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0,
+          "maximum": 3600000,
+          "default": 1000
+        },
+        "maxBackoffMillis": {
+          "description": "Cap of the retry backoff.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0,
+          "maximum": 3600000,
+          "default": 60000
+        },
+        "timeoutMillis": {
+          "description": "An attempt running longer fails.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 1,
+          "maximum": 86400000,
+          "default": 3600000
+        },
+        "fanOut": {
+          "$ref": "#/$defs/fanOut"
+        }
+      },
+      "if": {
+        "required": [
+          "fanOut"
+        ],
+        "properties": {
+          "fanOut": {
+            "type": "object"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "dependsOn": {
+            "maxItems": 0
+          },
+          "idempotencyKey": {
+            "pattern": "^(?=[\\s\\S]*\\{(?:taskKey|index)\\})(?:\\{(?:index|runId|taskKey|workflow)\\}|\\{(?![^{}]*\\})|[^{])*(?![\\s\\S])"
+          },
+          "input": {
+            "$ref": "#/$defs/template"
+          }
+        }
+      },
+      "else": {
+        "properties": {
+          "idempotencyKey": {
+            "pattern": "^(?:\\{(?:runId|taskKey|workflow)\\}|\\{(?![^{}]*\\})|[^{])*(?![\\s\\S])"
+          }
+        }
+      }
+    },
+    "fanOut": {
+      "description": "Makes the entry a fan-out template: one child per item of an array in the output of task from.",
+      "type": [
+        "object",
+        "null"
+      ],
+      "required": [
+        "from"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "from": {
+          "description": "Key of the ordinary task whose output holds the items.",
+          "type": "string",
+          "pattern": "^(?:[A-Za-z0-9][A-Za-z0-9._-]{0,99})(?![\\s\\S])"
+        },
+        "path": {
+          "description": "Where the array is in that output: $ or $.a.b (at most 8 members; no wildcards, filters or indexes).",
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^(?:\\$(\\.[A-Za-z0-9_-]{1,64}){0,8})(?![\\s\\S])",
+          "default": "$"
+        },
+        "maxItems": {
+          "description": "Most items accepted (at most max-fan-out-items on the server); more fail the source attempt.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 1,
+          "default": 100
+        }
+      }
+    },
+    "scheduling": {
+      "description": "Default tenant and priority of the runs.",
+      "type": [
+        "object",
+        "null"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "tenant": {
+          "description": "Default tenant of the runs; the workflow name when absent.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^(?:[A-Za-z0-9][A-Za-z0-9._-]{0,99})(?![\\s\\S])"
+        },
+        "priority": {
+          "description": "Default priority within the tenant, higher first.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0,
+          "maximum": 9,
+          "default": 5
+        }
+      }
+    },
+    "template": {
+      "description": "A fan-out input value: strings must follow the template grammar.",
+      "anyOf": [
+        {
+          "type": "string",
+          "pattern": "^(?:\\$\\$\\{|\\$\\{(?:index|item(?:\\.[A-Za-z0-9_-]{1,64}){0,8})\\}|(?!\\$\\{)[\\s\\S])*(?![\\s\\S])"
+        },
+        {
+          "type": [
+            "number",
+            "boolean",
+            "null"
+          ]
+        },
+        {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/template"
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/$defs/template"
+          }
+        }
+      ]
+    }
+  }
+}

@@ -70,3 +70,14 @@ val containerTest by tasks.registering(Test::class) {
 tasks.named("check") {
     dependsOn(containerTest)
 }
+
+// Rewrites schema/workflow-definition.schema.json from the model (ADR 0011); DefinitionSchemaTest fails until it is.
+tasks.register<Test>("updateDefinitionSchema") {
+    description = "Regenerates the committed JSON Schema of workflow definitions."
+    testClassesDirs = sourceSets["test"].output.classesDirs
+    classpath = sourceSets["test"].runtimeClasspath
+    useJUnitPlatform()
+    filter { includeTestsMatching("dev.flowyard.api.schema.DefinitionSchemaTest") }
+    systemProperty("flowyard.updateSchema", "true")
+    outputs.upToDateWhen { false }
+}
