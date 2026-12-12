@@ -257,9 +257,8 @@ no separate keepalive: the heartbeat, sent every `heartbeatMillis` even with no 
   `synchronized`: the lock is held across JDBC calls, and a monitor would pin the virtual thread on JDK 21). The
   state lives in a bounded map (10,000 worker ids, least recently used evicted). The settings are `ClaimLoop`'s
   defaults (`fair`, slack 16, 32 tenants, recheck 100 ms); `flowyard.worker-api.claim-*` exist only to mirror a
-  deployment that changed
-  its Java workers' settings, and the API logs at startup when they differ from the defaults, since one fleet should
-  have one fair order.
+  deployment that changed its Java workers' settings, and the API logs at startup when they differ from the
+  defaults, since one fleet should have one fair order.
 - **It returns at once**, with zero or more tasks. The worker backs off on empty claims with `pollMillis` doubling to
   `maxPollMillis`, the Java worker's idle backoff.
 - **Lease caps.** `max` is cut to the smallest of: `maxClaimBatch`; the session's `concurrency` minus its live
