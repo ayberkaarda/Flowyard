@@ -82,7 +82,7 @@ describe('hostile inputs', () => {
 
 /**
  * A large valid document is accepted within its own bound: accepting legal input is not held to the 2 s budget of
- * refusals, which hostile input must meet (ADR 0011, deviation 28).
+ * refusals, which hostile input must meet (ADR 0011, deviation 34).
  */
 describe('large valid input', () => {
   it('accepts a 100,000-key mapping within 6 s', () => {
