@@ -64,9 +64,13 @@ class LeaderConfig {
     /** Right after the token filter ({@code HIGHEST_PRECEDENCE}): rejected requests never get the header. */
     @Bean
     FilterRegistrationBean<InstanceHeaderFilter> instanceHeaderFilter(InstanceId instanceId,
-            SecurityProperties security) {
+            SecurityProperties security,
+            org.springframework.beans.factory.ObjectProvider<dev.flowyard.api.workerapi.WorkerPort> workerPort) {
         FilterRegistrationBean<InstanceHeaderFilter> registration = new FilterRegistrationBean<>(
-                new InstanceHeaderFilter(instanceId.value(), security.enforced()));
+                new InstanceHeaderFilter(instanceId.value(), security.enforced(), request -> {
+                    dev.flowyard.api.workerapi.WorkerPort port = workerPort.getIfAvailable();
+                    return port != null && port.isWorkerRequest(request);
+                }));
         registration.setOrder(Ordered.HIGHEST_PRECEDENCE + 1);
         return registration;
     }

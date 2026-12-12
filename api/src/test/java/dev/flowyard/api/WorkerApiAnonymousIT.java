@@ -15,4 +15,14 @@ class WorkerApiAnonymousIT extends WorkerApiITBase {
         assertThat(new WorkerClient(workerPort.port(), "anything").claim(1).status()).isEqualTo(401);
         assertThat(client().register("anon", java.util.UUID.randomUUID(), 1).status()).isEqualTo(201);
     }
+
+    @Test
+    void theWorkerPortNeverShowsTheInstanceIdEvenInAnonymousMode() {
+        WorkerClient.Response refused = new WorkerClient(workerPort.port(), null).claim(1);
+        assertThat(refused.headers().firstValue("X-Flowyard-Instance")).isEmpty();
+        WorkerClient.Response registered = client().register("anon-h", java.util.UUID.randomUUID(), 1);
+        assertThat(registered.headers().firstValue("X-Flowyard-Instance")).isEmpty();
+        assertThat(http.getForEntity("/runs?size=1", String.class).getHeaders().getFirst("X-Flowyard-Instance"))
+                .as("the operator port still shows it in anonymous mode").isNotNull();
+    }
 }
