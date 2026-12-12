@@ -127,10 +127,10 @@ class NormalScenariosTest {
             WorkerProcess holder = fleet.byId(worker);
             long bound = 2 * stack.timings.heartbeat().toMillis() + 2000;
             long deadline = System.currentTimeMillis() + bound;
-            while (System.currentTimeMillis() < deadline && !holder.output().toLowerCase().contains("cancel")) {
+            while (System.currentTimeMillis() < deadline && !holder.output().toLowerCase(java.util.Locale.ROOT).contains("cancel")) {
                 Thread.sleep(100);
             }
-            assertThat(holder.output().toLowerCase()).as("the holder noticed the cancellation").contains("cancel");
+            assertThat(holder.output().toLowerCase(java.util.Locale.ROOT)).as("the holder noticed the cancellation").contains("cancel");
         }
     }
 

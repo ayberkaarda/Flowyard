@@ -24,7 +24,7 @@ final class Fleet implements AutoCloseable {
     /** The fleets of {@code -Dflowyard.fleets} (default go,mixed). */
     static List<Kind> selected() {
         return Arrays.stream(System.getProperty("flowyard.fleets", "go,mixed").split(","))
-                .map(s -> Kind.valueOf(s.strip().toUpperCase())).toList();
+                .map(s -> Kind.valueOf(s.strip().toUpperCase(java.util.Locale.ROOT))).toList();
     }
 
     /** Starts a fleet; {@code goUrl} gives each Go worker's API URL (a proxy, or the worker port). */

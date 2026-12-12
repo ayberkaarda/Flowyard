@@ -49,7 +49,7 @@ final class WorkerApiContract {
         Iterator<Map.Entry<String, JsonNode>> paths = DOC.path("paths").fields();
         while (paths.hasNext()) {
             Map.Entry<String, JsonNode> path = paths.next();
-            path.getValue().fieldNames().forEachRemaining(m -> out.add(m.toUpperCase() + " " + path.getKey()));
+            path.getValue().fieldNames().forEachRemaining(m -> out.add(m.toUpperCase(java.util.Locale.ROOT) + " " + path.getKey()));
         }
         return out;
     }

@@ -50,7 +50,7 @@ final class DropClaimProxy implements AutoCloseable {
             for (Map.Entry<String, List<String>> header : exchange.getRequestHeaders().entrySet()) {
                 String name = header.getKey();
                 if (List.of("authorization", "content-type", "flowyard-session", "traceparent")
-                        .contains(name.toLowerCase())) {
+                        .contains(name.toLowerCase(java.util.Locale.ROOT))) {
                     header.getValue().forEach(v -> request.header(name, v));
                 }
             }

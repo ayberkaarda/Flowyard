@@ -311,7 +311,8 @@ class WorkerApiController {
             metrics.request(call, result.apply(response), System.nanoTime() - started);
             return response;
         } catch (Problem p) {
-            metrics.request(call, p.status().series().name().toLowerCase(), System.nanoTime() - started);
+            metrics.request(call, p.status().series().name().toLowerCase(java.util.Locale.ROOT),
+                    System.nanoTime() - started);
             throw p;
         } catch (RuntimeException e) {
             metrics.request(call, "error", System.nanoTime() - started);
@@ -517,7 +518,7 @@ class WorkerApiController {
             }
             try {
                 UUID uuid = UUID.fromString(text);
-                if (!uuid.toString().equals(text.toLowerCase())) {
+                if (!uuid.toString().equals(text.toLowerCase(java.util.Locale.ROOT))) {
                     throw new IllegalArgumentException();
                 }
                 return uuid;

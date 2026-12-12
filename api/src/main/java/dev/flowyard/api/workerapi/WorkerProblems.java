@@ -67,7 +67,7 @@ public final class WorkerProblems {
     /** The problem object. */
     public static Map<String, Object> body(HttpStatus status, String code, String detail, Long retryAfterMillis) {
         Map<String, Object> body = new LinkedHashMap<>();
-        body.put("type", URI.create("urn:flowyard:problem:worker-api:" + code.toLowerCase().replace('_', '-')));
+        body.put("type", URI.create("urn:flowyard:problem:worker-api:" + code.toLowerCase(java.util.Locale.ROOT).replace('_', '-')));
         body.put("title", status.getReasonPhrase());
         body.put("status", status.value());
         body.put("code", code);
