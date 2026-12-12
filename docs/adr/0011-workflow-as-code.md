@@ -393,8 +393,22 @@ in a read-only transaction.
 
 `outcome` is `new-workflow` (`version` 1), `new-version` (`version` the latest plus one) or `unchanged` (`version`
 the latest, whose stored form equals this one); `definition` is the stored form this registration would produce.
-The answer is advisory: a concurrent registration can change it. `dryRun` takes `true` or `false`; any other value
-is a `400`. `dryRun=false` is an ordinary registration.
+The answer is advisory: a concurrent registration can change it.
+
+The parameter is bound as a `String`, not a `boolean`: Spring's boolean binding would turn `?dryRun` and
+`?dryRun=` into the default (a real registration) and accept `yes`, `on` and `1`. The rule, so that a malformed
+dry run never writes: absent means a registration; exactly `true` means a dry run; exactly `false` means a
+registration; anything else, the empty value included (`?dryRun`, `?dryRun=`, `?dryRun=1`, `?dryRun=yes`,
+`?dryRun=TRUE`), is a `400` before the body is read. A repeated parameter is a `400` too.
+
+What the dry run does not touch, stated because each is a question a reader will ask:
+
+- **Triggers and versions**: it writes nothing, so no version is created, no trigger sees a new latest version and
+  no run history entry exists.
+- **HA**: it reads only the definition table, works on any replica and needs no leader (ADR 0007).
+- **Load**: the CLI calls it once per `validate` and the dashboard once per explicit Check, never per keystroke. It
+  costs what a registration's validation costs plus one indexed read of the latest version.
+- **Rate limiting**: registration has none, so the dry run needs none.
 
 ### `415` for YAML
 
@@ -662,8 +676,10 @@ API (`api`, Testcontainers as usual):
    where an integer is expected behaves as before; `application/yaml` on `POST /workflows` is still `415`, now with
    the new detail.
 2. **Dry run.** For a new name, a changed and an unchanged definition: the outcome and version, the stored form
-   equal to what a registration then stores, no row written (rows of `workflow_def` before and after),
-   the same `400` body as a registration for an invalid one, `dryRun=maybe` is `400`, and the token is required.
+   equal to what a registration then stores, no row written (rows of `workflow_def` before and after), the same
+   `400` body as a registration for an invalid one, and the token is required. `?dryRun`, `?dryRun=`,
+   `?dryRun=1`, `?dryRun=yes`, `?dryRun=TRUE` and a repeated `dryRun` are each a `400` with no row written;
+   `?dryRun=false` and no parameter register.
 3. **`415` detail** for the three YAML media types; unchanged for `text/plain`.
 4. **Schema golden** (`DefinitionSchemaTest`): the generated schema equals the committed file; a record component
    without a rule fails the generator (tested with a fixture record); the schema uses only the keyword subset.
