@@ -1116,6 +1116,34 @@ Cut after review to keep M8 a module of size M. Each can be added later without 
 | A credentials UI | Operator routes and docs suffice. |
 | A Rust worker | The suite admits one later. |
 
+## Review findings
+
+One independent review of the first version (keep the direction, revise with changes and a smaller scope):
+
+| # | Finding | Answer |
+|---|---|---|
+| F1 | Long poll rested on a false premise: the outbox reader reads only while an event stream is open; parked claims bring lock-outs, orphaned leases and proxy issues | Resolved: long poll deferred; claims return at once with the Java idle backoff; `waitMillis`, waiters, `CLAIM_IN_PROGRESS`, the server-side release on a failed write and test 5 removed. |
+| F2 | Sessions not bound to the credential; session ids in URL paths; reconcile without a token could release another worker's tasks | Resolved: every session lookup includes the authenticated credential (`404 SESSION_UNKNOWN` otherwise); session ids only in `Flowyard-Session`; `/sessions/end`, keepalive merged into heartbeats; reconciliation only for the current live session. Tests 3, 6. |
+| F3 | Scope beyond an M module | Resolved: the recommended cuts adopted; see [Deferred](#deferred-from-m8). |
+| F4 | Cross-fleet oracle and timing bounds made the gate flaky; C14 statistical; long CI | Resolved: declared expected end states per scenario, cross-fleet comparison only for deterministic outputs (C1, C8); lease 3 s, heartbeat 1 s, reaper 500 ms; Go-only and mixed on pull requests, Java-only nightly; Java fleet as boot-jar subprocesses; C5 folded into C3, C11, C13, C14 removed. |
+| F5 | Clock bases under-specified; "never earlier than the worker's own" false for Go | Resolved: `leaseRemainingMillis` and `timeoutRemainingMillis` measured just before the response; Go derives `giveUpAt` and `deadline` from them; sentence corrected. |
+| F6 | Task logs not state-fenced; remote log volume unbounded | Resolved: remote insert adds `state = 'RUNNING'` and `worker_id`; success line written by the API; 10,000 lines per attempt and a per-credential line rate. Test 11. |
+| F7 | "Moved unchanged, tests unchanged" could not hold; telemetry interleaved | Resolved: extraction in place in `dev.flowyard.worker.exec`, no file moves, `nextStartKey` kept as a delegate, a per-sub-claim telemetry listener; `api` uses a library jar of `:worker`; A6 reads "no assertion changed"; gated by B2. Test 17. |
+| F8 | `http.call` parity in Go had known security divergences | Resolved by deferral: `http.call` not in the Go worker; the profile narrows the API's handler set; the divergences and what a port must do are recorded under [Handlers](#handlers). |
+| F9 | Unauthenticated traffic could load the database and grow the negative cache | Resolved: in-memory credential snapshot reloaded every 5 s (no per-request lookup), a pre-authentication throttle per address and per replica with bounded keys. Test 2. |
+| F10 | Fan-in and fan-out exactness stated wrongly | Resolved: stated truthfully (fan-in is `loadFanIn`'s object, fan-out child inputs from `FanOutPlanner`, both `double` on both paths); exact for inputs, params and plain outputs; pinned by test 18; exact decimals deferred. |
+| F11 | The remote release bound duplicated `RELEASE_UNRECORDED` without its delay | Resolved: every remote release is `RELEASE_UNRECORDED` with `unrecordedReleaseDelay` and the shared limit of 3 through `OutcomeRecorder`; no new SQL. Test 10. |
+| F12 | Fail-closed authentication against `allow-anonymous` and the filter order unspecified | Resolved: filter order stated (`PortRouteFilter`, `ApiTokenFilter` skipping the worker port, `WorkerAuthFilter`), worker authentication independent of `allow-anonymous`, `/error` and actuator `404` on the worker port. Test 1. |
+| F13 | Lease counting called index-backed; session concurrency capped only one claim | Resolved: wording corrected (the `RUNNING` partial index filtered by `worker_id`); live leases capped per session at its `concurrency` and per credential at `maxLeases`. Test 4. |
+| F14 | Second connector's executor and the pool's acquire timeout | Resolved: virtual-thread executor set on the added connector; worker pool `connection-timeout` 2 s mapped to `503`; existing `DataSource` `@Primary`. Tests 1, 13. |
+| F15 | Bench gates not measurable as written; thresholds guessed | Resolved: B2 is the full existing gate suite against `main` at existing thresholds; B1 report-only with a 0.5x floor and a breakdown; B3 is claim-to-start latency on a chain probe added to gate mode; B4 dropped; metric scraping stays Java-only. |
+| F16 | `complete` accepted past the attempt deadline | Resolved: the binding read returns the deadline; `complete` past it plus one heartbeat interval records `ATTEMPT_TIMEOUT`. Test 8. |
+| F17 | R2's justification inaccurate | Resolved: reworded (`MARK_DEAD` and `CANCEL_TASKS` keep `worker_id`; safety rests on fresh tokens and token-fenced writes). |
+| F18 | Statement shapes of the binding read and heartbeats unspecified | Resolved: the binding read returns the columns to rebuild `ClaimedTask`; heartbeats renew in one autocommit update and classify only missing rows; start lines best effort. |
+| F19 | Bootstrap upsert could un-revoke or replace a digest | Resolved: `INSERT ... ON CONFLICT DO NOTHING`, a warning on a differing digest, banner kept. Test 2. |
+| F20 | Chaos halt without worker opt-in | Moot for M8 (remote chaos deferred); the opt-in is recorded as a requirement for when it comes. |
+| F21 | One claim policy, fan-in read cost, Go dependency graph, replaced sessions, NUL check memory | Resolved: `ClaimLoop`'s defaults with a startup warning on divergence; fan-in reads limited per lease; tracing deferred so the module graph is `client_golang` only, checked as a whole; task calls of replaced sessions honoured; streaming U+0000 check. |
+
 ## Open points to check at implementation
 
 - Binding routes to connectors in Spring Boot 3.5 with Tomcat: the local port of the request in `PortRouteFilter`, the
