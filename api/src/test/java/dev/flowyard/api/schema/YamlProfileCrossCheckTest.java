@@ -14,6 +14,7 @@ import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Date;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.stream.Stream;
 import org.junit.jupiter.api.Test;
@@ -32,12 +33,20 @@ class YamlProfileCrossCheckTest {
             .enable(DeserializationFeature.USE_BIG_DECIMAL_FOR_FLOATS)
             .enable(DeserializationFeature.USE_BIG_INTEGER_FOR_INTS);
 
+    /**
+     * Loads with the root locale: SnakeYAML lowercases float scalars with the default locale, so under a Turkish locale
+     * {@code -.Inf} becomes {@code -.ınf} and fails to load. The readings must not depend on the machine.
+     */
     private static Object load(Path file) throws IOException {
+        Locale previous = Locale.getDefault();
+        Locale.setDefault(Locale.ROOT);
         try (InputStream in = Files.newInputStream(file)) {
             LoaderOptions options = new LoaderOptions();
             options.setNestingDepthLimit(100);
             options.setCodePointLimit(4 * 1024 * 1024);
             return new Yaml(options).load(in);
+        } finally {
+            Locale.setDefault(previous);
         }
     }
 
