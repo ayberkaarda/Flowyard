@@ -501,8 +501,12 @@ class WorkerApiIT extends WorkerApiITBase {
     io.micrometer.core.instrument.MeterRegistry meters;
 
     private long serialisedClaims() {
+        return claims("serialised");
+    }
+
+    private long claims(String mode) {
         io.micrometer.core.instrument.Timer timer = meters.find("flowyard.worker.api.claim.transaction")
-                .tag("mode", "serialised").timer();
+                .tag("mode", mode).timer();
         return timer == null ? 0 : timer.count();
     }
 
@@ -527,6 +531,30 @@ class WorkerApiIT extends WorkerApiITBase {
         assertThat(serialisedClaims()).isEqualTo(before + 1);
         assertThat(claimed.body().path("tasks").size()).isEqualTo(1);
         assertThat(claimed.body().path("capped").asBoolean()).isTrue();
+    }
+
+    @Test
+    void claimsRunInParallelAgainSoonAfterTheConcurrenciesFitTheAllowance() {
+        String token = newCredential("again", 4);
+        WorkerClient stays = new WorkerClient(workerPort.port(), token);
+        assertThat(stays.register("a", UUID.randomUUID(), 4).status()).isEqualTo(201);
+        WorkerClient leaves = new WorkerClient(workerPort.port(), token);
+        assertThat(leaves.register("b", UUID.randomUUID(), 4).status()).isEqualTo(201);
+        long serialised = serialisedClaims();
+        assertThat(stays.claim(1).status()).isEqualTo(200);
+        assertThat(serialisedClaims()).isEqualTo(serialised + 1);
+        assertThat(leaves.post("/worker/v1/sessions/end", "{}").status()).isEqualTo(204);
+        long parallel = claims("parallel");
+        long until = System.nanoTime() + 10_000_000_000L;
+        // The worker keeps claiming, as an idle one does: that must not keep the credential serialised.
+        while (claims("parallel") == parallel && System.nanoTime() < until) {
+            assertThat(stays.claim(1).status()).isEqualTo(200);
+            sleep(100);
+        }
+        assertThat(claims("parallel")).isGreaterThan(parallel);
+        serialised = serialisedClaims();
+        assertThat(stays.claim(1).status()).isEqualTo(200);
+        assertThat(serialisedClaims()).isEqualTo(serialised);
     }
 
     @Test

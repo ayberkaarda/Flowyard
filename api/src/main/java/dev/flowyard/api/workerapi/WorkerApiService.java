@@ -182,10 +182,17 @@ public class WorkerApiService {
             if (claimer.lock().tryLock(CLAIM_WAIT.toNanos(), TimeUnit.NANOSECONDS)) {
                 try {
                     Long until = serialised.get(session.credential());
-                    if (until == null || System.nanoTime() - until >= 0) {
+                    boolean exclusive = until != null && System.nanoTime() - until < 0;
+                    if (!exclusive) {
                         claimed = claim(session, maxLeases, max, claimer.strategy(), true, waiting, deadline);
+                        exclusive = claimed != null && claimed.needsExclusive();
+                        if (exclusive) {
+                            // Only this finding sets the mark: a serialised claim must not prolong it, or a credential
+                            // whose sessions fit again would stay serialised for as long as it is busy.
+                            serialised.put(session.credential(), System.nanoTime() + SERIALISED_FOR.toNanos());
+                        }
                     }
-                    if (until != null && claimed == null || claimed != null && claimed.needsExclusive()) {
+                    if (exclusive) {
                         claimed = claimSerialised(session, maxLeases, max, claimer.strategy(), waiting, deadline);
                     }
                 } finally {
@@ -220,7 +227,6 @@ public class WorkerApiService {
     /** The claim of a credential whose sessions could exceed {@code maxLeases}: one at a time, its leases counted. */
     private Claimed claimSerialised(Session session, int maxLeases, int max, ClaimStrategy strategy, long waiting,
             long deadline) throws InterruptedException {
-        serialised.put(session.credential(), System.nanoTime() + SERIALISED_FOR.toNanos());
         ReentrantLock local = credentialLocks.computeIfAbsent(session.credential(), c -> new ReentrantLock());
         if (!local.tryLock(deadline - System.nanoTime(), TimeUnit.NANOSECONDS)) {
             return null;
