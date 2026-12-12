@@ -125,6 +125,12 @@ export function apiPostRaw(path: string, json: string, extraHeaders?: Record<str
   return request(path, { method: 'POST', headers: { 'Content-Type': 'application/json', ...extraHeaders }, body: json });
 }
 
+/** POSTs text that is already JSON and hands back the answer's text untouched (exact numbers). */
+export async function apiPostRawText(path: string, json: string): Promise<string> {
+  const text = await request(path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: json }, { raw: true });
+  return typeof text === 'string' ? text : '';
+}
+
 /** GET returning the response text as sent, for values that must not pass through JS numbers. */
 export async function apiGetText(path: string, signal?: AbortSignal): Promise<string> {
   const text = await request(path, { method: 'GET', signal }, { raw: true });

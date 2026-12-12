@@ -1,0 +1,10 @@
+{
+  "name": "flowyard-examples",
+  "private": true,
+  "type": "module",
+  "description": "The example workflows as TypeScript, built with the SDK in ../sdk/ts.",
+  "packageManager": "pnpm@12.8.1",
+  "dependencies": {
+    "@flowyard/sdk": "link:../sdk/ts"
+  }
+}

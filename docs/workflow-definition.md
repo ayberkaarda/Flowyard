@@ -5,6 +5,10 @@ start it with `POST /workflows/{name}/runs`. A complete 15-task example lives in
 [`examples/etl-15.json`](../examples/etl-15.json); fan-out examples in `examples/fanout-*.json` (see
 [Fan-out and fan-in](#fan-out-and-fan-in)).
 
+Definitions can also be written as YAML or TypeScript and compiled to this JSON with the SDK in `sdk/ts` (the
+`flowyard` CLI) or the dashboard's Register page: see [workflow-as-code.md](workflow-as-code.md). Every example
+exists in all three notations (`examples/yaml/`, `examples/ts/`), and CI checks that they compile to the same JSON.
+
 ```json
 {
   "name": "nightly-report",
@@ -23,6 +27,8 @@ start it with `POST /workflows/{name}/runs`. A complete 15-task example lives in
 | Field | Required | Meaning |
 |---|---|---|
 | `name` | yes | Workflow name, `[A-Za-z0-9][A-Za-z0-9._-]{0,99}` (used in URLs). |
+| `scheduling` | no | `{tenant, priority}`: default tenant (same pattern as `name`; the workflow name when absent) and priority (0 to 9, default 5, higher first within a tenant) of the runs; a start request or trigger overrides them ([scheduling.md](scheduling.md)). |
+| `$schema` | no | A string naming the [JSON Schema](#json-schema) for editors. Accepted at the root only, ignored and never stored. |
 | `tasks` | yes | At least one task, at most `max-tasks` (see [Limits](#limits)). |
 | `tasks[].key` | yes | Unique within the workflow, same pattern as `name`. |
 | `tasks[].handler` | yes | Handler that executes the task. Built-ins: `sleep`, `http.call`, `fail.randomly`, `echo`, `collect`. |
@@ -35,7 +41,25 @@ start it with `POST /workflows/{name}/runs`. A complete 15-task example lives in
 | `tasks[].idempotencyKey` | no | Template rendered once per run. Placeholders: `{runId}`, `{workflow}`, `{taskKey}`; a fan-out task also `{index}`. Default `{runId}:{taskKey}`. |
 | `tasks[].fanOut` | no | Makes the entry a fan-out template: `{from, path, maxItems}`, see [Fan-out and fan-in](#fan-out-and-fan-in). |
 
-Unknown fields are rejected, so a typo such as `depends_on` fails loudly instead of being ignored.
+Unknown fields are rejected, so a typo such as `depends_on` fails loudly instead of being ignored; that holds inside
+`scheduling` too. A member given twice (`"maxAttempts": 2, "maxAttempts": 4`), anywhere in the body including
+`input`, is refused rather than resolved to one of them, and the definition's own fields are not coerced: a string
+field takes a JSON string (`"key": 5` is refused), an integer field a JSON integer (`"3"`, `""` and `3.0` are
+refused). `null` means "absent" for every optional field. `input` is any JSON value and is not checked here. Content after the definition is refused, and a body declared with
+a charset other than UTF-8 is decoded with it.
+
+## JSON Schema
+
+[`schema/workflow-definition.schema.json`](../schema/workflow-definition.schema.json) (JSON Schema draft 2020-12)
+describes every rule that can be checked from one field: the members, their types, patterns and ranges, the fan-out
+rules and the template grammar. It is generated from the Java model and checked in the backend build, so it cannot
+drift from the API ([ADR 0011](adr/0011-workflow-as-code.md)). Rules that need the whole document or the server's
+configuration are not in it: the known handler set, the limits below, unique task keys, missing dependencies,
+cycles, nested fan-out and U+0000; check them with `POST /workflows?dryRun=true` (or `flowyard validate`).
+
+Editors pick the schema up from a root `"$schema": "<path to the schema>"` member in JSON (the examples carry one)
+and from a `# yaml-language-server: $schema=<path>` comment in YAML; see
+[workflow-as-code.md](workflow-as-code.md#editor-support).
 
 ## Built-in handlers
 
@@ -284,7 +308,8 @@ workers need no limit settings.
 ## Errors
 
 Every error is `application/problem+json`. Malformed bodies give `400` naming the field, e.g.
-`tasks[0].depends_on: unknown field`; unknown workflows and runs give `404`; a registration that still
+`tasks[0].depends_on: unknown field`, `tasks[0].maxAttempts: duplicate field` or
+`tasks[0].key: invalid value for this field`; a body sent as YAML gets `415` with a pointer to the compiler; unknown workflows and runs give `404`; a registration that still
 loses a version race after retries gives `409`; anything unexpected gives `500` with a generic detail
 (the cause is only logged).
 
@@ -307,6 +332,7 @@ READ COMMITTED; a unique-key conflict on `(name, version)` is retried up to thre
 | Method and path | Result |
 |---|---|
 | `POST /workflows` | `201`/`200` with `{id, name, version, createdAt, definition}`; `Location: /workflows/{name}/versions/{version}` |
+| `POST /workflows?dryRun=true` | `200` with `{name, outcome, version, definition}`, nothing written ([api.md](api.md#dry-run)) |
 | `GET /workflows` | `{items: [{name, latestVersion, versionCount, updatedAt}]}` |
 | `GET /workflows/{name}` | `{name, latest, versions: [{id, version, createdAt}]}`, newest version first |
 | `GET /workflows/{name}/versions/{version}` | One stored version |

@@ -1,0 +1,16 @@
+"1_000": "_:[ $ [${#\u2028"
+"":
+  "x: y: z":
+    "/b}\t\u2028/'Yé": "null"
+    "'\\": "\"X}\""
+    "#$,b":
+      - 1
+      - ",Z\u2028a/Z$"
+      - "\u0007"
+    "-":
+      - Yc/YY
+      - null
+      - " 9$"
+      - "https://example.org/a?b=c#d"
+"}Y\".-\n0\t\naZ": "https://example.org/a?b=c#d"
+"-.Inf": "]]'\u2028\ta-a"

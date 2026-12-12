@@ -1,0 +1,21 @@
+k0: NaN
+NaN:
+  - NaN
+k2: Infinity
+Infinity:
+  - Infinity
+k4: "true "
+"true ":
+  - "true "
+k6: " true"
+" true":
+  - " true"
+k8: "TRUE"
+"TRUE":
+  - "TRUE"
+k10: "yes!"
+"yes!":
+  - "yes!"
+k12: key=value
+key=value:
+  - key=value

@@ -1,0 +1,20 @@
+# Allowlist for the web image, built from the repository root: the dashboard, the SDK it uses and the schema the SDK
+# ships. Everything else (build output, local tool folders, node_modules) stays out of the context.
+**
+!web/
+!sdk/ts/
+!schema/workflow-definition.schema.json
+**/node_modules/
+**/dist/
+sdk/ts/schema/
+web/e2e/
+web/playwright-report/
+web/test-results/
+# Local and secret files never enter the context: env files, npm credentials, logs, coverage and caches.
+**/.env*
+**/*.local
+**/.npmrc
+**/*.log
+**/coverage/
+**/.vite/
+**/*.tsbuildinfo

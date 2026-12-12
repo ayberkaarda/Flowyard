@@ -30,6 +30,7 @@ export function Toaster({ children }: { children: ReactNode }) {
   }, [toast]);
 
   const api = useMemo<ToastApi>(() => ({ show, clear }), [show, clear]);
+  const action = toast?.action;
 
   return (
     <ToastContext.Provider value={api}>
@@ -39,11 +40,23 @@ export function Toaster({ children }: { children: ReactNode }) {
           <div key={toast.id} className="toast" role={toast.tone === 'error' ? 'alert' : 'status'}>
             <StateDot state={toast.tone === 'error' ? 'dead' : 'succeeded'} size={26} ring={0} glyph={14} />
             <span className="toast__msg">{toast.message}</span>
-            {toast.action && (
-              <Link to={toast.action.to} className="toast__action" onClick={() => { clear(); }}>
-                {toast.action.label}
-              </Link>
-            )}
+            {action &&
+              ('to' in action ? (
+                <Link to={action.to} className="toast__action" onClick={() => { clear(); }}>
+                  {action.label}
+                </Link>
+              ) : (
+                <button
+                  type="button"
+                  className="toast__action toast__action--button"
+                  onClick={() => {
+                    clear();
+                    action.run();
+                  }}
+                >
+                  {action.label}
+                </button>
+              ))}
             {(toast.sticky ?? toast.tone === 'error') && (
               <button type="button" className="toast__close" aria-label="Dismiss" onClick={() => { clear(); }}>
                 <Icon name="close" size={14} />

@@ -1,4 +1,5 @@
 {
+  "$schema": "../schema/workflow-definition.schema.json",
   "name": "fanout-thumbnails",
   "tasks": [
     { "key": "list", "handler": "echo", "input": { "items": [

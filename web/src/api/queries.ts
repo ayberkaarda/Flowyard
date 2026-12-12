@@ -1,6 +1,7 @@
 import { keepPreviousData, useMutation, useQuery, useQueryClient, type QueryClient } from '@tanstack/react-query';
 import { mergeLogLines, mergeRunSnapshot } from '../events/merge';
-import { apiGet, apiPost, apiPostRaw } from './client';
+import { apiGet, apiGetText, apiPost, apiPostRaw, apiPostRawText } from './client';
+import { rawMember } from './rawJson';
 import { arr, obj, toLogPage, toRunDetail, toRunSummary, toTaskDetail } from './normalize';
 import type {
   DeadLetter,
@@ -9,6 +10,7 @@ import type {
   RequeueResult,
   RunDetail,
   RunSummary,
+  DryRunResult,
   WorkflowDetail,
   WorkflowSummary,
   WorkflowVersion,
@@ -119,7 +121,13 @@ export function useWorkflow(name: string | null) {
   return useQuery({
     queryKey: keys.workflow(name ?? ''),
     enabled: !!name,
-    queryFn: async ({ signal }) => (await apiGet(`/workflows/${encodeURIComponent(name ?? '')}`, signal)) as WorkflowDetail,
+    queryFn: async ({ signal }) => {
+      // The text is kept so the definition can be shown and exported with its exact numbers.
+      const text = await apiGetText(`/workflows/${encodeURIComponent(name ?? '')}`, signal);
+      const detail = JSON.parse(text) as WorkflowDetail;
+      const latest = rawMember(text, 'latest');
+      return { ...detail, latest: { ...detail.latest, definitionText: latest === null ? null : rawMember(latest, 'definition') } };
+    },
   });
 }
 
@@ -127,8 +135,10 @@ export function useWorkflowVersion(name: string | null, version: number | null) 
   return useQuery({
     queryKey: keys.workflowVersion(name ?? '', version ?? 0),
     enabled: !!name && version !== null,
-    queryFn: async ({ signal }) =>
-      (await apiGet(`/workflows/${encodeURIComponent(name ?? '')}/versions/${String(version)}`, signal)) as WorkflowVersion,
+    queryFn: async ({ signal }) => {
+      const text = await apiGetText(`/workflows/${encodeURIComponent(name ?? '')}/versions/${String(version)}`, signal);
+      return { ...(JSON.parse(text) as WorkflowVersion), definitionText: rawMember(text, 'definition') };
+    },
   });
 }
 
@@ -203,6 +213,23 @@ export function useRegisterWorkflow() {
     onSuccess: (wf) => {
       void client.invalidateQueries({ queryKey: keys.workflows });
       void client.invalidateQueries({ queryKey: keys.workflow(wf.name) });
+    },
+  });
+}
+
+/** Asks the API what registering `json` would do, without registering it (`POST /workflows?dryRun=true`). */
+export function useCheckWorkflow() {
+  return useMutation({
+    mutationFn: async (json: string): Promise<DryRunResult> => {
+      const text = await apiPostRawText('/workflows?dryRun=true', json);
+      const o = obj(JSON.parse(text) as unknown);
+      const outcome = o.outcome === 'new-workflow' || o.outcome === 'unchanged' ? o.outcome : 'new-version';
+      return {
+        name: typeof o.name === 'string' ? o.name : '',
+        outcome,
+        version: typeof o.version === 'number' ? o.version : 1,
+        definitionText: rawMember(text, 'definition'),
+      };
     },
   });
 }

@@ -1,4 +1,5 @@
 {
+  "$schema": "../schema/workflow-definition.schema.json",
   "name": "etl-nightly",
   "tasks": [
     { "key": "extract-orders", "handler": "sleep", "input": { "millis": 500 }, "maxAttempts": 5 },

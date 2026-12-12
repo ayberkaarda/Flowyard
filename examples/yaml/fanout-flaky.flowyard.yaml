@@ -1,0 +1,33 @@
+# yaml-language-server: $schema=../../schema/workflow-definition.schema.json
+#
+# examples/fanout-flaky.json as YAML: children that fail at random, a join that waits for all of them, and the
+# dead-letter and requeue path when a child runs out of attempts.
+name: fanout-flaky
+tasks:
+  - key: list
+    handler: echo
+    input:
+      items:
+        - {name: part-0, p: 0.1}
+        - {name: part-1, p: 0.6}
+        - {name: part-2, p: 0.2}
+        - {name: part-3, p: 0.7}
+        - {name: part-4, p: 0.15}
+        - {name: part-5, p: 0.5}
+        - {name: part-6, p: 0.25}
+        - {name: part-7, p: 0.4}
+  - key: process
+    handler: fail.randomly
+    fanOut: {from: list, path: $.items, maxItems: 8}
+    input:
+      p: ${item.p}
+      part: ${item.name}
+    maxAttempts: 2
+    backoffMillis: 500
+  - key: merge
+    handler: collect
+    dependsOn: [process]
+  - key: report
+    handler: echo
+    dependsOn: [merge]
+    input: {message: all parts merged}

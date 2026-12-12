@@ -61,7 +61,8 @@ unexpired tickets exist (`429` beyond); when the database cannot be reached, iss
 
 | Endpoint | Response |
 |---|---|
-| `POST /workflows` | Registers a definition ([workflow-definition.md](workflow-definition.md)); `201` new version, `200` unchanged |
+| `POST /workflows` | Registers a definition ([workflow-definition.md](workflow-definition.md)); `201` new version, `200` unchanged. `application/json` (or `application/*+json`) only: YAML media types get `415` with a pointer to the compiler ([workflow-as-code.md](workflow-as-code.md)) |
+| `POST /workflows?dryRun=true` | Validates exactly like a registration and writes nothing: `200` `{name, outcome, version, definition}` with `outcome` `new-workflow`, `new-version` or `unchanged`; the same `400` as a registration when invalid; any `dryRun` value other than `true` or `false` is a `400`, see [Dry run](#dry-run) |
 | `GET /workflows` | `{items: [{name, latestVersion, versionCount, updatedAt}]}` |
 | `GET /workflows/{name}` | `{name, latest, versions: [{id, version, createdAt}]}` |
 | `GET /workflows/{name}/versions/{v}` | One stored version |
@@ -81,6 +82,22 @@ unexpired tickets exist (`429` beyond); when the database cannot be reached, iss
 | `GET /internals/claim-plan` | Plan of the claim query, see [Internals](#internals-get-internalsclaim-plan) |
 | `GET /cluster` | Control-plane replicas, leader and term, see [Cluster](#cluster) |
 | `/triggers...`, `POST /hooks/{triggerId}` | Cron and webhook triggers, see [Triggers](#triggers) |
+
+### Dry run
+
+`POST /workflows?dryRun=true` takes the same body, token and limits as a registration and runs the same checks
+(parsing, validation, input sizes, U+0000), then reads the latest version of the name without a lock and reports
+what a registration would do:
+
+```json
+{"name": "fanout-thumbnails", "outcome": "unchanged", "version": 3, "definition": {"name": "fanout-thumbnails", "tasks": []}}
+```
+
+`version` is 1 for `new-workflow`, the latest plus one for `new-version` and the latest for `unchanged`;
+`definition` is the stored form the registration would produce (defaults filled in). Nothing is written, so no
+version is created and no trigger sees one. The answer is advisory: a concurrent registration can change it. The
+parameter must be exactly `true` or `false`; `?dryRun`, `?dryRun=`, `?dryRun=1`, `?dryRun=yes` and a repeated
+parameter are `400` and write nothing ([ADR 0011](adr/0011-workflow-as-code.md)).
 
 ### Tasks in `GET /runs/{id}`
 

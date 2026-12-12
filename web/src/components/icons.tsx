@@ -69,6 +69,9 @@ const ICON_PATHS = {
   plus: <path d="M8 3v10M3 8h10" />,
   chevronDown: <path d="M4 6l4 4 4-4" />,
   chevronUp: <path d="M4 10l4-4 4 4" />,
+  chevronRight: <path d="M6 3.5 10.5 8 6 12.5" />,
+  check: <path d="M3.2 8.4 6.4 11.4 12.8 4.6" />,
+  download: <path d="M8 2.5v7.5M4.8 7 8 10.2 11.2 7M3 13.5h10" />,
   fan: (
     <>
       <path d="M2.6 8h3.6" />

@@ -3,3 +3,5 @@
 gradlew text eol=lf
 *.sh text eol=lf
 *.bat text eol=crlf
+# Conformance corpora are compared byte for byte (positions, byte order marks, UTF-16 input); never converted.
+schema/conformance/** -text

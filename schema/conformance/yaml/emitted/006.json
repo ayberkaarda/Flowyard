@@ -1,0 +1,42 @@
+{
+  "k0": "a\\b",
+  "a\\b": [
+    "a\\b"
+  ],
+  "k2": "/",
+  "/": [
+    "/"
+  ],
+  "k4": "a/b",
+  "a/b": [
+    "a/b"
+  ],
+  "k6": "https://example.org/a?b=c#d",
+  "https://example.org/a?b=c#d": [
+    "https://example.org/a?b=c#d"
+  ],
+  "k8": "tab\there",
+  "tab\there": [
+    "tab\there"
+  ],
+  "k10": "line\nbreak",
+  "line\nbreak": [
+    "line\nbreak"
+  ],
+  "k12": "cr\rlf",
+  "cr\rlf": [
+    "cr\rlf"
+  ],
+  "k14": "",
+  "": [
+    ""
+  ],
+  "k16": " ",
+  " ": [
+    " "
+  ],
+  "k18": " ",
+  " ": [
+    " "
+  ]
+}

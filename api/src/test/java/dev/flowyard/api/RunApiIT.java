@@ -123,6 +123,10 @@ class RunApiIT extends PostgresIT {
         JsonNode old = json(postJson("/workflows/" + name + "/runs", "{\"version\": 1}"));
         assertThat(old.path("workflow").path("version").asInt()).isEqualTo(1);
         assertThat(old.path("tasks")).hasSize(4);
+
+        // ADR 0011, test 1a: strict definition parsing does not reach run requests; a numeric string still binds.
+        JsonNode coerced = json(postJson("/workflows/" + name + "/runs", "{\"version\": \"1\"}"));
+        assertThat(coerced.path("workflow").path("version").asInt()).isEqualTo(1);
     }
 
     @Test

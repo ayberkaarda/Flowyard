@@ -1,16 +1,13 @@
-import { useMemo } from 'react';
 import { Link, Navigate, useNavigate, useParams, useSearchParams } from 'react-router';
 import { describeError } from '../api/errors';
 import { useStartRun, useWorkflow, useWorkflowVersion, useWorkflows } from '../api/queries';
 import type { WorkflowDefinition } from '../api/types';
-import { CodeView } from '../components/CodeView';
 import { ErrorCard } from '../components/ErrorCard';
-import { formatDefinition } from '../components/json';
 import { Icon } from '../components/icons';
 import { useToast } from '../components/toastContext';
 import { Skeleton, StateChip } from '../components/ui';
 import { dayMonth, dayMonthTime, plural } from '../domain/format';
-import { FanOutTemplates } from '../features/workflows/FanOutTemplates';
+import { StoredDefinition } from '../features/definition/StoredDefinition';
 
 function summarize(definition: WorkflowDefinition | undefined): string {
   const tasks = Array.isArray(definition?.tasks) ? definition.tasks : [];
@@ -28,8 +25,9 @@ function WorkflowDetailCard({ name }: { name: string }) {
   const requested = Number(params.get('v'));
   const version = Number.isInteger(requested) && requested > 0 ? requested : latest;
   const shown = useWorkflowVersion(name, version !== latest ? version : null);
-  const definition = version === latest ? workflow.data?.latest.definition : shown.data?.definition;
-  const text = useMemo(() => (definition ? formatDefinition(definition) : ''), [definition]);
+  const stored = version === latest ? workflow.data?.latest : shown.data;
+  const definition = stored?.definition;
+  const definitionText = stored?.definitionText;
   const start = useStartRun();
   const navigate = useNavigate();
   const toast = useToast();
@@ -48,21 +46,6 @@ function WorkflowDetailCard({ name }: { name: string }) {
           <span className="muted">{definition ? `Version ${version ?? ''} · ${summarize(definition)}` : 'Loading…'}</span>
         </div>
         <div className="actions">
-          <button
-            type="button"
-            className="btn"
-            disabled={!definition}
-            onClick={() => {
-              void navigator.clipboard
-                .writeText(JSON.stringify(definition, null, 2))
-                .then(() => {
-                  toast.show({ tone: 'success', message: `Copied ${name} v${version ?? ''} as JSON.` });
-                })
-                .catch(() => undefined);
-            }}
-          >
-            Copy JSON
-          </button>
           <button
             type="button"
             className="btn primary"
@@ -85,8 +68,8 @@ function WorkflowDetailCard({ name }: { name: string }) {
           </button>
         </div>
       </div>
-      <div className="split" style={{ gap: 32 }}>
-        <div style={{ flex: '1 1 280px' }}>
+      <div className="split" style={{ gap: 32, alignItems: 'flex-start' }}>
+        <div style={{ flex: '1 1 240px' }}>
           <h3 className="panel-title" style={{ marginBottom: 4 }}>
             Versions
           </h3>
@@ -123,15 +106,8 @@ function WorkflowDetailCard({ name }: { name: string }) {
             </ol>
           )}
         </div>
-        <div style={{ flex: '2 1 460px', display: 'flex', flexDirection: 'column', gap: 8 }}>
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12 }}>
-            <h3 className="panel-title">Definition · v{version ?? ''}</h3>
-            <span className="faint" style={{ fontSize: 13 }}>
-              defaults filled in on save
-            </span>
-          </div>
-          {definition && <FanOutTemplates definition={definition} />}
-          {text ? <CodeView text={text} label={`Definition of ${name} version ${version ?? ''}`} /> : <Skeleton width="100%" height={320} radius={12} />}
+        <div style={{ flex: '2 1 520px', minWidth: 0 }}>
+          <StoredDefinition name={name} version={version} definition={definition} definitionText={definitionText} />
         </div>
       </div>
     </section>
@@ -163,8 +139,11 @@ export function WorkflowsPage() {
       ) : workflows.isSuccess && list.length === 0 ? (
         <section className="card empty" aria-label="No workflows">
           <h2 className="disp empty__title">No workflows yet.</h2>
-          <p>Register a definition here or from the API; every change becomes a new version.</p>
-          <code className="mono">POST /workflows</code>
+          <p>Register a definition here, from the API, or from a YAML or TypeScript file with the CLI. Every change becomes a new version.</p>
+          <div className="empty__cmds">
+            <code className="mono">POST /workflows</code>
+            <code className="mono">flowyard register etl-15.flowyard.yaml</code>
+          </div>
           <div>
             <Link to="/workflows/new" className="btn primary">
               Register workflow

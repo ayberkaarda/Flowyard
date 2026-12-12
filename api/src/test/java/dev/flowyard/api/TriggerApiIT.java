@@ -141,6 +141,17 @@ class TriggerApiIT extends PostgresIT {
         assertThat(json(response).path("detail").asText()).as(body).startsWith(detailStart);
     }
 
+    /** ADR 0011, test 1a: strict definition parsing does not reach trigger bodies; a numeric string still binds. */
+    @Test
+    void aNumericStringVersionStillBinds() {
+        String wf = workflow();
+        ResponseEntity<String> response = postJson("/triggers", """
+                {"name": "%s", "kind": "CRON", "workflow": {"name": "%s", "version": "1"},
+                 "cron": {"expression": "0 2 * * *", "timezone": "UTC"}}""".formatted(uniqueName("t"), wf));
+        assertThat(response.getStatusCode()).as(response.getBody()).isEqualTo(HttpStatus.CREATED);
+        assertThat(json(response).path("workflow").path("version").asInt()).isEqualTo(1);
+    }
+
     @Test
     void validationNamesTheField() {
         String wf = workflow();
