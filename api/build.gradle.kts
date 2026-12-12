@@ -12,7 +12,11 @@ dependencies {
     implementation(project(":common"))
     // The worker API (ADR 0012) runs the worker's claim and outcome code: its plain library jar, used only through
     // dev.flowyard.worker.exec (the API's component scan stays in dev.flowyard.api).
-    implementation(project(":worker"))
+    // Without the HTTP client of http.call, which the API never runs: on the classpath it would also change the client
+    // Spring picks for RestTemplate (TestRestTemplate in the tests).
+    implementation(project(":worker")) {
+        exclude(group = "org.apache.httpcomponents.client5")
+    }
     implementation("org.springframework.boot:spring-boot-starter-web")
     implementation("org.springframework.boot:spring-boot-starter-actuator")
     implementation("org.springframework.boot:spring-boot-starter-jdbc")
