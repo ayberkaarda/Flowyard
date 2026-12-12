@@ -64,7 +64,8 @@ export function RegisterWorkflowPage() {
   const checking = check.isPending;
   const blocked = empty || registering || checking || busy || current;
 
-  const lineCount = text.split('\n').length;
+  // A final line break ends the last line; it does not count as one.
+  const lineCount = text.replace(/\n$/, '').split('\n').length;
   const hint =
     marks.length > 0
       ? marksHint(
