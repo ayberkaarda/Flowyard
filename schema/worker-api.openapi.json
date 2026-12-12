@@ -1252,7 +1252,7 @@
           },
           "reconcile": {
             "type": "boolean",
-            "description": "First hand back every task of this worker that is not in held: for the first claim of a session and after a claim whose reply was lost. Such a claim always counts against the request rate."
+            "description": "First hand back every task of this worker that is not in held: for the first claim of a session and after a claim whose reply was lost. A task handed back counts as a release: it becomes available again after a delay, so not in this answer, and the fourth release since its last counted attempt is a failed attempt. Such a claim always counts against the request rate."
           },
           "held": {
             "type": "array",

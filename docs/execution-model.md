@@ -113,7 +113,7 @@ already run elsewhere, so side effects it still has are duplicated (at-least-onc
 For remote workers of the worker API ([polyglot-worker.md](polyglot-worker.md)) the server enforces the timeout
 itself as well: a heartbeat after `started_at + timeoutMillis` records `ATTEMPT_TIMEOUT` instead of renewing the
 lease, and a `complete` that arrives more than one heartbeat interval after the deadline is recorded as a timeout.
-Their releases (shutdown, a claim too old to start) go through the same rule as a success that could not be recorded:
+Their releases (shutdown, a claim too old to start, tasks a reconciling claim hands back) go through the same rule as a success that could not be recorded:
 `release_count` goes up, the task waits 500 ms, 1 s, 2 s, ... and the fourth release since the last counted attempt is
 a failed attempt. The Java worker's own shutdown release stays as it is.
 

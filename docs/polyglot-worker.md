@@ -180,7 +180,9 @@ What a worker must do, in the order it matters:
    with backoff. Stop on `HANDLERS_MISSING` or `PROTOCOL_VERSION`, and on `SESSION_REPLACED` from a claim.
 2. **Claim** as many tasks as you have free slots. An empty answer means back off (`pollMillis` doubling to
    `maxPollMillis`). After any failed claim, and on the first claim of a session, send `"reconcile": true` with the
-   ids of the tasks you are running: the API hands back what a lost reply claimed for you.
+   ids of the tasks you are running: the API hands back what a lost reply claimed for you. Those tasks come back after a
+   delay, not in the same answer, and each hand-back counts like a `release`: never leave out a task you are running,
+   and do not reconcile on every claim.
 3. **Clocks:** take the time the claim answer arrived. Give the task up (stop its handler, report nothing) at
    `received + leaseRemainingMillis - heartbeatMillis` unless a renewal moved it; the attempt deadline is
    `received + timeoutRemainingMillis`. Do not start a task whose give-up time has already passed: release it with
@@ -194,6 +196,12 @@ What a worker must do, in the order it matters:
 6. **Shut down** gracefully: stop claiming, let tasks finish within a grace period, release the rest with `shutdown`
    (each release is delayed and counted; the fourth since the last counted attempt becomes a failure), end the
    session.
+
+A task handed back four times since its last counted attempt, by `release`, by reconciling or both, has spent one
+attempt: it is retried after its backoff or moved to the dead-letter queue, with an error that says so. One lost reply
+or one restart costs nothing. A worker that keeps losing claim answers, or a task that kills its worker each time,
+shows up in the task's log and in the API's warning "Workers of credential ... handed back ...", logged at most once per
+minute and credential.
 
 ## Conformance
 
