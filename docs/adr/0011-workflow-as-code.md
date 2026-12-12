@@ -1,6 +1,6 @@
 # ADR 0011: Workflow-as-code (a YAML profile, a JSON Schema and a TypeScript SDK)
 
-Status: Proposed
+Status: Proposed (revised after one review; see [Review findings](#review-findings))
 
 ## Context
 
@@ -64,7 +64,8 @@ What must be kept:
   definition is. Nothing in M1 may make a definition mean something different depending on how it was written.
 - **Versioning by equality.** Writing the same workflow in YAML, TypeScript or JSON must give the same stored
   version, so moving a workflow to code creates no spurious version.
-- **The security posture**: every route needs the operator token, request bodies are bounded before parsing
+- **The security posture**: every operator route needs the operator token (only health, webhook ingress and the
+  ticketed event stream are open, each for its own reason), request bodies are bounded before parsing
   (`RequestSizeFilter`), and nothing that parses untrusted text may be made to allocate or recurse without bound.
 - **No new runtime infrastructure and no change to the hot path** (ADR 0001 to 0010): M1 touches no table, no
   claim, no completion and no worker.
@@ -341,9 +342,10 @@ another keyword, so a generator change cannot silently produce a schema editors 
 
 - **Committed** at `schema/workflow-definition.schema.json`, copied into the SDK package
   (`@flowyard/sdk/schema/workflow-definition.schema.json`).
-- **Not served by the API.** Every route needs the operator token and editors cannot send it; an exemption for one
-  static file would be the first unauthenticated route besides health. A route under `/workflows/` would also
-  collide with workflow names (`GET /workflows/schema` is the workflow named `schema`).
+- **Not served by the API.** Every operator route needs the operator token and editors cannot send it; the open
+  routes (health, webhook ingress, the ticketed event stream) are open for reasons a static file does not share,
+  and adding one more open route is not worth what a committed file already gives. A route under `/workflows/`
+  would also collide with workflow names (`GET /workflows/schema` is the workflow named `schema`).
 - **Editors.** For JSON, a root `"$schema": "<path or URL of the schema>"` member (below) works without settings;
   the committed JSON examples carry `"$schema": "../schema/workflow-definition.schema.json"`. For YAML, the
   `yaml-language-server` modeline (`# yaml-language-server: $schema=<path to the schema>`); the example YAML files
@@ -742,6 +744,8 @@ Behaviour only; the screens are designed separately as an artboard before they a
 
 ## Tests that must exist
 
+Numbers are kept stable across revisions of this ADR; 7 and 14 were removed when the scope was trimmed.
+
 API (`api`, Testcontainers as usual):
 
 0. **Today's behaviour, pinned first** (written and committed before the reader changes, then updated in the
@@ -835,7 +839,8 @@ Dashboard:
 
 ## Acceptance gates
 
-All checked automatically in CI; M1 is done when every one passes on the merge commit.
+A1 to A10 are checked automatically in CI; A11 is a manual gate in review. M1 is done when all pass on the merge
+commit.
 
 | # | Gate | Where |
 |---|---|---|
@@ -849,7 +854,7 @@ All checked automatically in CI; M1 is done when every one passes on the merge c
 | A8 | Strict parsing and the dry run behave as specified | `backend`: tests 1 to 3 |
 | A9 | The SDK has exactly one runtime dependency and the builder entry imports none; the SDK and Gradle versions match; `private` is true; a clean checkout compiles `examples/ts` | `sdk` |
 | A10 | `yaml` is not in the web's entry chunk; the Playwright spec passes | `web`, `e2e` |
-| A11 | No existing test changes its expectations except the ones listed under strict parsing; the benchmark is not run (no hot path changes) | `backend`, review of the diff |
+| A11 | Manual: no existing test changes its expectations except test 0's pinned cases and those listed under strict parsing; the benchmark is not run (no hot path changes) | review of the diff |
 
 ## Invariants kept
 
@@ -860,7 +865,7 @@ All checked automatically in CI; M1 is done when every one passes on the merge c
 - The API's validator remains the authority; the schema and the SDK can refuse more, never accept more (S1 says
   the schema accepts everything the API does, S2 that it rejects only what the API rejects; the SDK's extra
   refusals are compile-time and listed).
-- Every route still needs the operator token; no route was added, one gained a query parameter.
+- Authentication is unchanged: no route was added and none opened; one operator route gained a query parameter.
 
 ## Decisions on open questions
 
@@ -870,9 +875,9 @@ All checked automatically in CI; M1 is done when every one passes on the merge c
 | D2 | Anchors and aliases? | Refused. Re-use is the builder's job; refusing them removes the expansion attack entirely instead of bounding it. |
 | D3 | YAML 1.1 or 1.2? | Neither alone: the profile accepts only what both read the same, and refuses the rest with a fix. |
 | D4 | Ambiguous scalars: coerce, warn or refuse? | Refuse, with both readings and the fix in the message. |
-| D5 | Schema source of truth | The Java model and its constants; the schema is generated and committed, guarded by a golden test and a differential test against the running API. |
+| D5 | Schema source of truth | The Java model and its constants; the schema is generated and committed, guarded by a golden test and an in-process differential test against the API's own reader and validator. |
 | D6 | Serve the schema from the API? | No: authentication and the `/workflows/{name}` namespace. Committed file, in the SDK package, editor association by file name or modeline. |
-| D7 | Loose JSON parsing (duplicates, coercion, `scheduling` members) | Made strict to match the schema, as a pinned and visible behaviour change. |
+| D7 | Loose JSON parsing (duplicates, coercion, `scheduling` members) | Made strict to match the schema through a reader used only by `POST /workflows`, as a pinned and visible behaviour change. |
 | D8 | How does the SDK check server-only rules? | A dry run on `POST /workflows`, not a re-implementation of graph, handler or limit rules in TypeScript. |
 | D9 | SDK runtime dependencies | The builder none; the YAML entry and the CLI exactly one (`yaml`). No schema validator in the SDK: the dry run is the authority, editors use the schema. |
 | D10 | Loading TypeScript sources | Node's built-in type stripping, `engines` `>=22.18`; the `sdk` job runs on Node 22.18.0 (the floor) and 24 (current LTS); a clear error on a Node without it. No bundler or loader. |
@@ -881,6 +886,11 @@ All checked automatically in CI; M1 is done when every one passes on the merge c
 | D13 | Publishing | Not in M1; `"private": true`; the `@flowyard` npm scope is checked and reserved (or another name chosen) before docs present the package name as installable. |
 | D14 | Dashboard scope | YAML on Register (with Check) and on the Workflows view; no TypeScript view, no code execution. |
 | D15 | Examples | JSON stays the reference; YAML and TypeScript twins proven equal in CI and by the API. |
+| D16 | Strict duplicate detection beyond definitions | Not in M1. A follow-up applies one rule to every *operator* request body (runs, triggers, re-run already has it); webhook payloads are never made strict, since third parties send them. |
+| D17 | `$schema` in definitions | Accepted at the root as a string, ignored and never stored; the schema declares it. |
+| D18 | Web image build context | The repository root with `web/Dockerfile.dockerignore` as an allowlist, both lockfiles installed in cached layers. |
+| D19 | `export --format ts` | Deferred: builder code generated from the stored form is not idiomatic; YAML export covers migration. |
+| D20 | Exact decimals in `input` | Not in M1: the API keeps binding them as `Double`; the compiler refuses literals beyond the `double` range. Follow-up. |
 
 ## Consequences
 
@@ -891,8 +901,10 @@ All checked automatically in CI; M1 is done when every one passes on the merge c
   said.
 - A third package (after `web` and the Gradle modules) with its own lockfile and CI job; the web build and image now
   depend on it, and the web image is built from the repository root.
-- Two languages read definitions (Java for acceptance, TypeScript for compiling and the shape check). The drift
-  this invites is held by generated artefacts and shared golden corpora rather than by care.
+- Two languages read definitions: Java decides acceptance; TypeScript only compiles notations into JSON and checks
+  nothing the API decides. The drift that remains possible is between the YAML profile and YAML readers, held by
+  the shared YAML corpus and two YAML 1.1 implementations, and between the schema and the API, held by the
+  generated schema and the in-process differential test.
 - The profile refuses some YAML that other tools accept. Users who paste YAML from elsewhere meet quoting errors;
   the messages say exactly what to write.
 - `.ts` workflow sources need Node 22.18 or later and erasable syntax.
@@ -922,9 +934,10 @@ All checked automatically in CI; M1 is done when every one passes on the merge c
 - **A hand-written schema**, kept in step by review: the drift this ADR exists to prevent. **The schema as the
   source, Java generated from it**: discussed above; the model, its normalisation and the worker's constants would
   become generated code.
-- **A general JSON Schema validator as a runtime dependency** of the SDK: correct and well tested, but larger than
-  the rest of the SDK, and the keyword subset keeps an in-house interpreter small; the general validator stays as a
-  test oracle.
+- **Schema validation inside the SDK** (an in-house interpreter for a keyword subset, or a general validator as a
+  dependency) for an offline `validate`: the first draft had it. It duplicates, less completely, what the dry run
+  answers with authority, and needed its own drift guards (golden verdicts shared with Java, a test oracle).
+  Editors already give offline feedback from the schema. Cut; see [Deferred](#deferred-from-m1).
 - **Schema-derived runtime types with a validation library** (a schema-builder library in TypeScript): another
   source of truth beside the generated schema.
 - **Decompiling a stored definition to TypeScript** (`export --format ts`): useful for migration, but builder code
@@ -932,6 +945,51 @@ All checked automatically in CI; M1 is done when every one passes on the merge c
   write. Left for later.
 - **Handlers written in TypeScript in the same SDK**: that is M8 (polyglot workers), a different module with its own
   execution and lease concerns.
+
+## Deferred from M1
+
+Cut after review to keep M1 a module of size M. Each can be added later without changing what M1 builds.
+
+| Item | Why it can wait |
+|---|---|
+| Schema validation in the SDK and `validate --offline` | The dry run is the authority; editors use the schema offline. |
+| TypeScript raw types generated from the schema, with a golden check | Hand-written types plus a type test that every example satisfies them cover the same drift for the examples. |
+| Handler-input fixtures shared between the SDK and the worker | The typed inputs are minimal and documented; the worker judges inputs at run time. |
+| Thousands of random schema mutations | Targeted mutations, at least one per rule and its boundaries, give the same coverage deterministically. |
+| `export --format ts` | Generated builder code from the stored form would not be idiomatic. |
+| Publishing to npm | Release automation, provenance and the scope question are their own work. |
+| Strict duplicate detection on other operator bodies | Its own change, outside the definition format. |
+| Exact decimals in `input` on the API | Changes the stored form; would create new versions for old over-precise definitions. |
+| YAML accepted by the API | See Alternatives; the event-level design is recorded there. |
+
+## Review findings
+
+One independent review of the first version (approve with changes):
+
+| # | Finding | Answer |
+|---|---|---|
+| H1 | The strict-parsing mechanism was open, and each obvious form breaks webhooks, other routes, the `415` or the error details | Resolved: `DefinitionReader` on a copy of the Spring mapper, used only by `POST /workflows` with `consumes = application/json` and a `byte[]` body; `SchedulingJson` reports unknown members through `handleUnknownProperty`; `describe` renders duplicates with their path. Tests 0, 1, 1a. |
+| M1 | `?dryRun` with an empty value, or `yes`/`1`, would register for real | Resolved: bound as a string, exactly `true`/`false`, anything else `400`. Test 2. |
+| M2 | `null` means absent today, so the schema must allow it | Resolved: `[<type>, "null"]` for optional members, the fan-out condition requires an object, corpus cases, the builder never emits `null`. |
+| M3 | S2 cannot be classified by codes on a real server | Resolved: S2 checked in-process with a validator whose configuration-dependent rules all pass. Test 5. |
+| M4 | `examples/ts` cannot resolve the SDK; `instanceof` is fragile | Resolved: `examples/package.json` with a `link:` dependency, a `Symbol.for` brand with a format version, a clean-checkout compile in CI. Tests 15, A9. |
+| M5 | The dashboard's view, copy and download round numbers above 2^53 | Resolved: raw text and the SDK's exact reader on the Workflows page. Test 19. |
+| M6 | The emitter wrote `\/`, which YAML 1.1 does not define, and nothing read emitted text with a 1.1 reader | Resolved: only shared escapes are emitted, `\/` and backslash-tab are refused in input, emitted samples are read by SnakeYAML. Tests 6, 10. |
+| M7 | The web image and the `link:` dependency were under-specified | Resolved: allowlist `web/Dockerfile.dockerignore`, both installs in the Dockerfile and the jobs, both lockfiles in the cache key. |
+| M8 | Scope beyond an M module | Resolved: SDK schema validator, generated types, worker fixtures and random mutations cut; see [Deferred](#deferred-from-m1). |
+| M9 | Java's `$` matches before a final line break; enumeration only in Java | Resolved: whole-string matching in the Java check and `"\n"` corpus cases. The SDK no longer validates patterns, so no SDK-side enumeration is needed. |
+| L1 | The pinning test missed record duplicates and `""` | Resolved: test 0, and gap 2 stated as fact. |
+| L2 | Floats in `input` are bound as `Double`; overflow stored as `"Infinity"` | Stated under Strict definition parsing; the compiler refuses out-of-range literals (`NUMBER_OUT_OF_RANGE`); exact decimals deferred (D20). |
+| L3 | "Every route needs the token" was inaccurate | Resolved: "every operator route"; the open routes named. |
+| L4 | A raw U+2028 in the text | Resolved: written as escapes. |
+| L5 | A11 was not automatic | Labelled manual. |
+| L6 | Unbounded enumeration in test 5 | Resolved: exhaustive to 7 tokens, then 200,000 random sequences, 60 s budget. |
+| L7 | No `maxItems` keyword for "dependsOn empty" | Resolved: `maxItems` added. |
+| L8 | Source-map paths are ambiguous for keys with `.` or `[` | Resolved: longest unambiguous prefix, else the task line. Test 16. |
+| L9 | CLI gaps | Resolved: anonymous servers, exit code 4 for `409` and `413`, token-file trimming and permission warning, literal loopback, Node feature check, warning suppressed. Test 17. |
+| L10 | Editor association missed the JSON examples; descriptions had no mechanism | Resolved: root `$schema` accepted and added to the examples; descriptions copied by hand into the generator's table. |
+| L11 | Dry-run interactions unstated | Resolved: triggers, HA, load and rate limiting stated. |
+| Gates | Missing cases | Added to tests 1a, 2, 5, 6, 10, 15, 16, 17, 19. The guard's limit (a rule not tied to a constant and not in the corpus) is named under Generation. |
 
 ## Open points to check at implementation
 
