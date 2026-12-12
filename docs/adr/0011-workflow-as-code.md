@@ -181,7 +181,7 @@ YAML support shows the same values the compiler produces.
 | Duplicate key in any mapping, `input` included (compared after resolution, so `a` and `"a"` are duplicates) | `YAML_DUPLICATE_KEY` | YAML forbids them; some libraries keep the last one. |
 | Complex key (`? [a, b]`), or a plain key that resolves to a non-string (`200:`, `true:`) | `YAML_NON_STRING_KEY` | JSON object members are strings. `"200":` is fine. |
 | Empty document, or a root that is not a mapping | `YAML_ROOT` | A definition is an object. |
-| U+0085, U+2028 or U+2029 written raw anywhere | `YAML_LINE_BREAK` | Line breaks in YAML 1.1, ordinary characters in 1.2. Write them as the escapes `\\u0085`, `\\u2028` and `\\u2029` inside a double-quoted string. |
+| U+0085, U+2028 or U+2029 written raw anywhere | `YAML_LINE_BREAK` | Line breaks in YAML 1.1, ordinary characters in 1.2. Write them as the escapes `\u0085`, `\u2028` and `\u2029` inside a double-quoted string. |
 | A byte sequence that is not UTF-8, or a byte order mark other than a leading UTF-8 one | `INVALID_ENCODING` | YAML also allows UTF-16 and UTF-32; the profile does not. |
 | A lone surrogate from a `\uD800` escape | `INVALID_ENCODING` | Cannot be encoded as UTF-8, so cannot be sent. |
 | The escapes `\/` and backslash-tab in a double-quoted scalar | `YAML_ESCAPE` | Added in YAML 1.2 for JSON compatibility; YAML 1.1 does not define them, and a 1.1 reader refuses the file. Write `/` and `\t`. |
