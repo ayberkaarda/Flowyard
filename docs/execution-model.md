@@ -540,7 +540,8 @@ The leader's `history-sequencer` (every 250 ms, on its own connection `flowyard-
 transaction of a run into `run_history`, numbered in the order of the transaction's last inbox id for that run. It
 moves a transaction only when it has finished and nothing that sorts before it can still appear: a mark `(V, N)`
 (`nextval` of the inbox sequence, then a fresh transaction id) is ripe once the snapshot's `xmin` passes `N`, and a
-transaction is admitted when its xid is `<= N` and its last id `<= V`. The result does not depend on which replica
+transaction is admitted when its xid is `<= N` and its last id `<= V`. A pass waits up to 75 ms for its own mark, so
+short transactions in flight do not cost a whole cycle. The result does not depend on which replica
 sequences or when. Work is done per run in units of at most `sequencer-batch-rows` entries, each one transaction
 under a per-run advisory lock (class `1179408712`, "FLYH") that no execution transaction takes; a run's pinned target
 in `run_history_meta` lets another replica continue after a leader change. An open transaction anywhere in the
