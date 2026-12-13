@@ -75,6 +75,25 @@ An existing volume from before these roles keeps its old `flowyard` superuser an
 it. Recreate it (`docker compose down -v`, which deletes the data) or create the two roles by hand with the script's
 statements and transfer ownership (`REASSIGN OWNED BY flowyard TO flowyard_owner`).
 
+## Slow disks
+
+Claims, log lines and completions are short transactions, and each waits until PostgreSQL has flushed its WAL. When
+the disk takes 200 ms for one flush, all workers pause for those 200 ms, then go on; running handlers are not
+interrupted. The pause is as long as the stall, not longer
+([ADR 0010](adr/0010-fair-scheduling.md#pauses-of-the-whole-pool)).
+
+- **Recognise it.** Many sessions of `flowyard-worker` in `LWLock:WALWrite` and one in `IO:WALSync`, at the same
+  moment on every worker. `SELECT pid, wait_event_type, wait_event, query FROM pg_stat_activity WHERE state =
+  'active'` shows it while it lasts. With `track_wal_io_timing = on`, `wal_sync_time / wal_sync` in `pg_stat_wal` gives
+  the mean flush time; a mean hides single stalls, so also time flushes on the WAL's own file system, for example with
+  `pg_test_fsync` or `fio` with `fdatasync`.
+- **Fix it.** Put the WAL (`pg_wal`) on storage with low and steady flush latency: a drive with power-loss protection
+  or a battery-backed controller. Consumer drives, and Docker Desktop's virtual disk on top of one, can stall for
+  hundreds of milliseconds after minutes of sustained writes. Keep other heavy writers off that drive.
+- **Do not** turn off `fsync`: a crash can corrupt the database. `synchronous_commit = off` hides the pauses but loses
+  the last commits in a crash, so tasks already recorded as done run again. Flowyard sets it only for the task log
+  lines written by the worker API ([polyglot worker](polyglot-worker.md)), never for claims or outcomes.
+
 ## Several API replicas
 
 The API can run as several replicas ([ADR 0007](adr/0007-highly-available-control-plane.md)). Exactly one is the
