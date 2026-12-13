@@ -321,7 +321,11 @@ java_sql() { # constant name
 # (a) TaskStore.succeed without fan-out: LOCK_COMPLETION, COMPLETE_SUCCEEDED, PROMOTE_CHILDREN.
 rare_wide() { # run parent token
   local lock complete promote
-  lock="$(java_sql LOCK_COMPLETION)"; complete="$(java_sql COMPLETE_SUCCEEDED)"; promote="$(java_sql PROMOTE_CHILDREN)"
+  # Callers run this in $(...), where set -e is off: without the returns the transaction would be timed without the
+  # statement that could not be read.
+  lock="$(java_sql LOCK_COMPLETION)" || return 1
+  complete="$(java_sql COMPLETE_SUCCEEDED)" || return 1
+  promote="$(java_sql PROMOTE_CHILDREN)" || return 1
   rare_timed -v run="$1" -v id="$2" -v token="$3" -v key=p -v output='{"echo":true}' <<SQL
 \\o /dev/null
 \\timing on
@@ -332,7 +336,9 @@ $promote
 COMMIT;
 \\timing off
 \\o
-SELECT 'CHECK', count(*) FILTER (WHERE state = 'READY') || ' promoted' FROM task_instance WHERE run_id = :'run';
+SELECT 'CHECK', count(*) FILTER (WHERE state = 'READY') || ' promoted, parent '
+                || coalesce(max(state) FILTER (WHERE task_key = :'key'), 'missing')
+FROM task_instance WHERE run_id = :'run';
 SQL
 }
 
