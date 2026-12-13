@@ -91,7 +91,8 @@ interrupted. The pause is as long as the stall, not longer
   or a battery-backed controller. Consumer drives, and Docker Desktop's virtual disk on top of one, can stall for
   hundreds of milliseconds after minutes of sustained writes. Keep other heavy writers off that drive.
 - **Do not** turn off `fsync`: a crash can corrupt the database. `synchronous_commit = off` hides the pauses but loses
-  the last commits in a crash, so tasks already recorded as done run again; Flowyard does not set it.
+  the last commits in a crash, so tasks already recorded as done run again. Flowyard sets it only for the task log
+  lines written by the worker API ([polyglot worker](polyglot-worker.md)), never for claims or outcomes.
 
 ## Several API replicas
 
