@@ -100,8 +100,19 @@ on an otherwise idle machine.
     the sample count. The LWLock share alone was a gate (+5 points) until ADR 0010's gate run 5: the probe run is
     commit-bound (`LWLock:WALWrite`), so waits removed elsewhere reappear there, and `main` in its fast mode (a w8-only run) against the gate baseline failed
     it (Lock -6.08, LWLock +5.85, both together -0.44 points). `compare.sh` derives `wait.lock_lwlock_pct` for
-    older reports from their per-repetition Lock and LWLock shares.
-  - *Completion latency* (report only): the worker's `flowyard.task.completion` timer (Prometheus
+    older reports from their per-repetition Lock and LWLock shares. The log of the run also names the eight most
+    frequent waits (`LWLock:WALWrite` and so on), for reading only.
+    The gate on a share has one exception, because a share also rises when the other work per task falls. A share over
+    its limit passes if the wait itself did not grow: `(branch wait per task - baseline wait per task) / baseline
+    active session time per task` is at most 2 % for Lock and 5 % for Lock + LWLock. Wait per task is samples of that
+    kind x (run time / ticks) / tasks, the medians over the repetitions; the real interval is used because ticks come
+    late (113 to 121 ms instead of 100). gate.sh records it as `wait.active_ms_per_task`, `wait.lock_ms_per_task` and
+    `wait.lock_lwlock_ms_per_task`, with `wait.ticks`. The exception needs every throughput gate to pass, `completion.p99_ms`
+    not above the baseline's, and a number in every repetition of every figure it uses; otherwise the share decides, as
+    for a report without these figures. compare.sh always prints both results ("PASS by absolute wait (share +17.33 pp is over
+    +5; absolute wait ...)") and counts such passes in its last line. What the exception can hide is in ADR 0010, "Gate
+    changes after a failed run".
+  - *Completion latency* (report only, except that the p99 can rule the exception above out): the worker's `flowyard.task.completion` timer (Prometheus
     `flowyard_task_completion_seconds`), which times the store call that records a success: the completion
     transaction with its retries and the run finish check after it. The bench scrapes every worker container
     (`curl` on the management port 9465) before and after the run, sums the histogram buckets and interpolates
@@ -127,8 +138,9 @@ on an otherwise idle machine.
   (`TaskStore.succeed` without fan-out: `LOCK_COMPLETION`, `COMPLETE_SUCCEEDED`, `PROMOTE_CHILDREN`;
   `RunCancellation.cancel`; `DeadLetters.requeue`) in one psql transaction; cancel and requeue start with
   `set_config('flowyard.history_cause', ...)` like the branch does. The elapsed time is the sum of psql's
-  `\timing` over `BEGIN` .. `COMMIT`. The SQL is copied into `scripts/bench/gate.sh`: when the Java statements
-  change, change it there too.
+  `\timing` over `BEGIN` .. `COMMIT`. The wide promotion takes its three statements from the `ExecutionSql.java` of the
+  tree under test, so a baseline is measured with its own SQL. The SQL of cancel and requeue is copied into
+  `scripts/bench/gate.sh`: when those Java statements change, change it there too.
 - Smaller sizes for a quick check: `--repeat 1 --gate-tasks "100 400" --parallel-runs 4 --parallel-tasks 100
   --rare-children 200 --rare-tasks 1000`.
 

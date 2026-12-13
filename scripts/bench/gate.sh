@@ -79,7 +79,7 @@ completion_quantiles() { # before-file after-file
 sample_waits() { # workflow name
   psql_script <<SQL
 CREATE TEMP TABLE bench_tick (tick int);
-CREATE TEMP TABLE bench_sample (tick int, wait_type text);
+CREATE TEMP TABLE bench_sample (tick int, wait_type text, wait_name text);
 DO \$\$
 DECLARE
   n int := 0;
@@ -95,7 +95,7 @@ BEGIN
       PERFORM pg_stat_clear_snapshot();
       INSERT INTO bench_tick VALUES (n);
       INSERT INTO bench_sample
-        SELECT n, coalesce(wait_event_type, 'CPU') FROM pg_stat_activity
+        SELECT n, coalesce(wait_event_type, 'CPU'), coalesce(wait_event, '-') FROM pg_stat_activity
         WHERE application_name = 'flowyard-worker' AND state = 'active';
     END IF;
     COMMIT;
@@ -109,6 +109,10 @@ SELECT (SELECT count(*) FROM bench_tick), count(*),
        coalesce(round(100.0 * count(*) FILTER (WHERE wait_type IN ('Lock', 'LWLock')) / nullif(count(*), 0), 2)::text,
                 'n/a')
 FROM bench_sample;
+-- Last, for reading only: the gates' line above is already out if this fails.
+SELECT 'names ' || coalesce(string_agg(wait_type || ':' || wait_name || ' ' || pct || '%', ', ' ORDER BY pct DESC, wait_name), 'n/a')
+FROM (SELECT wait_type, wait_name, round(100.0 * count(*) / sum(count(*)) OVER (), 2) AS pct FROM bench_sample
+      GROUP BY 1, 2 ORDER BY count(*) DESC LIMIT 8) x;
 SQL
 }
 
@@ -161,14 +165,27 @@ gate_throughput() { # workers tasks rep probe(0|1)
 
   wait "$spid" || log "the wait sampler failed"
   local ticks active lock lwlock locks
-  IFS='|' read -r ticks active lock lwlock locks <<<"$(tail -1 "$sfile")"
+  IFS='|' read -r ticks active lock lwlock locks <<<"$(grep -v '^names ' "$sfile" | tail -1)"
   # Gates: Lock share and Lock + LWLock share. The LWLock share alone is report only: at the commit ceiling it
   # rises whenever Lock waits fall (ADR 0010, "Gate changes after a failed run").
   gadd "wait.lock_pct" share2 "${lock:-n/a}"
   gadd "wait.lwlock_pct" info "${lwlock:-n/a}"
   gadd "wait.lock_lwlock_pct" share5 "${locks:-n/a}"
   gadd "wait.samples" info "${active:-n/a}"
+  # The waits themselves, in ms of session time per task: samples x the real sampling interval (run time / ticks) /
+  # tasks. compare.sh needs them when a share is over its limit; "n/a" there means the share decides.
+  local per_active per_lock per_locks
+  read -r per_active per_lock per_locks <<<"$(awk -v t="${ticks:-}" -v a="${active:-}" -v l="${lock:-}" -v b="${locks:-}" \
+    -v n="$n" -v tps="$tps" 'function num(v) { return v ~ /^[0-9]+(\.[0-9]+)?$/ }
+    BEGIN {
+      if (!(num(t) && num(a) && num(l) && num(b) && num(tps)) || t <= 0 || a <= 0 || tps <= 0) { print "n/a n/a n/a"; exit }
+      ms = a * (1000 * n / tps / t) / n; printf "%.3f %.4f %.4f\n", ms, ms * l / 100, ms * b / 100 }')"
+  gadd "wait.ticks" info "${ticks:-n/a}"
+  gadd "wait.active_ms_per_task" info "$per_active"
+  gadd "wait.lock_ms_per_task" info "$per_lock"
+  gadd "wait.lock_lwlock_ms_per_task" info "$per_locks"
   log "waits: $ticks ticks, $active active samples, Lock ${lock}%, LWLock ${lwlock}%, Lock + LWLock ${locks}%"
+  log "wait $(grep '^names ' "$sfile" || echo 'names n/a')"   # the gates need only the types; the names are for reading
 
   local hist="n/a|n/a|n/a" settle lag lastseq
   if has_history; then hist="$(history_check "$run" "$n")"; fi
@@ -306,35 +323,39 @@ rare_timed() { # psql args...
     END { printf "%.2f|%s\n", ms, check }' <<<"$out"
 }
 
-# (a) ExecutionSql.LOCK_COMPLETION, COMPLETE_SUCCEEDED, PROMOTE_CHILDREN (TaskStore.succeed without fan-out).
+# The text of statement $1 of the tree under test (a text block of ExecutionSql.java) with its named parameters
+# bound to psql variables: a baseline is measured with its own statements, not with a copy of the branch's.
+java_sql() { # constant name
+  local file=common/src/main/java/dev/flowyard/common/execution/ExecutionSql.java text
+  text="$(tr -d '\r' <"$file" | awk -v n="$1" '
+    !on && $0 ~ ("String " n " = \"\"\"$") { on = 1; next }
+    on { last = sub(/""";$/, ""); print; if (last) exit }')"
+  [ -n "$text" ] || { echo "statement $1 not found in $file" >&2; return 1; }
+  printf '%s;\n' "$text" | sed -E -e "s/:runId\b/:'run'/g" -e "s/:taskKey\b/:'key'/g" -e "s/:leaseToken\b/:'token'/g" \
+    -e "s/:output\b/:'output'/g" -e "s/:id\b/:'id'/g"
+}
+
+# (a) TaskStore.succeed without fan-out: LOCK_COMPLETION, COMPLETE_SUCCEEDED, PROMOTE_CHILDREN.
 rare_wide() { # run parent token
-  rare_timed -v run="$1" -v id="$2" -v token="$3" <<'SQL'
-\o /dev/null
-\timing on
+  local lock complete promote
+  # Callers run this in $(...), where set -e is off: without the returns the transaction would be timed without the
+  # statement that could not be read.
+  lock="$(java_sql LOCK_COMPLETION)" || return 1
+  complete="$(java_sql COMPLETE_SUCCEEDED)" || return 1
+  promote="$(java_sql PROMOTE_CHILDREN)" || return 1
+  rare_timed -v run="$1" -v id="$2" -v token="$3" -v key=p -v output='{"echo":true}' <<SQL
+\\o /dev/null
+\\timing on
 BEGIN;
-SELECT id FROM task_instance
-WHERE run_id = :'run'
-  AND (id = :'id' OR task_key IN (SELECT e.child_key FROM task_edge e
-                                WHERE e.run_id = :'run' AND e.parent_key = 'p'))
-ORDER BY id
-FOR NO KEY UPDATE;
-UPDATE task_instance
-SET state = 'SUCCEEDED', output = CAST('{"echo":true}' AS jsonb), error = NULL, lease_until = NULL,
-    updated_at = now()
-WHERE id = :'id' AND lease_token = :'token' AND state = 'RUNNING';
-UPDATE task_instance c
-SET state = 'READY', available_at = now(), updated_at = now()
-WHERE c.run_id = :'run' AND c.state = 'PENDING'
-  AND c.task_key IN (SELECT e.child_key FROM task_edge e
-                     WHERE e.run_id = :'run' AND e.parent_key = 'p')
-  AND NOT EXISTS (SELECT 1 FROM task_edge e
-                  JOIN task_instance p ON p.run_id = e.run_id AND p.task_key = e.parent_key
-                  WHERE e.run_id = c.run_id AND e.child_key = c.task_key
-                    AND p.state <> 'SUCCEEDED');
+$lock
+$complete
+$promote
 COMMIT;
-\timing off
-\o
-SELECT 'CHECK', count(*) FILTER (WHERE state = 'READY') || ' promoted' FROM task_instance WHERE run_id = :'run';
+\\timing off
+\\o
+SELECT 'CHECK', count(*) FILTER (WHERE state = 'READY') || ' promoted, parent '
+                || coalesce(max(state) FILTER (WHERE task_key = :'key'), 'missing')
+FROM task_instance WHERE run_id = :'run';
 SQL
 }
 
@@ -969,7 +990,7 @@ gate_main() {
     echo "$table"
     echo
     echo "Gate kinds: \`tps\` (branch median >= 90 % of baseline), \`rare\` (<= 125 %), \`share2\` / \`share5\` (Lock /"
-    echo "Lock + LWLock share at most +2 / +5 percentage points), \`max3\` / \`max1\` (branch value <= 3 s / < 1 s),"
+    echo "Lock + LWLock share at most +2 / +5 percentage points, or no growth of the wait itself, see method.md), \`max3\` / \`max1\` (branch value <= 3 s / < 1 s),"
     echo "\`info\` (report only)."
     if [ "$FAIR" = 1 ]; then
       echo "Fair scheduling (ADR 0010): \`tps85\` / \`tps80\` (>= 85 % / 80 % of baseline), \`x2\` (at most twice the"

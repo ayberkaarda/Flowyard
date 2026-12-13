@@ -310,13 +310,23 @@ public final class ExecutionSql {
      * stay a separate statement issued after this one (its snapshot has to postdate the child locks). Returns one
      * row per locked task, so more than one row means the task has children. The edges must be committed with
      * the run (run creation is one transaction): a completion that saw no edge would lock no child.
+     *
+     * <p>The ids are collected without locks (the array is computed once, on the statement's snapshot; a task's id,
+     * run and key never change) and only the outer scan of {@code task_instance} locks, above the sort. Three parts
+     * of the form keep the cost at a few buffers per locked row whatever the size of the run and whatever the
+     * statistics say, and must not be "simplified" ({@code CompletionPlanIT}): the rows are reached by primary key
+     * alone (with {@code run_id} next to it, or with {@code task_key = ANY (...)}, the planner may read every row of
+     * the run); each child's id comes from a scalar subquery, which cannot become a join over the run; and the edges
+     * rely on the distinct-value settings of {@code task_edge} (V18).
      * Parameters: {@code runId}, {@code id}, {@code taskKey}.
      */
     public static final String LOCK_COMPLETION = """
             SELECT id FROM task_instance
-            WHERE run_id = :runId
-              AND (id = :id OR task_key IN (SELECT e.child_key FROM task_edge e
-                                            WHERE e.run_id = :runId AND e.parent_key = :taskKey))
+            WHERE id = ANY (ARRAY(
+                SELECT CAST(:id AS uuid)
+                UNION ALL
+                SELECT (SELECT c.id FROM task_instance c WHERE c.run_id = :runId AND c.task_key = e.child_key)
+                FROM task_edge e WHERE e.run_id = :runId AND e.parent_key = :taskKey))
             ORDER BY id
             FOR NO KEY UPDATE""";
 
@@ -517,19 +527,28 @@ public final class ExecutionSql {
             WHERE id IN (SELECT id FROM stale) AND worker_id = :workerId AND state = 'RUNNING'""";
 
     /**
-     * Promotes the PENDING children of one task whose parents have all SUCCEEDED. Parameters: {@code runId},
+     * Promotes the PENDING children of one task whose parents have all SUCCEEDED.
+     *
+     * <p>The form keeps the planner from starting at the PENDING rows of the run, or of the whole table, for every
+     * completion, and must not be "simplified" ({@code CompletionPlanIT}): the children are reached by primary key
+     * as in {@link #LOCK_COMPLETION}, {@code IS TRUE} hides the state from the partial indexes, and {@code OFFSET 0}
+     * keeps the check of the parents a subquery per child instead of a join. The parent itself is not checked: the
+     * caller issues this only after its own fenced success in the same transaction. Parameters: {@code runId},
      * {@code taskKey} (the parent that just succeeded).
      */
     public static final String PROMOTE_CHILDREN = """
             UPDATE task_instance c
             SET state = 'READY', available_at = now(), updated_at = now()
-            WHERE c.run_id = :runId AND c.state = 'PENDING'
-              AND c.task_key IN (SELECT e.child_key FROM task_edge e
-                                 WHERE e.run_id = :runId AND e.parent_key = :taskKey)
+            WHERE c.id = ANY (ARRAY(
+                SELECT (SELECT t.id FROM task_instance t WHERE t.run_id = :runId AND t.task_key = e.child_key)
+                FROM task_edge e WHERE e.run_id = :runId AND e.parent_key = :taskKey))
+              AND (c.state = 'PENDING') IS TRUE
               AND NOT EXISTS (SELECT 1 FROM task_edge e
-                              JOIN task_instance p ON p.run_id = e.run_id AND p.task_key = e.parent_key
                               WHERE e.run_id = c.run_id AND e.child_key = c.task_key
-                                AND p.state <> 'SUCCEEDED')""";
+                                AND e.parent_key <> :taskKey
+                                AND (SELECT p.state FROM task_instance p
+                                     WHERE p.run_id = e.run_id AND p.task_key = e.parent_key) <> 'SUCCEEDED'
+                              OFFSET 0)""";
 
     /**
      * Marks every transitive descendant of a failed task that has not started UPSTREAM_FAILED. Parameters:
