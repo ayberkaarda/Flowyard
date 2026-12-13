@@ -282,9 +282,19 @@ the values.
 | completion transaction in that run, p50 (p99), ms | 22 to 24 (81 to 89) | 9 to 12 (31 to 45) |
 | one run of 100,000 tasks, 8 workers, tasks/s (one run per round, two rounds) | 569, 590 | 1,314, 1,230 |
 
-The waiting shares of that run go up: `Lock` by 2.4 to 2.7 points, `Lock` + `LWLock` by 10 to 17. The waits themselves do
-not: per task, `LWLock` falls from 23 to 30 ms of session time to 17 to 20, `Lock` stays at 1.1 to 1.7 ms, and time
-outside both falls from 18 to 19 ms to 7 to 8. With less work per completion, a larger part of the rest is waiting for the WAL.
+The waiting shares of that run go up: `Lock` by 2.4 to 2.7 points, `Lock` + `LWLock` by 10 to 17. The waits per task do not
+follow them. In ms of session time per task (samples x the real sampling interval, 113 to 121 ms at the median, not the
+nominal 100; medians of five per round, before / after):
+
+| Round | `Lock` | `LWLock` | Neither |
+|---|---|---|---|
+| 1 | 1.28 / 1.77 | 26.1 / 20.1 | 21.3 / 8.6 |
+| 2 | 1.83 / 1.64 | 31.9 / 23.2 | 20.6 / 9.1 |
+| 3 | 1.71 / 2.05 | 33.4 / 23.1 | 20.3 / 8.6 |
+
+`LWLock` and the time outside both fall in every round. `Lock` shows no clear change: higher in two rounds, lower in one,
+within the spread of the repetitions. The shares rise because the other work per task falls by more than half. That what
+remains is mostly waiting for the WAL is an assumption: the sampler of these runs stored the type of a wait, not its name.
 
 **The price.** A wide parent costs more per child: locking 2,000 children takes about 5 ms instead of 2. The gate's wide
 promotion (the whole transaction, 2,000 children) is 105 and 112 % of the old one in two interleaved rounds; its limit is
