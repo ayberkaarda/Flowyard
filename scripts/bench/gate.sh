@@ -306,34 +306,32 @@ rare_timed() { # psql args...
     END { printf "%.2f|%s\n", ms, check }' <<<"$out"
 }
 
-# (a) ExecutionSql.LOCK_COMPLETION, COMPLETE_SUCCEEDED, PROMOTE_CHILDREN (TaskStore.succeed without fan-out).
+# The text of statement $1 of the tree under test (a text block of ExecutionSql.java) with its named parameters
+# bound to psql variables: a baseline is measured with its own statements, not with a copy of the branch's.
+java_sql() { # constant name
+  local file=common/src/main/java/dev/flowyard/common/execution/ExecutionSql.java text
+  text="$(tr -d '\r' <"$file" | awk -v n="$1" '
+    !on && $0 ~ ("String " n " = \"\"\"$") { on = 1; next }
+    on { last = sub(/""";$/, ""); print; if (last) exit }')"
+  [ -n "$text" ] || { echo "statement $1 not found in $file" >&2; return 1; }
+  printf '%s;\n' "$text" | sed -E -e "s/:runId\b/:'run'/g" -e "s/:taskKey\b/:'key'/g" -e "s/:leaseToken\b/:'token'/g" \
+    -e "s/:output\b/:'output'/g" -e "s/:id\b/:'id'/g"
+}
+
+# (a) TaskStore.succeed without fan-out: LOCK_COMPLETION, COMPLETE_SUCCEEDED, PROMOTE_CHILDREN.
 rare_wide() { # run parent token
-  rare_timed -v run="$1" -v id="$2" -v token="$3" <<'SQL'
-\o /dev/null
-\timing on
+  local lock complete promote
+  lock="$(java_sql LOCK_COMPLETION)"; complete="$(java_sql COMPLETE_SUCCEEDED)"; promote="$(java_sql PROMOTE_CHILDREN)"
+  rare_timed -v run="$1" -v id="$2" -v token="$3" -v key=p -v output='{"echo":true}' <<SQL
+\\o /dev/null
+\\timing on
 BEGIN;
-SELECT id FROM task_instance
-WHERE run_id = :'run'
-  AND (id = :'id' OR task_key IN (SELECT e.child_key FROM task_edge e
-                                WHERE e.run_id = :'run' AND e.parent_key = 'p'))
-ORDER BY id
-FOR NO KEY UPDATE;
-UPDATE task_instance
-SET state = 'SUCCEEDED', output = CAST('{"echo":true}' AS jsonb), error = NULL, lease_until = NULL,
-    updated_at = now()
-WHERE id = :'id' AND lease_token = :'token' AND state = 'RUNNING';
-UPDATE task_instance c
-SET state = 'READY', available_at = now(), updated_at = now()
-WHERE c.run_id = :'run' AND c.state = 'PENDING'
-  AND c.task_key IN (SELECT e.child_key FROM task_edge e
-                     WHERE e.run_id = :'run' AND e.parent_key = 'p')
-  AND NOT EXISTS (SELECT 1 FROM task_edge e
-                  JOIN task_instance p ON p.run_id = e.run_id AND p.task_key = e.parent_key
-                  WHERE e.run_id = c.run_id AND e.child_key = c.task_key
-                    AND p.state <> 'SUCCEEDED');
+$lock
+$complete
+$promote
 COMMIT;
-\timing off
-\o
+\\timing off
+\\o
 SELECT 'CHECK', count(*) FILTER (WHERE state = 'READY') || ' promoted' FROM task_instance WHERE run_id = :'run';
 SQL
 }
