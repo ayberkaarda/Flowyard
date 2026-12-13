@@ -181,8 +181,8 @@ What a worker must do, in the order it matters:
 2. **Claim** as many tasks as you have free slots. An empty answer means back off (`pollMillis` doubling to
    `maxPollMillis`). After any failed claim, and on the first claim of a session, send `"reconcile": true` with the
    ids of the tasks you are running: the API hands back what a lost reply claimed for you. Those tasks come back after a
-   delay, not in the same answer, and each hand-back counts like a `release`: never leave out a task you are running,
-   and do not reconcile on every claim.
+   delay (one that became a failed attempt after its backoff, which can be short enough for the same answer), and each
+   hand-back counts like a `release`: never leave out a task you are running, and do not reconcile on every claim.
 3. **Clocks:** take the time the claim answer arrived. Give the task up (stop its handler, report nothing) at
    `received + leaseRemainingMillis - heartbeatMillis` unless a renewal moved it; the attempt deadline is
    `received + timeoutRemainingMillis`. Do not start a task whose give-up time has already passed: release it with
@@ -199,7 +199,9 @@ What a worker must do, in the order it matters:
 
 A task handed back four times since its last counted attempt, by `release`, by reconciling or both, has spent one
 attempt: it is retried after its backoff or moved to the dead-letter queue, with an error that says so. One lost reply
-or one restart costs nothing. A worker that keeps losing claim answers, or a task that kills its worker each time,
+or one restart normally costs no attempt. The exception is a claim that the API finishes only after the worker gave up
+on it and reconciled: nobody works on its tasks, and unless a later reconciling claim hands them back their leases
+expire, which spends an attempt. A worker that keeps losing claim answers, or a task that kills its worker each time,
 shows up in the task's log and in the API's warning "Workers of credential ... handed back ...", logged at most once per
 minute and credential.
 
