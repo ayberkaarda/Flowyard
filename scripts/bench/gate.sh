@@ -79,7 +79,7 @@ completion_quantiles() { # before-file after-file
 sample_waits() { # workflow name
   psql_script <<SQL
 CREATE TEMP TABLE bench_tick (tick int);
-CREATE TEMP TABLE bench_sample (tick int, wait_type text);
+CREATE TEMP TABLE bench_sample (tick int, wait_type text, wait_name text);
 DO \$\$
 DECLARE
   n int := 0;
@@ -95,7 +95,7 @@ BEGIN
       PERFORM pg_stat_clear_snapshot();
       INSERT INTO bench_tick VALUES (n);
       INSERT INTO bench_sample
-        SELECT n, coalesce(wait_event_type, 'CPU') FROM pg_stat_activity
+        SELECT n, coalesce(wait_event_type, 'CPU'), coalesce(wait_event, '-') FROM pg_stat_activity
         WHERE application_name = 'flowyard-worker' AND state = 'active';
     END IF;
     COMMIT;
@@ -109,6 +109,10 @@ SELECT (SELECT count(*) FROM bench_tick), count(*),
        coalesce(round(100.0 * count(*) FILTER (WHERE wait_type IN ('Lock', 'LWLock')) / nullif(count(*), 0), 2)::text,
                 'n/a')
 FROM bench_sample;
+-- Last, for reading only: the gates' line above is already out if this fails.
+SELECT 'names ' || coalesce(string_agg(wait_type || ':' || wait_name || ' ' || pct || '%', ', ' ORDER BY pct DESC, wait_name), 'n/a')
+FROM (SELECT wait_type, wait_name, round(100.0 * count(*) / sum(count(*)) OVER (), 2) AS pct FROM bench_sample
+      GROUP BY 1, 2 ORDER BY count(*) DESC LIMIT 8) x;
 SQL
 }
 
@@ -161,7 +165,7 @@ gate_throughput() { # workers tasks rep probe(0|1)
 
   wait "$spid" || log "the wait sampler failed"
   local ticks active lock lwlock locks
-  IFS='|' read -r ticks active lock lwlock locks <<<"$(tail -1 "$sfile")"
+  IFS='|' read -r ticks active lock lwlock locks <<<"$(grep -v '^names ' "$sfile" | tail -1)"
   # Gates: Lock share and Lock + LWLock share. The LWLock share alone is report only: at the commit ceiling it
   # rises whenever Lock waits fall (ADR 0010, "Gate changes after a failed run").
   gadd "wait.lock_pct" share2 "${lock:-n/a}"
@@ -169,6 +173,7 @@ gate_throughput() { # workers tasks rep probe(0|1)
   gadd "wait.lock_lwlock_pct" share5 "${locks:-n/a}"
   gadd "wait.samples" info "${active:-n/a}"
   log "waits: $ticks ticks, $active active samples, Lock ${lock}%, LWLock ${lwlock}%, Lock + LWLock ${locks}%"
+  log "wait $(grep '^names ' "$sfile" || echo 'names n/a')"   # the gates need only the types; the names are for reading
 
   local hist="n/a|n/a|n/a" settle lag lastseq
   if has_history; then hist="$(history_check "$run" "$n")"; fi

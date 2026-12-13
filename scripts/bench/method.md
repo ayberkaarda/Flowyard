@@ -100,7 +100,9 @@ on an otherwise idle machine.
     the sample count. The LWLock share alone was a gate (+5 points) until ADR 0010's gate run 5: the probe run is
     commit-bound (`LWLock:WALWrite`), so waits removed elsewhere reappear there, and `main` in its fast mode (a w8-only run) against the gate baseline failed
     it (Lock -6.08, LWLock +5.85, both together -0.44 points). `compare.sh` derives `wait.lock_lwlock_pct` for
-    older reports from their per-repetition Lock and LWLock shares.
+    older reports from their per-repetition Lock and LWLock shares. The log of the run also names the eight most
+    frequent waits (`LWLock:WALWrite` and so on), for reading only. The loop sleeps until the next 100 ms mark but a tick
+    can be late, so for waits in milliseconds use the run time divided by the number of ticks in the log.
   - *Completion latency* (report only): the worker's `flowyard.task.completion` timer (Prometheus
     `flowyard_task_completion_seconds`), which times the store call that records a success: the completion
     transaction with its retries and the run finish check after it. The bench scrapes every worker container
