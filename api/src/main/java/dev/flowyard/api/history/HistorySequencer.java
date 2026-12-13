@@ -45,6 +45,13 @@ public class HistorySequencer implements LeaderTask {
     /** Marks kept while unripe; when full, no new mark is taken until one ripens. */
     static final int MAX_MARKS = 64;
 
+    /**
+     * Pauses while a pass waits for its own mark to ripen, 75 ms in all. Under load a mark is never ripe when it is
+     * taken, because some writer is always in flight; most finish within milliseconds. Without the wait every entry
+     * would stay for one more whole cycle. It must stay short: the leader's loops share one thread.
+     */
+    static final long[] RIPEN_PAUSES_MILLIS = {5, 10, 20, 40};
+
     private static final Logger log = LoggerFactory.getLogger(HistorySequencer.class);
     private static final UUID ZERO = new UUID(0, 0);
 
@@ -70,6 +77,10 @@ public class HistorySequencer implements LeaderTask {
 
         /** In {@link #takeMark}, after {@code V} was drawn and before {@code N} is taken. */
         default void betweenVAndN(long v) {
+        }
+
+        /** In a pass, before each pause for its own mark to ripen; {@code attempt} counts from 0. */
+        default void beforeRipenPause(int attempt) {
         }
 
         /** Inside a unit, after the history lock was taken and before anything was read. */
@@ -125,8 +136,8 @@ public class HistorySequencer implements LeaderTask {
     }
 
     /**
-     * One pass: take a mark when the inbox has rows, promote the newest ripe mark, then work through up to
-     * {@code sequencer-batch-runs} runs, at most {@code sequencer-max-units} units each. A pass that stopped at a
+     * One pass: take a mark when the inbox has rows, give it a moment to ripen ({@link #RIPEN_PAUSES_MILLIS}), promote
+     * the newest ripe mark, then work through up to {@code sequencer-batch-runs} runs, at most {@code sequencer-max-units} units each. A pass that stopped at a
      * limit continues at once, within a time budget, so a backlog does not wait for the interval.
      */
     @Override
@@ -136,10 +147,14 @@ public class HistorySequencer implements LeaderTask {
         }
         try {
             open();
-            if (inboxHasRows() && marks.size() < MAX_MARKS) {
+            boolean marked = inboxHasRows() && marks.size() < MAX_MARKS;
+            if (marked) {
                 takeMark();
             }
             ripen();
+            if (marked) {
+                awaitOwnMark(proceed);
+            }
             gauges();
             long budget = System.nanoTime() + Math.max(Duration.ofSeconds(5).toNanos(),
                     5 * properties.sequencerInterval().toNanos());
@@ -162,6 +177,27 @@ public class HistorySequencer implements LeaderTask {
             metrics.failure();
             log.warn("History sequencer pass failed: {}", e.getMessage());
             close();
+        }
+    }
+
+    /**
+     * Waits briefly until the mark this pass took is ripe. Only when it is the one mark left: an older unripe mark
+     * means that a transaction has been open for a whole cycle, and waiting would only hold up the other loops. The
+     * wait decides when a mark is looked at again, never whether it counts as ripe, and no transaction is open meanwhile.
+     */
+    private void awaitOwnMark(BooleanSupplier proceed) throws SQLException {
+        for (int attempt = 0; attempt < RIPEN_PAUSES_MILLIS.length && marks.size() == 1; attempt++) {
+            if (!proceed.getAsBoolean()) {
+                return;
+            }
+            hooks.beforeRipenPause(attempt);
+            try {
+                Thread.sleep(RIPEN_PAUSES_MILLIS[attempt]);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                return;
+            }
+            ripen();
         }
     }
 
