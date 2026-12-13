@@ -4,12 +4,13 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import dev.flowyard.api.WorkerClient.Response;
+import java.sql.Connection;
+import java.sql.DriverManager;
+import java.sql.PreparedStatement;
 import java.time.Duration;
 import java.util.ArrayList;
-import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
-import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CountDownLatch;
@@ -17,6 +18,8 @@ import java.util.concurrent.FutureTask;
 import java.util.function.BiConsumer;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.springframework.boot.test.system.CapturedOutput;
 import org.springframework.boot.test.system.OutputCaptureExtension;
 
@@ -27,7 +30,17 @@ import org.springframework.boot.test.system.OutputCaptureExtension;
 @ExtendWith(OutputCaptureExtension.class)
 class WorkerApiReconcileIT extends WorkerApiITBase {
 
-    /** Skips a release's or a retry's delay (a backoff of 0 would let the hand-back's own claim return the task). */
+    /**
+     * Backoffs of up to a day. The jitter starts at 0, so with short ones the claim that counted a hand-back could
+     * return the task itself now and then; a test must not depend on the delay beyond these odds (about one in a
+     * million).
+     */
+    private void backOffForLong(UUID run) {
+        jdbc.update("UPDATE task_instance SET backoff_base_ms = 86400000, backoff_cap_ms = 86400000 WHERE run_id = ?",
+                run);
+    }
+
+    /** Skips the delay of a release or a retry. */
     private void makeAvailable(UUID run) {
         jdbc.update("UPDATE task_instance SET available_at = now() WHERE run_id = ? AND state = 'READY'", run);
     }
@@ -84,8 +97,9 @@ class WorkerApiReconcileIT extends WorkerApiITBase {
     private List<String> loopToTheDeadLetterQueue(String name, BiConsumer<WorkerClient, JsonNode> handBack) {
         WorkerClient client = registered("loop", 1);
         UUID run = startRun("{\"name\":\"" + name + "\",\"tasks\":[{\"key\":\"a\",\"handler\":\"echo\","
-                + "\"input\":1,\"maxAttempts\":2,\"backoffMillis\":60000},{\"key\":\"b\",\"handler\":\"echo\","
+                + "\"input\":1,\"maxAttempts\":2},{\"key\":\"b\",\"handler\":\"echo\","
                 + "\"input\":1,\"dependsOn\":[\"a\"]}]}");
+        backOffForLong(run);
         List<Integer> attempts = new ArrayList<>();
         String id = null;
         for (int i = 0; i < 30 && (id == null || !"DEAD".equals(state(id))); i++) {
@@ -150,7 +164,7 @@ class WorkerApiReconcileIT extends WorkerApiITBase {
         String dead = tasks.get(3).path("taskId").asText();
         jdbc.update("UPDATE task_instance SET release_count = 3 WHERE id IN (?::uuid, ?::uuid, ?::uuid)", kept, retried,
                 dead);
-        jdbc.update("UPDATE task_instance SET backoff_base_ms = 60000 WHERE run_id = ?", run);
+        backOffForLong(run);
         Map<String, Object> before = row(kept);
 
         assertThat(client.reconcile(1, List.of(UUID.fromString(kept))).body().path("tasks").size()).isZero();
@@ -176,15 +190,16 @@ class WorkerApiReconcileIT extends WorkerApiITBase {
         UUID run = startEchoTasks(32);
         assertThat(client.claim(32).body().path("tasks").size()).isEqualTo(32);
         spendReleases(run);
-        jdbc.update("UPDATE task_instance SET backoff_base_ms = 60000 WHERE run_id = ?", run);
+        backOffForLong(run);
         assertThat(client.reconcile(32, List.of()).status()).isEqualTo(200);
-        // xmin is the transaction that wrote the row.
-        assertThat(jdbc.queryForMap("SELECT count(*) AS tasks, count(DISTINCT xmin::text) AS transactions, "
-                + "min(release_count) AS releases, min(attempt) AS attempt FROM task_instance "
-                + "WHERE run_id = ? AND error LIKE 'no outcome after 4 claims%'", run))
-                .containsEntry("tasks", 32L).containsEntry("transactions", 1L).containsEntry("releases", 0)
-                .containsEntry("attempt", 1);
-        assertThat(countedFailures(run)).isEqualTo(32);
+        // All of this stays true if a task is claimed again at once: xmin, the transaction that wrote a row, is read
+        // from the log lines of the failures, which nothing changes later, not from the tasks.
+        assertThat(jdbc.queryForMap("SELECT count(*) AS lines, count(DISTINCT l.task_instance_id) AS tasks, "
+                + "count(DISTINCT l.xmin::text) AS transactions FROM task_log l JOIN task_instance t "
+                + "ON t.id = l.task_instance_id WHERE t.run_id = ? AND l.message LIKE 'attempt 1 of % failed (%'", run))
+                .containsEntry("lines", 32L).containsEntry("tasks", 32L).containsEntry("transactions", 1L);
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM task_instance WHERE run_id = ? AND release_count = 0 "
+                + "AND error LIKE 'no outcome after 4 claims%'", Integer.class, run)).isEqualTo(32);
     }
 
     private int countedFailures(UUID run) {
@@ -197,7 +212,8 @@ class WorkerApiReconcileIT extends WorkerApiITBase {
     @Test
     void aWorkerThatHandsTasksBackAllTheTimeIsReportedOncePerMinute(CapturedOutput output) {
         WorkerClient client = registered("noisy", 1);
-        UUID run = startOneTask("echo", "1", "\"maxAttempts\":100,\"backoffMillis\":60000");
+        UUID run = startOneTask("echo", "1", "\"maxAttempts\":100");
+        backOffForLong(run);
         for (int i = 0; i < 6; i++) {
             makeAvailable(run);
             claimTaskOf(client, run);
@@ -208,14 +224,74 @@ class WorkerApiReconcileIT extends WorkerApiITBase {
                 .hasSize(1);
     }
 
-    /** Two hand-backs, a heartbeat and a completion of the same lease at once: one of them ends it, once. */
+    /** Both calls wait for the task's row, in a known order: the first ends the lease, the second changes nothing. */
+    @ParameterizedTest
+    @CsvSource({"true,false", "true,true", "false,false", "false,true"})
+    void theFirstOfAHandBackAndACompletionToGetTheRowWins(boolean handBackFirst, boolean spent) throws Exception {
+        WorkerClient client = registered("order", 1);
+        UUID run = startOneTask("echo", "1", "\"maxAttempts\":5");
+        backOffForLong(run);
+        JsonNode task = claimTaskOf(client, run);
+        String id = task.path("taskId").asText();
+        if (spent) {
+            spendReleases(run);
+        }
+        Callable<Response> handBack = () -> client.reconcile(1, List.of());
+        Callable<Response> complete = () -> client.complete(task, "1");
+        CountDownLatch now = new CountDownLatch(0);
+        FutureTask<Response> first;
+        FutureTask<Response> second;
+        try (Connection holder = DriverManager.getConnection(POSTGRES.getJdbcUrl(), POSTGRES.getUsername(),
+                POSTGRES.getPassword())) {
+            holder.setAutoCommit(false);
+            try (PreparedStatement lock = holder.prepareStatement(
+                    "SELECT id FROM task_instance WHERE id = ?::uuid FOR UPDATE")) {
+                lock.setString(1, id);
+                lock.execute();
+            }
+            first = started(now, handBackFirst ? handBack : complete);
+            awaitWaitingForTasks(1);
+            second = started(now, handBackFirst ? complete : handBack);
+            awaitWaitingForTasks(2);
+            holder.rollback();
+        }
+        Response completed = (handBackFirst ? second : first).get();
+        assertThat((handBackFirst ? first : second).get().status()).isEqualTo(200);
+        assertThat(completed.result()).isEqualTo(handBackFirst ? "lease_lost" : "succeeded");
+        assertEndedOnce(run, id, completed.result(), spent);
+    }
+
+    /** Waits until {@code n} statements on tasks wait for a lock. */
+    private void awaitWaitingForTasks(int n) {
+        long until = System.nanoTime() + Duration.ofSeconds(5).toNanos();
+        while (jdbc.queryForObject("SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() "
+                + "AND wait_event_type = 'Lock' AND query LIKE '%task_instance%'", Integer.class) < n) {
+            assertThat(System.nanoTime()).as(n + " statements waiting for the task").isLessThan(until);
+            sleep(10);
+        }
+    }
+
+    /** The lease ended exactly once, by the completion or by a hand-back. */
+    private void assertEndedOnce(UUID run, String id, String completed, boolean spent) {
+        if ("succeeded".equals(completed)) {
+            assertThat(row(id)).containsEntry("state", "SUCCEEDED").containsEntry("attempt", 1);
+            assertThat(countedFailures(run)).isZero();
+        } else {
+            assertThat(completed).isEqualTo("lease_lost");
+            assertThat(row(id)).containsEntry("state", "READY").containsEntry("attempt", spent ? 1 : 0)
+                    .containsEntry("release_count", spent ? 0 : 1);
+            assertThat(countedFailures(run)).isEqualTo(spent ? 1 : 0);
+        }
+    }
+
+    /** Two hand-backs, a heartbeat and a completion of the same lease at once: whoever wins, the lease ends once. */
     @Test
-    void oneOfAHandBackAndACompletionAtTheSameTimeWins() throws Exception {
+    void handBacksAHeartbeatAndACompletionAtTheSameTimeEndTheLeaseOnce() throws Exception {
         WorkerClient client = registered("race", 1);
-        Set<String> ends = new HashSet<>();
         for (int i = 0; i < 30; i++) {
             boolean spent = i % 2 == 1;
-            UUID run = startOneTask("echo", "1", "\"maxAttempts\":5,\"backoffMillis\":60000");
+            UUID run = startOneTask("echo", "1", "\"maxAttempts\":5");
+            backOffForLong(run);
             JsonNode task = claimTaskOf(client, run);
             String id = task.path("taskId").asText();
             if (spent) {
@@ -231,20 +307,9 @@ class WorkerApiReconcileIT extends WorkerApiITBase {
             for (FutureTask<Response> other : others) {
                 assertThat(other.get().status()).isEqualTo(200);
             }
-            Map<String, Object> row = row(id);
-            if ("succeeded".equals(result)) {
-                assertThat(row).containsEntry("state", "SUCCEEDED").containsEntry("attempt", 1);
-                assertThat(countedFailures(run)).isZero();
-            } else {
-                assertThat(result).isEqualTo("lease_lost");
-                assertThat(row).containsEntry("state", "READY").containsEntry("attempt", spent ? 1 : 0)
-                        .containsEntry("release_count", spent ? 0 : 1);
-                assertThat(countedFailures(run)).isEqualTo(spent ? 1 : 0);
-                postJson("/runs/" + run + "/cancel", "{}");
-            }
-            ends.add(result);
+            assertEndedOnce(run, id, result, spent);
+            postJson("/runs/" + run + "/cancel", "{}");
         }
-        assertThat(ends).as("both orders happened").containsExactlyInAnyOrder("succeeded", "lease_lost");
     }
 
     private static FutureTask<Response> started(CountDownLatch start, Callable<Response> call) {
