@@ -532,7 +532,8 @@ public final class ExecutionSql {
      * <p>The form keeps the planner from starting at the PENDING rows of the run, or of the whole table, for every
      * completion, and must not be "simplified" ({@code CompletionPlanIT}): the children are reached by primary key
      * as in {@link #LOCK_COMPLETION}, {@code IS TRUE} hides the state from the partial indexes, and {@code OFFSET 0}
-     * keeps the check of the parents a subquery per child instead of a join. Parameters: {@code runId},
+     * keeps the check of the parents a subquery per child instead of a join. The parent itself is not checked: the
+     * caller issues this only after its own fenced success in the same transaction. Parameters: {@code runId},
      * {@code taskKey} (the parent that just succeeded).
      */
     public static final String PROMOTE_CHILDREN = """
@@ -544,6 +545,7 @@ public final class ExecutionSql {
               AND (c.state = 'PENDING') IS TRUE
               AND NOT EXISTS (SELECT 1 FROM task_edge e
                               WHERE e.run_id = c.run_id AND e.child_key = c.task_key
+                                AND e.parent_key <> :taskKey
                                 AND (SELECT p.state FROM task_instance p
                                      WHERE p.run_id = e.run_id AND p.task_key = e.parent_key) <> 'SUCCEEDED'
                               OFFSET 0)""";

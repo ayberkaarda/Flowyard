@@ -271,8 +271,8 @@ class CompletionPlanIT {
         for (String mode : List.of("custom", "generic")) {
             assertThat(buffers(explain(ExecutionSql.LOCK_COMPLETION, mode, wide, "t0"))).as(mode)
                     .isLessThan(2000 * 15);
-            assertThat(buffers(explain(ExecutionSql.PROMOTE_CHILDREN, mode, wide, "t0"))).as(mode)
-                    .isLessThan(2000 * 25);
+            assertThat(buffers(explain(ExecutionSql.PROMOTE_CHILDREN, mode, wide, "t0")))
+                    .as("every child is updated, its index entries included").isLessThan(2000 * 35);
         }
     }
 
@@ -335,9 +335,13 @@ class CompletionPlanIT {
                     c.rollback();
                     assertThat(now).as(what).isEqualTo(before).containsExactlyInAnyOrderElementsOf(expected);
 
+                    // As in the completion: the task has just succeeded in this transaction.
+                    String succeeded = "UPDATE task_instance SET state = 'SUCCEEDED' WHERE id = '" + id + "'";
+                    s.executeUpdate(succeeded);
                     Set<UUID> promoted = new HashSet<>(ids(s, literal(ExecutionSql.PROMOTE_CHILDREN, runId, id, key)
                             + " RETURNING c.id"));
                     c.rollback();
+                    s.executeUpdate(succeeded);
                     Set<UUID> promotedBefore = new HashSet<>(ids(s, literal(OLD_PROMOTE, runId, id, key)
                             + " RETURNING c.id"));
                     c.rollback();
@@ -359,10 +363,10 @@ class CompletionPlanIT {
         ExecutorService threads = Executors.newVirtualThreadPerTaskExecutor();
         try {
             for (String sql : List.of(ExecutionSql.LOCK_COMPLETION, OLD_LOCK)) {
-                List<UUID> rows;
-                try (Connection c = dataSource.getConnection(); Statement s = c.createStatement()) {
-                    rows = ids(s, literal(sql, runId, id, "t5"));
-                }
+                // The database's uuid order, read independently: UUID.compareTo orders differently.
+                List<UUID> rows = jdbc.queryForList("SELECT id FROM task_instance WHERE run_id = ? AND (id = ? OR task_key "
+                        + "IN (SELECT child_key FROM task_edge WHERE run_id = ? AND parent_key = 't5')) ORDER BY id",
+                        UUID.class, runId, id, runId);
                 assertThat(rows).hasSize(7);
                 for (int held = 0; held < rows.size(); held++) {
                     try (Connection holder = dataSource.getConnection(); Statement hs = holder.createStatement();
