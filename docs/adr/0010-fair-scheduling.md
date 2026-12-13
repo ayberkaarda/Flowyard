@@ -1137,10 +1137,9 @@ Where the implementation differs from the text above, and why.
 
 Open points from the review of the gate round (low, not blocking):
 
-- The completion lock statement (`id = $2 OR task_key IN (...)`, ADR 0004/0005) reads every row of the run, about
-  4,000 buffers per completion in the 8,000-task probe run, on `main` as on the branch; it is the largest part of
-  the `LWLock:BufferContent` waits of that run. Reaching the task by primary key and the children through
-  `(run_id, task_key)` is a change of its own, outside fair scheduling.
+- Closed: the completion lock statement read every row of the run, about 4,000 buffers per completion in the 8,000-task
+  probe run. It now reaches its rows by primary key, see
+  [ADR 0004](0004-completion-without-run-lock.md#amendment-statement-forms).
 - `GET /internals/claim-plan?policy=fair` explains the selection with literals (a custom plan), and `ClaimPlanIT`
   pins the generic plan of the selection only; the worker runs the generic plan of the whole function body. A
   planner change that affects only the generic plan of the parameterised `LIMIT p_limit + p_slack` would not show in

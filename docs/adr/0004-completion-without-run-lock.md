@@ -27,11 +27,12 @@ a row lock re-checks only that row, not its subqueries. Both facts are used belo
 
 1. **Success path takes no run lock.** The completion transaction becomes:
    1. `LOCK_COMPLETION`: lock the task's own row and all of its direct children (any state), in ascending
-      `id`, `FOR NO KEY UPDATE`, in one statement:
+      `id`, `FOR NO KEY UPDATE`, in one statement (its form has changed, see
+      [Amendment: statement forms](#amendment-statement-forms)):
       `SELECT id FROM task_instance WHERE run_id = :runId AND (id = :id OR task_key IN (SELECT child_key FROM
       task_edge WHERE run_id = :runId AND parent_key = :taskKey)) ORDER BY id FOR NO KEY UPDATE`
    2. `COMPLETE_SUCCEEDED` (fenced, unchanged). Zero rows: roll back, lease lost.
-   3. `PROMOTE_CHILDREN` (unchanged SQL). It must be a separate statement after step 1, never merged with it:
+   3. `PROMOTE_CHILDREN` (unchanged SQL; since rewritten, see the amendment). It must be a separate statement after step 1, never merged with it:
       its snapshot has to be taken after the child locks are held.
    4. Commit.
 2. **Run completion is detected after the commit**, in its own autocommit statement
@@ -197,3 +198,94 @@ Against the acceptance criteria:
   in worker transactions, `synchronous_commit = off` for log lines) is the follow-up decision, now backed by
   these measurements.
 
+## Amendment: statement forms
+
+The decision above is unchanged: which rows a completion locks, in which order and mode, and when it promotes. The text
+of two statements has changed, because their cost followed the size of the run instead of the task's neighbours.
+
+**What was wrong.**
+
+- `PROMOTE_CHILDREN` could compare the `PENDING` tasks of the run with one another, for every completion. When most runs
+  are small, the planner expects a run to have about two tasks, so it starts at the `PENDING` rows. The cost grows with
+  about the cube of their number. Fresh statistics do not help. The slow plan is PostgreSQL's generic plan (from the sixth
+  execution on a connection), and on some data the custom plan too. The throughput gates could not see it: their runs
+  have no dependencies.
+- `LOCK_COMPLETION` read every task of the run (`id = :id OR task_key IN (...)` has no index path of its own), so a run
+  cost O(n²) buffers in total.
+
+Through the API and two running workers with default settings, on a database with 50,000 finished two-task runs and fresh
+statistics, each run cut off after 200 s:
+
+| Run | Before | After |
+|---|---|---|
+| chain of 500 tasks | cut off with 57 tasks done; promotion 2,931 ms, 1,069,265 buffers | finished in 67.8 s (mostly poll waits); 0.32 ms, 42 buffers |
+| 1,000 tasks in 20 layers, 3 parents each | cut off with no task done; promotion 97.6 s, then leases and connections lost | finished in 1.7 s; 0.40 ms, 82 buffers |
+
+**The new forms.** Both collect ids first and then reach the rows by primary key:
+
+```sql
+-- LOCK_COMPLETION
+SELECT id FROM task_instance
+WHERE id = ANY (ARRAY(
+    SELECT CAST(:id AS uuid)
+    UNION ALL
+    SELECT (SELECT c.id FROM task_instance c WHERE c.run_id = :runId AND c.task_key = e.child_key)
+    FROM task_edge e WHERE e.run_id = :runId AND e.parent_key = :taskKey))
+ORDER BY id
+FOR NO KEY UPDATE
+```
+
+`PROMOTE_CHILDREN` finds the children the same way and checks, per child, that no other parent is unfinished. The parent
+that just succeeded is not checked: the statement is issued only after the fenced success in the same transaction.
+
+**Why the same rows are locked.** The array is computed once, without locks, on the statement's snapshot, the one the old
+subquery used. A task's id, run and key never change, `(run_id, task_key)` is unique, and the foreign key of the edge
+guarantees that the child exists. So the array names exactly the rows the old condition matched. After a wait PostgreSQL
+re-checks only `id = ANY (<the same array>)` on the new version of the row: a child that changed its state meanwhile
+stays in the set, as before. One row is returned per locked task.
+
+**Why in the same order.** There is one locking step, above whatever delivers the rows in `id` order (a sort, or a forward
+scan of the primary key). The array's own order has no influence. The sort column never changes, so a wait cannot
+reorder rows. `PROMOTE_CHILDREN` stays a separate, later statement, so its snapshot still postdates the locks, and it
+changes only rows the first statement locked or the transaction inserted.
+
+**Why the plans hold.** Tried and rejected: `run_id = :runId AND task_key = ANY (...)`, which looks simpler, but the planner
+may use `run_id` alone and filter, which is the old cost. Reaching the rows by primary key alone leaves it no such
+choice. Scalar subqueries cannot become joins over the run; `(state = 'PENDING') IS TRUE` hides the state from the partial
+indexes; `OFFSET 0` keeps the parent check a subquery per child. Migration V18 tells the planner that a run may have many
+edges. Without it, with statistics from small runs, the lookup of a task's edges may use the wrong one of two indexes
+and read all edges of the run (1,655 buffers in a chain of 8,000); the results are right either way.
+
+| Task with at most three children, buffers per statement | Before | After |
+|---|---:|---:|
+| `LOCK_COMPLETION`, run of 100 tasks | 10 to 23 | 8 to 22 |
+| `LOCK_COMPLETION`, 8,000 tasks | 150 to 3,400 | 9 to 46 |
+| `LOCK_COMPLETION`, 100,000 tasks | 2,800 to 42,000 | 9 to 25 |
+| `PROMOTE_CHILDREN`, chain of 500 | up to 1,070,000 | 18 to 42 |
+| `PROMOTE_CHILDREN`, 8,000 tasks and more | over 10 s, stopped | 20 to 58 |
+
+(Fresh, stale and missing statistics, custom and generic plans.)
+
+**V18** sets the expected number of distinct values of `task_edge`'s columns and analyzes the table. It was measured on every
+other statement that reads the table, with and without it. It also removes the slow plans of the sweep's `PROMOTE_RUN`
+(3.3 s and over 10 s, then 2 to 3 ms) and `UPSTREAM_FAILED_RUN` (over 10 s, then 2 to 4 ms), and of the descendant
+recursion in a chain of 8,000 (5.3 s, then 20 ms). It costs the run view and the re-run up to 0.5 ms while the table has
+about 10,000 edges, because the planner then prefers to read all of it. On a table of 5 million edges (749 MB) with 16
+writing sessions it took 0.3 s under `SHARE UPDATE EXCLUSIVE`, which blocks neither reads nor writes; later analyzes keep
+the values.
+
+**The price.** A wide parent costs more per child: locking 2,000 children takes about 5 ms instead of 2. The gate's wide
+promotion (the whole transaction, 2,000 children) is 105 and 112 % of the old one in two interleaved rounds; its limit is
+125 %.
+
+**Guards.** `CompletionPlanIT` bounds the buffers of both statements for leaves, chains and joins in large runs under fresh,
+stale and missing statistics, in custom and generic plans, and compares locked rows, lock order and promoted tasks with
+the old statements on random graphs.
+
+**Upgrade order.** Workers of this version also work before V18 has run, only at a higher cost. Old and new workers lock the same
+rows in the same order and can run together.
+
+**Open.** The failure path and the sweep still have the old forms: `LOCK_TASK_AND_DESCENDANTS` (reads the whole run),
+`MARK_DESCENDANTS_UPSTREAM_FAILED` and `RESET_UPSTREAM_FAILED_DESCENDANTS` (a recursion that can read all edges once per level),
+`PROMOTE_RUN` and `UPSTREAM_FAILED_RUN` (the join described above). V18 keeps them fast in the cases measured, but
+through better estimates, not by their form. They are a change of their own.
