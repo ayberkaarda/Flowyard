@@ -129,10 +129,14 @@ class ChaosIT {
     }
 
     private ChaosCommandPoller startPoller(String id, List<Integer> halts) {
+        return startPoller(id, halts::add);
+    }
+
+    private ChaosCommandPoller startPoller(String id, ChaosCommandPoller.Halter halter) {
         ChaosCommandPoller poller = new ChaosCommandPoller(id,
                 () -> DriverManager.getConnection(POSTGRES.getJdbcUrl(), POSTGRES.getUsername(),
                         POSTGRES.getPassword()),
-                halts::add, Duration.ofMillis(100), Duration.ofMillis(500));
+                halter, Duration.ofMillis(100), Duration.ofMillis(500));
         pollers.add(poller);
         poller.start();
         return poller;
@@ -281,7 +285,15 @@ class ChaosIT {
     @Timeout(60)
     void aRestartedWorkerNeverRunsTheKillMeantForItsPreviousIncarnation() throws Exception {
         List<Integer> firstHalts = new CopyOnWriteArrayList<>();
-        ChaosCommandPoller first = startPoller("phoenix", firstHalts);
+        // Like the real halt, this one does not return: a poller that went on would report itself live again.
+        ChaosCommandPoller first = startPoller("phoenix", status -> {
+            firstHalts.add(status);
+            try {
+                Thread.sleep(Duration.ofMinutes(1));
+            } catch (InterruptedException stopped) {
+                Thread.currentThread().interrupt();
+            }
+        });
         String firstIncarnation = await("the first incarnation listed", Duration.ofSeconds(10),
                 () -> incarnationOf("phoenix"));
         assertThat(firstIncarnation).isEqualTo(first.incarnation().toString());
