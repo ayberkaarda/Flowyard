@@ -936,6 +936,47 @@ If a gate is missed: record the figures. The levers, in order: count running row
 could choose; a smaller `claim-max-tenants`; cache weights in the worker for a second; a smaller slack (the tail
 and the fallback keep work conservation). A lock or a shared counter in the claim is not a lever.
 
+### Pauses of the whole pool
+
+In the F3 runs the whole pool sometimes claimed nothing for about 200 ms, under either policy (deviation 28).
+Measured afterwards, on the same benchmark host: the pauses are slow WAL flushes of the host's disk. Every commit waits for
+the flush in progress, so every slot waits, whatever its tenant or worker. Nothing in the product was changed.
+
+How it was measured: a timeline of every claim, idle wait, log line and completion of 8 workers with 8 slots, next
+to 10 ms samples of `pg_stat_activity`, a probe that times `fdatasync` on the file system of the database, and the
+same probe in a file on the host.
+
+- *How often.* 18 runs shaped like F3: a pause of 200 ms or more in 3 of them. Under continuous load, 40 probe
+  flushes of 50 ms or more (median 187 ms, maximum 948 ms) in 18 minutes of default settings.
+- *What waits.* During those flushes about 53 of the 64 slots wait in `LWLock:WALWrite` (the group commit's queue),
+  one session is in `IO:WALSync`, and no row or advisory lock is involved.
+- *Removing the cause.* 54 minutes of one load, the setting changed every two minutes, for diagnosis only. Slow
+  flushes here are the probe's flushes of 50 ms or more, away from a change of setting; pauses are gaps of 50 ms
+  or more between claims at that moment.
+
+  | Setting | Slow flushes | With a pause at that moment | All gaps of 60 ms or more | Utilisation |
+  |---|---:|---:|---:|---:|
+  | default | 40 | 40 | 183 | 84.0 % |
+  | `synchronous_commit = off` | 21 | 4 (longest 144 ms) | 6 | 92.8 % |
+  | `fsync = off` | 19 | 0 (longest gap 21 ms) | 3 | 92.3 % |
+
+  The disk stalled in all three (up to 1.8 s with `fsync = off`); only commits that wait for it pause the pool.
+- *Not Flowyard.* Plain `pgbench` at 600 transactions/s, without Flowyard, showed 13 such flushes in 18 minutes and
+  up to 473 ms mean latency in one second; the disk without a database showed 3. They become more frequent after minutes
+  of sustained writes. The probe on the host sees them too, so they come from below the virtual machine.
+- *Not amplified.* With the database in memory and a flush stall of known length injected every 5 s, the longest
+  gap between claims is the stall plus 3 to 5 ms (25, 50, 100, 200, 400 ms give 29, 55, 103, 203, 403 ms), and a
+  slot loses about the length of the stall (43, 47, 119, 192, 407 ms). Two slow flushes in a row pause the pool for both.
+  Afterwards the 100 ms tasks, released together, finish together: claims come in waves about 130 ms apart that fade
+  within about four rounds. Those account for further gaps of 60 to 110 ms, in which the slots are mostly busy.
+- *Ruled out.* The idle wait of the claim loop, although it is 200 ms too: no worker slept and no claim came back empty
+  while there was work, in any of these runs. JVM safepoints (13 ms at most), scheduling gaps of the virtual machine
+  (one over 20 ms in the 18 F3 runs, in a run without a pause) and checkpoint syncs (10 of 82 slow flushes fell into one).
+
+The original runs were not instrumented. Their pause had the same shape (every worker resumed within 1 ms, after
+223 ms), so the same cause is likely, not proven. What an operator can do is in
+[deployment notes](../deployment.md#slow-disks).
+
 ## Invariants kept
 
 - ADR 0001/0002: one statement, never waits, fresh lease token, every later write fenced.
@@ -1090,7 +1131,7 @@ Where the implementation differs from the text above, and why.
 | 25 | Bench | `compare.sh` fails unmeasured and non-numeric gates and partial runs; reports carry `# claim_policy` and `# scope`; F2, F3 and F6 read `empty` on a window under 3 s. | Review of the gate round: a subset run compared as "all measured gates PASS" against a full baseline, and a negative window gave a share. |
 | 26 | Schema | V16 pins the function's `search_path` to the schema the migration runs in, then `pg_temp` (an `ALTER FUNCTION` after the body, so the body stays `CLAIM_FAIR`). `EXECUTE` keeps PostgreSQL's default grant to `PUBLIC`, like the trigger functions (`scripts/db/init-roles.sh`); the function runs as the caller. A later change of its `RETURNS TABLE` needs `DROP FUNCTION` first. | Its unqualified tables would otherwise resolve through the caller's `search_path`. |
 | 27 | Upgrade | Migrate (start the API) before upgrading workers: a worker of this version calls `flowyard_claim_fair` (V16) and cannot claim on a database without it; it backs off and retries until the migration ran. | Only the API runs Flyway; this branch's workers need V15 (the scheduling columns) anyway. |
-| 28 | Claim loop | A short fair claim with `tail_full` is followed by a second fair claim before the plain backstop. | Gate F3 failed on the full run (worst deviation 0.179; repetitions 0.283 / 0.179 / 0.005). The deviating tenant was always the first-created one (weight 1, oldest rows), over-served by 18 to 30 %, in the repetitions with low utilisation. There the whole pool paused for about 200 ms (no worker claimed), the slots freed together, the burst of fair claims came back short and the plain backstop gave their slots to that tenant: in F3-only runs of the old loop, the three failing repetitions of six had 39 to 83 claims of 3 or more rows of that tenant alone inside the window (none in the passing ones) and 1,186 backstop hits in all. With the second fair claim: six repetitions, worst deviation 0.005 to 0.017 (also at 86.8 % utilisation), no such claim inside the window, 8 backstop hits. Reproduced by `FairClaimIT.aClaimShortBecauseConcurrentClaimsHeldItsCandidatesIsRefilledInFairOrder` (all 8 slots to the weight-1 tenant before, to the weight-4 tenant after). The pauses themselves hit both policies and are not addressed here. |
+| 28 | Claim loop | A short fair claim with `tail_full` is followed by a second fair claim before the plain backstop. | Gate F3 failed on the full run (worst deviation 0.179; repetitions 0.283 / 0.179 / 0.005). The deviating tenant was always the first-created one (weight 1, oldest rows), over-served by 18 to 30 %, in the repetitions with low utilisation. There the whole pool paused for about 200 ms (no worker claimed), the slots freed together, the burst of fair claims came back short and the plain backstop gave their slots to that tenant: in F3-only runs of the old loop, the three failing repetitions of six had 39 to 83 claims of 3 or more rows of that tenant alone inside the window (none in the passing ones) and 1,186 backstop hits in all. With the second fair claim: six repetitions, worst deviation 0.005 to 0.017 (also at 86.8 % utilisation), no such claim inside the window, 8 backstop hits. Reproduced by `FairClaimIT.aClaimShortBecauseConcurrentClaimsHeldItsCandidatesIsRefilledInFairOrder` (all 8 slots to the weight-1 tenant before, to the weight-4 tenant after). The pauses themselves hit both policies; their cause is in [Pauses of the whole pool](#pauses-of-the-whole-pool). |
 | 29 | Claim | `flowyard_claim_fair` and the new `flowyard_claim_lane` (V16) plan without sorts and without JIT; `picked` and the updates test the state as `(state = 'READY') IS TRUE` and the updates take the ids as an array; plain mode calls `flowyard_claim_lane`. | Root cause of the single-tenant throughput "slow mode" (gate run 4: `w1.n8000` 81.8 %, `w8.n8000` 77.4 %): with statistics taken while nothing was READY, every fair claim and lane claim read the whole READY set (see [Planning](#planning)); `main`'s plain `CLAIM` has the same exposure once per claim, the branch had it two to three times per fair claim and once per lane claim. Interleaved A/B on one host (medians of 5, two rounds; `main` / before / after): `w1.n8000` 600, 595 / 468, 475 / 666, 644 tasks/s (repetitions below 550: 2, 6, 3 of 10); `w8.n8000` 900, 845 / 759, 762 / 923, 916; large backlog p99 50, 48 / 60, 126 / 51, 49 ms (first repetition; second 47, 46 / 51, 250 / 52, 51). F1 to F7 unchanged (F3 worst deviation 0.002 to 0.003, F7 fallbacks 0). |
 | 30 | Gates | The second waiting gate is the `Lock` + `LWLock` share (`wait.lock_lwlock_pct`, at most +5 points), not the `LWLock` share alone, which is report only; the `Lock` share gate (+2 points) is unchanged. | Changed after gate run 5 failed it (`LWLock` +9.06 points with `Lock` -6.08, sum +3.71): at the commit ceiling the `LWLock` share rises when `Lock` waits fall, and `main` in its fast mode (a w8-only run) against the gate baseline failed it; under the gate's own sequence `main` passes against itself. See [Gate changes after a failed run](#gate-changes-after-a-failed-run). |
 
