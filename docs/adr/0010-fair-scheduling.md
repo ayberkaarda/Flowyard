@@ -838,8 +838,8 @@ cases, claim p50 per case, and F2's utilisation over the whole drain.
 
 The first full gate run (`compare2`: `main` against the branch at the time, same host) failed ten gates. Two of
 the changes made afterwards touch how a gate is judged rather than the code, so they are recorded here with the
-failing numbers. No threshold was loosened otherwise. A third change, to the waiting gate after gate run 5, is
-recorded the same way below.
+failing numbers. No threshold was loosened otherwise. A third change, to the waiting gate after gate run 5, and a
+fourth, to both waiting gates after ADR 0004's amendment, are recorded the same way below.
 
 **Spread claim p99: from `max:5` ms to at most twice `main`'s (`x2`).** The failed run measured 12.30 ms on the
 branch against 7.18 ms on `main` (171 %); its p50 was 3.04 ms against 0.89 ms (342 %). The new bound passes that
@@ -927,6 +927,37 @@ asynchronously (a durability change, not a gate question).
 
 `gate.sh` measures `wait.lock_lwlock_pct` per repetition from the same samples; `compare.sh` derives it for
 reports written before, from their per-repetition `Lock` and `LWLock` shares, and says so in its output.
+
+**Waiting: a share over its limit passes if the wait itself did not grow (ADR 0004, "Amendment: statement forms").** This
+change was made after seeing data that the old rule fails. The project owner decided it, after three interleaved rounds of
+the probe run showed that both waiting gates would fail the new completion statements, and before the result of their full
+gate run was known. Like the changes above, it is suspect by default.
+
+The limits stay: +2 points for `Lock`, +5 for `Lock` + `LWLock`. If a share is over its limit, the gate now fails only if
+`(branch wait per task - main's) / main's active session time per task` is also above 2 % or 5 %. The exception needs every
+throughput gate to pass and the completion p99 not to be above `main`'s. A missing or non-numeric figure means the share
+decides. The three rounds (medians of five repetitions):
+
+| Round | `Lock` share | `Lock` wait | `Lock` + `LWLock` share | `Lock` + `LWLock` wait |
+|---|---:|---:|---:|---:|
+| 1 | +2.72 points | +1.03 % | +17.33 points | -12.26 % |
+| 2 | +2.40 points | -0.35 % | +9.80 points | -16.62 % |
+| 3 | +2.45 points | +0.62 % | +14.47 points | -18.27 % |
+
+- *Why.* A share has the other work per task in its denominator. The completion no longer reads the whole run, so that
+  other work fell by more than half, and the shares rose although less time was spent waiting.
+- *Why this form.* It keeps the limits that were stated before any measurement, and divides by `main`'s session time, which
+  the branch cannot change. If the other work stays the same it is nearly the old gate. Waits are computed with the real
+  sampling interval; the nominal 100 ms would flatter the faster side.
+- *What it can hide.* A new hot `LWLock` whose waits are offset by savings elsewhere: only the sum is judged, and only `Lock`
+  has a limit of its own. Waits between co-parents of one child: the probe run has no dependencies. I/O, client and
+  connection-pool waits, which are in neither figure. Rare long waits, which medians flatten. The old shares would have
+  flagged only the first of these, and only by accident.
+- *How it stays visible.* `compare.sh` always prints both results, calls such a pass "PASS by absolute wait", and counts
+  them in its last line. The shares and, since the same change, the names of the waits stay in the output.
+
+This departs from the rejection above of an absolute gate on waiting time per task. Its objection still holds: the wait per
+task varies between `main` runs alone. That is why it is an exception with conditions and not a gate of its own.
 
 `compare.sh` gains absolute gate kinds (`max`, `min`, `band`) for the fairness gates. The fairness and new
 throughput cases run when `scheduling_tenant` exists, otherwise `n/a`. The rare-path SQL in `gate.sh` is
@@ -1134,6 +1165,7 @@ Where the implementation differs from the text above, and why.
 | 28 | Claim loop | A short fair claim with `tail_full` is followed by a second fair claim before the plain backstop. | Gate F3 failed on the full run (worst deviation 0.179; repetitions 0.283 / 0.179 / 0.005). The deviating tenant was always the first-created one (weight 1, oldest rows), over-served by 18 to 30 %, in the repetitions with low utilisation. There the whole pool paused for about 200 ms (no worker claimed), the slots freed together, the burst of fair claims came back short and the plain backstop gave their slots to that tenant: in F3-only runs of the old loop, the three failing repetitions of six had 39 to 83 claims of 3 or more rows of that tenant alone inside the window (none in the passing ones) and 1,186 backstop hits in all. With the second fair claim: six repetitions, worst deviation 0.005 to 0.017 (also at 86.8 % utilisation), no such claim inside the window, 8 backstop hits. Reproduced by `FairClaimIT.aClaimShortBecauseConcurrentClaimsHeldItsCandidatesIsRefilledInFairOrder` (all 8 slots to the weight-1 tenant before, to the weight-4 tenant after). The pauses themselves hit both policies; their cause is in [Pauses of the whole pool](#pauses-of-the-whole-pool). |
 | 29 | Claim | `flowyard_claim_fair` and the new `flowyard_claim_lane` (V16) plan without sorts and without JIT; `picked` and the updates test the state as `(state = 'READY') IS TRUE` and the updates take the ids as an array; plain mode calls `flowyard_claim_lane`. | Root cause of the single-tenant throughput "slow mode" (gate run 4: `w1.n8000` 81.8 %, `w8.n8000` 77.4 %): with statistics taken while nothing was READY, every fair claim and lane claim read the whole READY set (see [Planning](#planning)); `main`'s plain `CLAIM` has the same exposure once per claim, the branch had it two to three times per fair claim and once per lane claim. Interleaved A/B on one host (medians of 5, two rounds; `main` / before / after): `w1.n8000` 600, 595 / 468, 475 / 666, 644 tasks/s (repetitions below 550: 2, 6, 3 of 10); `w8.n8000` 900, 845 / 759, 762 / 923, 916; large backlog p99 50, 48 / 60, 126 / 51, 49 ms (first repetition; second 47, 46 / 51, 250 / 52, 51). F1 to F7 unchanged (F3 worst deviation 0.002 to 0.003, F7 fallbacks 0). |
 | 30 | Gates | The second waiting gate is the `Lock` + `LWLock` share (`wait.lock_lwlock_pct`, at most +5 points), not the `LWLock` share alone, which is report only; the `Lock` share gate (+2 points) is unchanged. | Changed after gate run 5 failed it (`LWLock` +9.06 points with `Lock` -6.08, sum +3.71): at the commit ceiling the `LWLock` share rises when `Lock` waits fall, and `main` in its fast mode (a w8-only run) against the gate baseline failed it; under the gate's own sequence `main` passes against itself. See [Gate changes after a failed run](#gate-changes-after-a-failed-run). |
+| 31 | Gates | A waiting share over its limit (`wait.lock_pct` +2 points, `wait.lock_lwlock_pct` +5 points) passes when the wait per task itself grew by at most 2 % / 5 % of `main`'s active session time per task, every throughput gate passes and the completion p99 is not above `main`'s. | Decided by the project owner after measurements showed that the old rule would fail the new completion statements of ADR 0004 (shares +2.4 to +2.7 and +9.8 to +17.3 points, waits +1.03 % at most and -12 to -18 %). Both results are always printed. What it can hide is in [Gate changes after a failed run](#gate-changes-after-a-failed-run). |
 
 Open points from the review of the gate round (low, not blocking):
 
