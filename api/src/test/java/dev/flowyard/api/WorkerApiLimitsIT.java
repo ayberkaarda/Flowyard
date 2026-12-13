@@ -50,18 +50,12 @@ class WorkerApiLimitsIT extends WorkerApiITBase {
         assertThat(refused).isPositive();
     }
 
-    /** Handing back and claiming the same tasks again spends no attempt: the request rate has to end such a loop. */
+    /** A reconciling claim hands tasks back, so unlike other claims that return tasks it costs a token. */
     @Test
     void reconcilingClaimsCountAgainstTheRateEvenWhenTheyClaimTasks() {
         WorkerClient client = new WorkerClient(workerPort.port(), newCredential("loop", 1));
         assertThat(client.register("w", UUID.randomUUID(), 1).status()).isEqualTo(201);
-        startEchoTasks(1);
-        // What an honest worker does: the first claim of a session reconciles, and so does the one after a lost reply.
-        Response first = client.reconcile(1, List.of());
-        assertThat(first.body().path("tasks").size()).isEqualTo(1);
-        Response recovered = client.reconcile(1, List.of());
-        assertThat(recovered.body().path("tasks").size()).isEqualTo(1);
-        assertThat(recovered.body().path("tasks").get(0).path("attempt").asInt()).isEqualTo(1);
+        startEchoTasks(60);
         int claimed = 0;
         int refused = 0;
         for (int i = 0; i < 60; i++) {

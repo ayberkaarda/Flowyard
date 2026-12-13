@@ -117,6 +117,7 @@ public class WorkerApiService {
     private final ObjectMapper mapper;
     private final ClaimSamples samples = new ClaimSamples();
     private final FailureCapture failures;
+    private final Reconciliation reconciler;
     private final Map<String, Claimer> claimers = Collections.synchronizedMap(
             new LinkedHashMap<>(16, 0.75f, true) {
                 @Override
@@ -150,12 +151,15 @@ public class WorkerApiService {
         this.mapper = exactMapper;
         this.failures = new FailureCapture(telemetry);
         this.outcomes = new OutcomeRecorder(store, exactMapper, failures);
+        this.reconciler = new Reconciliation(jdbc, tx, task -> result(failures.capture(
+                () -> outcomes.failure(task, FailureKind.HANDLER_ERROR, Reconciliation.ERROR))));
     }
 
     // ---- Claim ----
 
     /**
-     * Claims up to {@code max} tasks for the session, after reconciling a lost reply when asked to; capped by the
+     * Claims up to {@code max} tasks for the session, after reconciling a lost reply when asked to ({@link
+     * Reconciliation}; what that hands back is delayed, so this claim does not return it); capped by the
      * session's concurrency and the credential's {@code maxLeases} minus their live leases.
      *
      * <p>Both caps hold under parallel claims on any number of replicas. Claims of one worker id are serialised, which
@@ -168,11 +172,7 @@ public class WorkerApiService {
      */
     public ClaimResult claim(Session session, int maxLeases, int max, boolean reconcile, List<UUID> held) {
         if (reconcile) {
-            int released = store.releaseUnknownClaims(session.workerId(), held);
-            if (released > 0) {
-                log.warn("Worker {} handed back {} task(s) claimed by a call whose reply was lost",
-                        session.workerId(), released);
-            }
+            reconciler.handBack(session, held);
         }
         Claimer claimer = claimers.computeIfAbsent(session.workerId(), id -> new Claimer(new ClaimStrategy(store, id,
                 properties.leaseDuration(), properties.claimPolicy(), properties.claimSlack(),
