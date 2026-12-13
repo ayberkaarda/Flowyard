@@ -274,6 +274,18 @@ about 10,000 edges, because the planner then prefers to read all of it. On a tab
 writing sessions it took 0.3 s under `SHARE UPDATE EXCLUSIVE`, which blocks neither reads nor writes; later analyzes keep
 the values.
 
+**Flat runs gain too**, because each completion read the whole run. Interleaved on one host, before / after:
+
+| Case | Before | After |
+|---|---|---|
+| 8,000 `echo` tasks, 8 workers, tasks/s (medians of 5, three rounds) | 892, 770, 758 | 1,269, 1,018, 1,053 |
+| completion transaction in that run, p50 (p99), ms | 22 to 24 (81 to 89) | 9 to 12 (31 to 45) |
+| one run of 100,000 tasks, 8 workers, tasks/s (one run per round, two rounds) | 569, 590 | 1,314, 1,230 |
+
+The waiting shares of that run go up: `Lock` by 2.4 to 2.7 points, `Lock` + `LWLock` by 10 to 17. The waits themselves do
+not: per task, `LWLock` falls from 23 to 30 ms of session time to 17 to 20, `Lock` stays at 1.1 to 1.7 ms, and time
+outside both falls from 18 to 19 ms to 7 to 8. With less work per completion, a larger part of the rest is waiting for the WAL.
+
 **The price.** A wide parent costs more per child: locking 2,000 children takes about 5 ms instead of 2. The gate's wide
 promotion (the whole transaction, 2,000 children) is 105 and 112 % of the old one in two interleaved rounds; its limit is
 125 %.
