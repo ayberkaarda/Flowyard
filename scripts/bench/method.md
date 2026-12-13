@@ -101,9 +101,18 @@ on an otherwise idle machine.
     commit-bound (`LWLock:WALWrite`), so waits removed elsewhere reappear there, and `main` in its fast mode (a w8-only run) against the gate baseline failed
     it (Lock -6.08, LWLock +5.85, both together -0.44 points). `compare.sh` derives `wait.lock_lwlock_pct` for
     older reports from their per-repetition Lock and LWLock shares. The log of the run also names the eight most
-    frequent waits (`LWLock:WALWrite` and so on), for reading only. The loop sleeps until the next 100 ms mark but a tick
-    can be late, so for waits in milliseconds use the run time divided by the number of ticks in the log.
-  - *Completion latency* (report only): the worker's `flowyard.task.completion` timer (Prometheus
+    frequent waits (`LWLock:WALWrite` and so on), for reading only.
+    The gate on a share has one exception, because a share also rises when the other work per task falls. A share over
+    its limit passes if the wait itself did not grow: `(branch wait per task - baseline wait per task) / baseline
+    active session time per task` is at most 2 % for Lock and 5 % for Lock + LWLock. Wait per task is samples of that
+    kind x (run time / ticks) / tasks, the medians over the repetitions; the real interval is used because ticks come
+    late (113 to 121 ms instead of 100). gate.sh records it as `wait.active_ms_per_task`, `wait.lock_ms_per_task` and
+    `wait.lock_lwlock_ms_per_task`, with `wait.ticks`. The exception needs every throughput gate to pass, `completion.p99_ms`
+    not above the baseline's, and a number in every repetition of every figure it uses; otherwise the share decides, as
+    for a report without these figures. compare.sh always prints both results ("PASS by absolute wait (share +17.33 pp is over
+    +5; absolute wait ...)") and counts such passes in its last line. What the exception can hide is in ADR 0010, "Gate
+    changes after a failed run".
+  - *Completion latency* (report only, except that the p99 can rule the exception above out): the worker's `flowyard.task.completion` timer (Prometheus
     `flowyard_task_completion_seconds`), which times the store call that records a success: the completion
     transaction with its retries and the run finish check after it. The bench scrapes every worker container
     (`curl` on the management port 9465) before and after the run, sums the histogram buckets and interpolates

@@ -172,6 +172,18 @@ gate_throughput() { # workers tasks rep probe(0|1)
   gadd "wait.lwlock_pct" info "${lwlock:-n/a}"
   gadd "wait.lock_lwlock_pct" share5 "${locks:-n/a}"
   gadd "wait.samples" info "${active:-n/a}"
+  # The waits themselves, in ms of session time per task: samples x the real sampling interval (run time / ticks) /
+  # tasks. compare.sh needs them when a share is over its limit; "n/a" there means the share decides.
+  local per_active per_lock per_locks
+  read -r per_active per_lock per_locks <<<"$(awk -v t="${ticks:-}" -v a="${active:-}" -v l="${lock:-}" -v b="${locks:-}" \
+    -v n="$n" -v tps="$tps" 'function num(v) { return v ~ /^[0-9]+(\.[0-9]+)?$/ }
+    BEGIN {
+      if (!(num(t) && num(a) && num(l) && num(b) && num(tps)) || t <= 0 || a <= 0 || tps <= 0) { print "n/a n/a n/a"; exit }
+      ms = a * (1000 * n / tps / t) / n; printf "%.3f %.4f %.4f\n", ms, ms * l / 100, ms * b / 100 }')"
+  gadd "wait.ticks" info "${ticks:-n/a}"
+  gadd "wait.active_ms_per_task" info "$per_active"
+  gadd "wait.lock_ms_per_task" info "$per_lock"
+  gadd "wait.lock_lwlock_ms_per_task" info "$per_locks"
   log "waits: $ticks ticks, $active active samples, Lock ${lock}%, LWLock ${lwlock}%, Lock + LWLock ${locks}%"
   log "wait $(grep '^names ' "$sfile" || echo 'names n/a')"   # the gates need only the types; the names are for reading
 
@@ -978,7 +990,7 @@ gate_main() {
     echo "$table"
     echo
     echo "Gate kinds: \`tps\` (branch median >= 90 % of baseline), \`rare\` (<= 125 %), \`share2\` / \`share5\` (Lock /"
-    echo "Lock + LWLock share at most +2 / +5 percentage points), \`max3\` / \`max1\` (branch value <= 3 s / < 1 s),"
+    echo "Lock + LWLock share at most +2 / +5 percentage points, or no growth of the wait itself, see method.md), \`max3\` / \`max1\` (branch value <= 3 s / < 1 s),"
     echo "\`info\` (report only)."
     if [ "$FAIR" = 1 ]; then
       echo "Fair scheduling (ADR 0010): \`tps85\` / \`tps80\` (>= 85 % / 80 % of baseline), \`x2\` (at most twice the"
