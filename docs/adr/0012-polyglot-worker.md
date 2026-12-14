@@ -470,7 +470,8 @@ Every call may time out with its effect unknown. What a repeat does:
 | Release | `lease_lost` if the first call was recorded (the token is cleared). | The worker stops either way. |
 
 The reference worker retries task calls with jittered backoff (100 ms doubling to 2 s) until the give-up deadline of
-the task; after it, the reaper takes over. Claims are not retried: the loop claims again with `reconcile`.
+the task; after it, the reaper takes over. Log batches are repeated for at most 5 s (deviation 29). Claims are not
+retried: the loop claims again with `reconcile`.
 
 ## Shared code
 
@@ -734,8 +735,9 @@ worker-go/
   the call was sent); any other result cancels the handler. No renewal before `giveUpAt`: the handler is cancelled
   and the task dropped, the Java give-up rule.
 - **A task**: fan-in read when `hasFanIn`, the handler under a context with the deadline, then `complete` or `fail`
-  with the buffered log lines. Handler log lines are flushed every second or every 50 lines and with the outcome;
-  one flush per task in flight at a time, so their order is kept.
+  with the buffered log lines. Handler log lines are flushed every second or every 50 lines and with the outcome, by
+  one goroutine per task: one flush per task in flight at a time, so their order is kept, and a slow or repeated one
+  holds up neither the handler nor the give-up check. The outcome is sent after the last of them (deviation 29).
 - **Outputs** larger than `maxOutputBytes` or containing U+0000 are reported as failures with the Java worker's
   messages (the server checks again).
 - **`401`**: a credential that was just created may take up to one snapshot reload (5 s) to appear on a replica, and
@@ -874,15 +876,15 @@ API on and `FLOWYARD_HANDLERS_KNOWN` set to the four handlers. Workers run as su
 the `worker-go` job, and the Java worker's boot jar (`:worker:bootJar`, as the API's container tests already use it)
 with the same lease settings as the API's worker API, so both can receive `SIGTERM`, `SIGKILL`, `SIGSTOP` and
 `SIGCONT`. Protocol-level faults a well-behaved worker never produces (a duplicate completion, a stale token, a
-worker that never reports) use the raw client; a lost claim reply uses a small in-process TCP proxy that drops a
-response after forwarding its request.
+worker that never reports) use the raw client; lost replies use a small in-process HTTP proxy that drops a response
+after forwarding its request.
 
 Two scenario groups, each with its own API context and fleet, so that a shared CI runner's stalls cannot make a
 healthy worker give up a lease where the scenario does not test that:
 
 | Group | Scenarios | Lease / heartbeat / reaper and sweep interval |
 |---|---|---|
-| Fault | C2, C3, C9, C10, C12 | 3 s / 1 s / 500 ms (short, so faults resolve in seconds; their attempt counts are asserted as the fault dictates) |
+| Fault | C2, C3, C9, C10, C12, C15 | 3 s / 1 s / 500 ms (short, so faults resolve in seconds; their attempt counts are asserted as the fault dictates) |
 | Normal | C1, C4, C6, C7, C8 | 10 s / 2 s / 1 s (a stall under 8 s cannot cost a lease) |
 
 Fleets, started once per group and awaited until every worker's session is registered (Go) or its first claim has
@@ -911,6 +913,7 @@ Numbers are kept stable with the first version of this ADR; C5, C11, C13 and C14
 | C9 | Attempt timeout (`timeoutMillis` 500, `sleep` 5,000, `maxAttempts` 2); also with the raw client that claims and keeps heartbeating without reporting | `ATTEMPT_TIMEOUT` twice, then `DEAD`; for the raw client the server recorded the timeout at a heartbeat. |
 | C10 | `SIGTERM` during a long `sleep`, grace 1 s | Task back to `READY`, attempt taken back, then completed; for the Go worker `release_count` 1 and an `available_at` delayed by 500 ms; four consecutive releases by the raw client end in a counted failure. |
 | C12 | Lost claim reply (the proxy drops a claim response) | No task stays `RUNNING` after the worker's next claim; attempts taken back; run `SUCCEEDED`. |
+| C15 | Lost replies of `/logs` and `/complete` (eight 3 s `sleep` tasks) and of `/fail` (`fail.randomly` `p` 1, `maxAttempts` 2), dropped by the proxy; also with the raw client | Every call is repeated and answered as a replay. Each handler line and each "attempt 1 succeeded" once, every attempt 1; one failure line per attempt, one dead letter. |
 
 ## CI
 
@@ -1049,12 +1052,14 @@ Go (`worker-go`):
     worker API; clocks with a fake clock (`giveUpAt` and `deadline` from the remaining durations, renewal from the
     call's start, `stale_claim` when the lease is already too short); cancellation on each heartbeat result; a handler
     ignoring its context keeps the slot and is logged; reconcile after a claim error; idle backoff; shutdown order and
-    exit codes; log flush order; outputs over the limit or with U+0000 reported as failures.
+    exit codes; log flush order; numbered log batches repeated with the same number and lines, the fallback for an
+    older replica, the give-up time honoured while a flush hangs (deviation 29); outputs over the limit or with U+0000
+    reported as failures.
 20. **Vectors**: every `conformance/handlers` case passes (the Java side runs in `backend`).
 
 Conformance (`conformance`):
 
-22. Scenarios C1 to C4, C6 to C10 and C12 with the Go and mixed fleets on every pull request, the Java fleet nightly,
+22. Scenarios C1 to C4, C6 to C10, C12 and C15 with the Go and mixed fleets on every pull request, the Java fleet nightly,
     each checked against its declared end state.
 
 Smoke:
@@ -1290,6 +1295,7 @@ Where the implementation differs from the text above, and why.
 | 26 | Claim, reconciliation | A task that a reconciling claim hands back (leased to the worker id and not in `held`) follows the rule of `release`: the attempt is taken back, `release_count` goes up and the task waits 500 ms, 1 s, 2 s; the fourth hand-back or release since the last counted attempt is a failed attempt (`HANDLER_ERROR`, "no outcome after 4 claims ...") with the normal backoff and dead-letter path. The same claim therefore does not return a task it released; one it counted as failed can come back in the same answer when its backoff, drawn from 0 up, has already passed. One statement locks the rows in ascending id and checks that the session is still current, one releases, three record all retries; only a task's last attempt is recorded in a transaction of its own, as it takes the run lock first. The "handed back" warning is one per minute, credential and replica, with totals. `RELEASE_UNKNOWN_CLAIMS` and the Java worker are unchanged. | A worker that always sent `reconcile: true` with an empty `held` never finished its tasks, and since no attempt was spent they never reached the dead-letter queue; the same held for a task that kills its worker on every run. The bound is the one of `release`, with one shared counter, because it guards the same thing and a mix of both must not double it. It leaves room for honest recovery: a flapping network must lose the reply of four claims of the same task in a row to spend one attempt (twelve with the default of three attempts to dead-letter it), while the delays give other workers the chance to take the task. A worker restarted four times while holding the same task spends one attempt, which is right, as the task may be the cause; the start of each session waits for the old one to expire anyway. Not covered, as before: a claim that commits only after its client gave up and reconciled. That reconciliation finds nothing, and the claim's tasks stay `RUNNING` with nobody working on them until a later reconciliation hands them back or, usually, their lease expires, which spends an attempt. The worker sees nothing of it but the task coming back later with a higher `attempt`; the reason is in the task's error, its log and its history. The Java worker hands back only after a claim of its own process failed, never at startup, so a crash already costs an attempt there. |
 | 27 | Logs, complete, fail | A repeated call is recognised on every replica. `worker_lease_receipt` (V20) holds one row per lease that needs one. A log batch with a `seq` raises the row's number in the statement that inserts its lines, so both are stored or neither; a number that does not rise writes nothing, and the lines go back to the attempt's budget. A failed attempt stores the retry policy's answer in its own transaction, and a repeat of `fail` or `complete` gets it with `replayed: true` and what is left of the delay; a replay counts against the request rate. The lookup also runs when the write itself finds the lease gone, so two equal calls at the same time are both answered. A success carries up to 10 log lines and "attempt N succeeded" into its transaction. More lines, the lines of a fan-out source, which holds the run lock, and those of every other outcome are written first, under the number 2147483647, which no worker may use. A `release` and a reconciling claim leave no receipt, also when they count as a failed attempt. The leader deletes rows after the longer of 10 minutes and two leases, never that of a running attempt. | Workers had to drop a batch on any unclear failure, and lines carried by an outcome could be stored twice when the API died between them and the outcome. Not chosen: a batch id on `task_log` (a permanent column and index entry on the largest table), numbers in memory (a repeat can reach another replica), the last token on `task_instance` (a change of the hot statements of every worker). The table is logged because a number must not survive, or be lost, without its lines. The receipt adds one insert to a failed attempt and nothing to a success, which saves the separate commit of its lines and of the success line; that line now waits for the flush with its outcome (24). **Lock order:** a failed attempt locks the task `FOR UPDATE`, which conflicts with the key share lock of `task_log`'s foreign key, and writes the receipt last. The batch statement therefore takes that key share lock before it touches the receipt; otherwise a late batch and the failure could wait for each other. |
 | 28 | Complete | The answer to a success recorded now has `readied`: the tasks it made `READY`, by promotion or by a fan-out. | In B3 a chain step takes about 205 ms on both kinds because the worker that finished the parent sleeps its idle backoff with free slots. The number tells it when a claim is worth a request; it costs nothing, since the promotion already reports its rows. |
+| 29 | Go worker, logs | The Go worker numbers the log batches of a task when the session offers `log-seq` and repeats a batch with the same number and lines after a transport error, `429` or `5xx`, for at most 5 s and never past the task's give-up time; then it drops the batch and logs a warning. One call of a numbered batch takes at most 3 s, so that a hanging connection leaves time for a repeat. A `400 INVALID_REQUEST` to a numbered batch means an older replica: it is sent again without a number, unless an earlier call may have stored it, and nothing is numbered until the next registration. A batch without a number is sent once. Flushing moved from the task's supervisor to one goroutine per task. | Before 27 a batch was dropped on any error, so a short outage of a replica left holes in the task log. In the supervisor a repeat would have delayed the give-up check and the end of a finished handler, and a handler that logged 50 lines waited for the call. |
 
 B1 before and after, tasks/s (medians of 5 repetitions, one credential with default limits, floor 0.5x):
 

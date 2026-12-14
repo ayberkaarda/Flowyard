@@ -61,6 +61,11 @@ To run the binary yourself: `cd worker-go && go build -o flowyard-worker ./cmd/f
 [settings](#settings) and start it. It stops on `SIGTERM`: no new claims, in-flight tasks may finish within the
 grace period, the rest are handed back, the session ends. A second signal exits at once.
 
+A task's log lines are sent every second, every 50 lines and with the outcome, beside the running handler. A batch whose
+reply is lost or that the API cannot take right now is repeated with its number for up to 5 s, but not past the time at
+which the worker gives the task up; then the worker drops it and logs "dropped task log lines". Against an API without
+`log-seq` a batch is sent once.
+
 ## Credentials
 
 Workers authenticate with **worker credentials**, never with the operator token: `Authorization: Bearer
@@ -231,7 +236,7 @@ minute and credential.
 - **Scenarios:** the Gradle module `conformance` starts PostgreSQL, the API and workers as processes and checks each
   scenario's declared end state: a happy DAG, a crash mid-task, a pause past the lease, a duplicate completion, a
   cancellation, retries to the dead-letter queue, fan-out and join, an attempt timeout (also of a worker that only
-  heartbeats), a graceful shutdown and a lost claim reply. Run it with Docker and Go:
+  heartbeats), a graceful shutdown, a lost claim reply and lost replies of log batches and outcomes. Run it with Docker and Go:
 
   ```sh
   ./gradlew :conformance:test -Pconformance                       # Go-only and mixed fleets
