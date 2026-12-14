@@ -68,17 +68,18 @@ class WorkerApiPoolIT extends WorkerApiITBase {
             await("the lines wait for the row", () -> jdbc.queryForObject("SELECT count(*) FROM pg_stat_activity "
                     + "WHERE wait_event_type = 'Lock' AND datname = current_database() "
                     + "AND query LIKE '%INSERT INTO task_log%'", Integer.class) > 0);
-            // No connection may be free once the lines are written: one is held here, the one of the lines is closed when it
-            // comes back, and the pool may not open another. (Queueing for it is no use: the call can be faster.)
+            // No connection may be free once the lines are written: theirs is closed when it comes back, the only other one
+            // is held here, and the pool may not open a third. (Queueing for it is no use: the call can be faster.)
+            database.pool().getHikariPoolMXBean().softEvictConnections();
             held = database.pool().getConnection();
             database.pool().setMinimumIdle(0);
             database.pool().setMaximumPoolSize(1);
-            database.pool().getHikariPoolMXBean().softEvictConnections();
             holder.commit();
         }
         await("the transaction of the success gives up", () -> timeouts() > timeouts);
-        database.pool().setMaximumPoolSize(2);
+        // The task is handed back with this connection, at once: nothing has to be opened first.
         held.close();
+        database.pool().setMaximumPoolSize(2);
 
         assertThat(complete.get(10, TimeUnit.SECONDS).result()).isEqualTo("released");
         assertThat(jdbc.queryForList("SELECT state || ' attempt ' || attempt || ' releases ' || release_count "

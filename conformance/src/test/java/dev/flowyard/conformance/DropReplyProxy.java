@@ -12,29 +12,59 @@ import java.net.http.HttpResponse;
 import java.time.Duration;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Predicate;
 
 /**
- * A small HTTP proxy in front of the worker port (ADR 0012, C12): it forwards every call, and drops the response of
- * the first claims that returned tasks (the connection is closed without an answer), so the claim committed but its
- * reply never arrived.
+ * A small HTTP proxy in front of the worker port (ADR 0012, C12 and C15): it forwards every call, and drops the first
+ * responses of the calls it is told to (the connection is closed without an answer), so the call took effect but its
+ * reply never arrived. It also counts the answers that were marked as replays.
  */
-final class DropClaimProxy implements AutoCloseable {
+final class DropReplyProxy implements AutoCloseable {
 
     private static final HttpClient HTTP = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(5)).build();
     private final HttpServer server;
     private final int target;
-    private final AtomicInteger toDrop;
-    final AtomicInteger dropped = new AtomicInteger();
+    private final Map<String, Rule> rules = new ConcurrentHashMap<>();
+    private final Map<String, AtomicInteger> replays = new ConcurrentHashMap<>();
 
-    DropClaimProxy(int target, int drops) throws IOException {
+    /** Which answers of a call are dropped, how many are left to drop, and how many were. */
+    private record Rule(Predicate<String> answer, AtomicInteger left, AtomicInteger dropped) {
+
+        boolean drops(String text) {
+            if (!answer.test(text) || left.getAndDecrement() <= 0) {
+                return false;
+            }
+            dropped.incrementAndGet();
+            return true;
+        }
+    }
+
+    DropReplyProxy(int target) throws IOException {
         this.target = target;
-        this.toDrop = new AtomicInteger(drops);
         this.server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
         server.setExecutor(Executors.newVirtualThreadPerTaskExecutor());
         server.createContext("/", this::forward);
         server.start();
+    }
+
+    /** Drops the first {@code drops} replies of {@code call} (the last part of its path) whose body matches. */
+    DropReplyProxy dropping(String call, int drops, Predicate<String> answer) {
+        rules.put(call, new Rule(answer, new AtomicInteger(drops), new AtomicInteger()));
+        return this;
+    }
+
+    /** The replies of {@code call} dropped so far. */
+    int dropped(String call) {
+        return rules.get(call).dropped().get();
+    }
+
+    /** The answers to {@code call} marked as a replay so far. */
+    int replays(String call) {
+        AtomicInteger count = replays.get(call);
+        return count == null ? 0 : count.get();
     }
 
     String url() {
@@ -56,10 +86,14 @@ final class DropClaimProxy implements AutoCloseable {
             }
             HttpResponse<byte[]> response = HTTP.send(request.build(), HttpResponse.BodyHandlers.ofByteArray());
             String answer = new String(response.body(), java.nio.charset.StandardCharsets.UTF_8);
-            if (exchange.getRequestURI().getPath().endsWith("/claims") && answer.contains("\"taskId\"")
-                    && toDrop.getAndDecrement() > 0) {
-                dropped.incrementAndGet();
-                // The claim committed; its reply is lost.
+            String path = exchange.getRequestURI().getPath();
+            String call = path.substring(path.lastIndexOf('/') + 1);
+            if (answer.contains("\"replayed\":true")) {
+                replays.computeIfAbsent(call, c -> new AtomicInteger()).incrementAndGet();
+            }
+            Rule rule = rules.get(call);
+            if (rule != null && rule.drops(answer)) {
+                // The call took effect; its reply is lost.
                 return;
             }
             response.headers().firstValue("content-type").ifPresent(v -> exchange.getResponseHeaders().add(

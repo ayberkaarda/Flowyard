@@ -79,3 +79,29 @@ func TestProblemsAndSessionHeader(t *testing.T) {
 		t.Fatalf("session header %v: none on registration, the session afterwards", sessions)
 	}
 }
+
+func TestALogBatchCarriesItsNumberOnlyWhenItHasOne(t *testing.T) {
+	var bodies []string
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		bodies = append(bodies, string(body))
+		_, _ = io.WriteString(w, `{"result":"written","written":0,"replayed":true}`)
+	}))
+	defer api.Close()
+	base, _ := url.Parse(api.URL)
+	c, _ := New(base, token, "", "test")
+	task := &Task{TaskID: "t", LeaseToken: "l", Attempt: 2}
+	lines := []LogLine{{Level: "INFO", Message: "m"}}
+	for _, seq := range []int{0, 7} {
+		answer, err := c.Logs(context.Background(), task, seq, lines)
+		if err != nil || answer.Result != "written" || !answer.Replayed {
+			t.Fatalf("answer %+v, %v", answer, err)
+		}
+	}
+	if strings.Contains(bodies[0], "seq") {
+		t.Fatalf("an older API refuses the member: %s", bodies[0])
+	}
+	if !strings.Contains(bodies[1], `"seq":7`) {
+		t.Fatalf("no number: %s", bodies[1])
+	}
+}

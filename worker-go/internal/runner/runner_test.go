@@ -28,6 +28,22 @@ type fakeAPI struct {
 	releases    []string
 	logs        []string
 	ended       bool
+	session     *client.Session
+	onLogs      func(ctx context.Context, call logCall) error
+	logCalls    []logCall
+	onClaim     func(n int)
+	onComplete  func(t *client.Task) *client.Result
+	// logsResult is the result of every call of /logs ("" is written).
+	logsResult string
+	// storedAtRelease are the lines the API had when a task was handed back.
+	storedAtRelease []string
+}
+
+// logCall is one call of /logs as the API saw it.
+type logCall struct {
+	task  string
+	seq   int
+	lines string
 }
 
 type claimCall struct {
@@ -46,14 +62,23 @@ func (f *fakeAPI) Register(context.Context, client.Registration) (*client.Sessio
 	if f.registerErr != nil {
 		return nil, f.registerErr
 	}
+	if f.session != nil {
+		return f.session, nil
+	}
 	return session(), nil
 }
 func (f *fakeAPI) End(context.Context) error { f.mu.Lock(); f.ended = true; f.mu.Unlock(); return nil }
 func (f *fakeAPI) SetSession(string)         {}
 func (f *fakeAPI) Claim(_ context.Context, max int, reconcile bool, held []string) (*client.Claim, error) {
 	f.mu.Lock()
-	defer f.mu.Unlock()
 	f.claims = append(f.claims, claimCall{reconcile, append([]string(nil), held...)})
+	n := len(f.claims)
+	f.mu.Unlock()
+	if f.onClaim != nil {
+		f.onClaim(n)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	if len(f.claimErrs) > 0 {
 		err := f.claimErrs[0]
 		f.claimErrs = f.claimErrs[1:]
@@ -61,9 +86,9 @@ func (f *fakeAPI) Claim(_ context.Context, max int, reconcile bool, held []strin
 			return nil, err
 		}
 	}
-	n := min(max, len(f.tasks))
-	out := f.tasks[:n]
-	f.tasks = f.tasks[n:]
+	take := min(max, len(f.tasks))
+	out := f.tasks[:take]
+	f.tasks = f.tasks[take:]
 	return &client.Claim{Tasks: out, ClaimMillis: []int64{1}}, nil
 }
 func (f *fakeAPI) Heartbeat(_ context.Context, leases []client.Lease) (*client.Heartbeat, error) {
@@ -80,11 +105,25 @@ func (f *fakeAPI) Heartbeat(_ context.Context, leases []client.Lease) (*client.H
 func (f *fakeAPI) FanInOf(context.Context, *client.Task) (*client.FanIn, error) {
 	return &client.FanIn{Result: "ok", FanIn: json.RawMessage(`{}`)}, nil
 }
-func (f *fakeAPI) Logs(_ context.Context, _ *client.Task, lines []client.LogLine) (*client.Result, error) {
+func (f *fakeAPI) Logs(ctx context.Context, t *client.Task, seq int, lines []client.LogLine) (*client.Result, error) {
+	messages := make([]string, 0, len(lines))
+	for _, l := range lines {
+		messages = append(messages, l.Message)
+	}
+	call := logCall{t.TaskID, seq, strings.Join(messages, ",")}
+	f.mu.Lock()
+	f.logCalls = append(f.logCalls, call)
+	f.mu.Unlock()
+	if f.onLogs != nil {
+		if err := f.onLogs(ctx, call); err != nil {
+			return nil, err
+		}
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	for _, l := range lines {
-		f.logs = append(f.logs, l.Message)
+	f.logs = append(f.logs, messages...)
+	if f.logsResult != "" {
+		return &client.Result{Result: f.logsResult}, nil
 	}
 	return &client.Result{Result: "written"}, nil
 }
@@ -95,6 +134,9 @@ func (f *fakeAPI) Complete(_ context.Context, t *client.Task, output json.RawMes
 		f.logs = append(f.logs, l.Message)
 	}
 	f.completes = append(f.completes, t.TaskID+"="+string(output))
+	if f.onComplete != nil {
+		return f.onComplete(t), nil
+	}
 	return &client.Result{Result: "succeeded"}, nil
 }
 func (f *fakeAPI) Fail(_ context.Context, t *client.Task, kind, message string, _ []client.LogLine) (*client.Result, error) {
@@ -107,6 +149,7 @@ func (f *fakeAPI) Release(_ context.Context, t *client.Task, reason string) (*cl
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.releases = append(f.releases, t.TaskID+"/"+reason)
+	f.storedAtRelease = append([]string(nil), f.logs...)
 	return &client.Result{Result: "released"}, nil
 }
 
@@ -115,7 +158,9 @@ func (f *fakeAPI) snapshot() fakeAPI {
 	defer f.mu.Unlock()
 	return fakeAPI{completes: append([]string(nil), f.completes...), fails: append([]string(nil), f.fails...),
 		releases: append([]string(nil), f.releases...), logs: append([]string(nil), f.logs...),
-		claims: append([]claimCall(nil), f.claims...), ended: f.ended}
+		logCalls:        append([]logCall(nil), f.logCalls...),
+		storedAtRelease: append([]string(nil), f.storedAtRelease...),
+		claims:          append([]claimCall(nil), f.claims...), ended: f.ended}
 }
 
 func task(id, h, input string, leaseMs, timeoutMs int64) client.Task {

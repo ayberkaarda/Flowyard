@@ -61,6 +61,16 @@ To run the binary yourself: `cd worker-go && go build -o flowyard-worker ./cmd/f
 [settings](#settings) and start it. It stops on `SIGTERM`: no new claims, in-flight tasks may finish within the
 grace period, the rest are handed back, the session ends. A second signal exits at once.
 
+A task's log lines are sent every second, every 50 lines and with the outcome, beside the running handler. A batch whose
+reply is lost or that the API cannot take right now is repeated with its number for up to 5 s, but not past the time at
+which the worker gives the task up or the attempt's deadline; then the worker drops it and logs "dropped task log
+lines". When the handler has ended, its last lines hold up the outcome for at most 1 s. Up to 10,000 lines of a task wait
+to be sent, later ones are dropped. Against an API without `log-seq` a batch is sent once.
+
+A worker with free slots and nothing to claim polls with a growing delay (`pollMillis` to `maxPollMillis`). When one of
+its own successes made tasks claimable it claims at once, so the steps of a chain normally follow each other without
+that delay.
+
 ## Credentials
 
 Workers authenticate with **worker credentials**, never with the operator token: `Authorization: Bearer
@@ -231,7 +241,7 @@ minute and credential.
 - **Scenarios:** the Gradle module `conformance` starts PostgreSQL, the API and workers as processes and checks each
   scenario's declared end state: a happy DAG, a crash mid-task, a pause past the lease, a duplicate completion, a
   cancellation, retries to the dead-letter queue, fan-out and join, an attempt timeout (also of a worker that only
-  heartbeats), a graceful shutdown and a lost claim reply. Run it with Docker and Go:
+  heartbeats), a graceful shutdown, a lost claim reply and lost replies of log batches and outcomes. Run it with Docker and Go:
 
   ```sh
   ./gradlew :conformance:test -Pconformance                       # Go-only and mixed fleets
@@ -282,5 +292,5 @@ API (`flowyard.worker-api.*`, environment `FLOWYARD_WORKER_API_*`): `enabled` (f
 ## What is not there yet
 
 `http.call` in Go; routing tasks to worker pools (custom handlers in other languages); tenant- or handler-scoped
-credentials; long polling; remote chaos kills; a Workers view in the dashboard; tracing in the Go worker (it forwards
-the task's `traceparent` only). See [ADR 0012, Deferred](adr/0012-polyglot-worker.md#deferred-from-m8).
+credentials; claims that wait on the server until a task is ready; remote chaos kills; tracing in the Go worker (it
+forwards the task's `traceparent` only). See [ADR 0012, Deferred](adr/0012-polyglot-worker.md#deferred-from-m8).

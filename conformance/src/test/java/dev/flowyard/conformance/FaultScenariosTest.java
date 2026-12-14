@@ -164,7 +164,8 @@ class FaultScenariosTest {
     @ParameterizedTest
     @MethodSource("fleets")
     void c12LostClaimReply(Fleet.Kind kind) throws Exception {
-        try (DropClaimProxy proxy = new DropClaimProxy(stack.workerPort, 2);
+        try (DropReplyProxy proxy = new DropReplyProxy(stack.workerPort)
+                .dropping("claims", 2, answer -> answer.contains("\"taskId\""));
                 Fleet fleet = Fleet.start(kind, stack, Duration.ofSeconds(1), i -> proxy.url())) {
             UUID run = stack.startRun(Stack.MAPPER.readTree("{\"name\":\"c12\",\"tasks\":["
                     + "{\"key\":\"a\",\"handler\":\"echo\",\"input\":1},{\"key\":\"b\",\"handler\":\"echo\",\"input\":2},"
@@ -175,7 +176,7 @@ class FaultScenariosTest {
             }
             if (kind == Fleet.Kind.GO) {
                 // With only Go workers every claim goes through the proxy (a Java worker may take every task first).
-                assertThat(proxy.dropped.get()).as("the proxy dropped a claim reply").isPositive();
+                assertThat(proxy.dropped("claims")).as("the proxy dropped a claim reply").isPositive();
             }
         }
     }

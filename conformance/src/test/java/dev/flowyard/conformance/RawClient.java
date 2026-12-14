@@ -9,8 +9,8 @@ import java.time.Duration;
 import java.util.UUID;
 
 /**
- * A raw worker API client for faults a well-behaved worker never produces (ADR 0012): duplicate completions, a worker
- * that keeps heartbeating without reporting.
+ * A raw worker API client for faults a well-behaved worker never produces (ADR 0012): duplicate completions, repeated
+ * log batches and failures, a worker that keeps heartbeating without reporting.
  */
 final class RawClient {
 
@@ -69,6 +69,18 @@ final class RawClient {
         return post("/worker/v1/tasks/" + task.path("taskId").asText() + "/complete", "{\"leaseToken\":\""
                 + task.path("leaseToken").asText() + "\",\"attempt\":" + task.path("attempt").asInt()
                 + ",\"output\":" + output + "}");
+    }
+
+    Response logs(JsonNode task, int seq, String message) throws Exception {
+        return post("/worker/v1/tasks/" + task.path("taskId").asText() + "/logs", "{\"leaseToken\":\""
+                + task.path("leaseToken").asText() + "\",\"attempt\":" + task.path("attempt").asInt()
+                + ",\"seq\":" + seq + ",\"lines\":[{\"level\":\"INFO\",\"message\":\"" + message + "\"}]}");
+    }
+
+    Response fail(JsonNode task, String error) throws Exception {
+        return post("/worker/v1/tasks/" + task.path("taskId").asText() + "/fail", "{\"leaseToken\":\""
+                + task.path("leaseToken").asText() + "\",\"attempt\":" + task.path("attempt").asInt()
+                + ",\"kind\":\"handler_error\",\"error\":\"" + error + "\"}");
     }
 
     Response heartbeat(JsonNode task) throws Exception {

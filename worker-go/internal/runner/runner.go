@@ -12,8 +12,10 @@ import (
 	"fmt"
 	"log/slog"
 	"math/rand/v2"
+	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"flowyard/worker-go/internal/client"
@@ -29,7 +31,7 @@ type API interface {
 	Claim(ctx context.Context, max int, reconcile bool, held []string) (*client.Claim, error)
 	Heartbeat(ctx context.Context, leases []client.Lease) (*client.Heartbeat, error)
 	FanInOf(ctx context.Context, t *client.Task) (*client.FanIn, error)
-	Logs(ctx context.Context, t *client.Task, lines []client.LogLine) (*client.Result, error)
+	Logs(ctx context.Context, t *client.Task, seq int, lines []client.LogLine) (*client.Result, error)
 	Complete(ctx context.Context, t *client.Task, output json.RawMessage, lines []client.LogLine) (*client.Result, error)
 	Fail(ctx context.Context, t *client.Task, kind, message string, lines []client.LogLine) (*client.Result, error)
 	Release(ctx context.Context, t *client.Task, reason string) (*client.Result, error)
@@ -77,6 +79,11 @@ type Runner struct {
 	slots       chan struct{}
 	wg          sync.WaitGroup
 	healthy     bool
+	// logSeq: the API recognises repeated log batches by their number.
+	logSeq    atomic.Bool
+	logWindow time.Duration
+	// wake ends the idle wait of the claim loop: a success made tasks claimable.
+	wake chan struct{}
 }
 
 // running is one task in flight.
@@ -85,8 +92,13 @@ type running struct {
 	cancel   context.CancelCauseFunc
 	mu       sync.Mutex
 	giveUpAt time.Time
-	lines    []client.LogLine
-	flushing sync.Mutex
+	log      *taskLog
+}
+
+func (run *running) giveUp() time.Time {
+	run.mu.Lock()
+	defer run.mu.Unlock()
+	return run.giveUpAt
 }
 
 // Reasons a task's context is cancelled.
@@ -101,7 +113,15 @@ var (
 func New(api API, handlers handler.Registry, settings Settings, metrics telemetry.Worker, log *slog.Logger) *Runner {
 	return &Runner{api: api, handlers: handlers, settings: settings, metrics: metrics, log: log, clock: realClock{},
 		held: map[string]*running{}, slots: make(chan struct{}, settings.Concurrency),
-		incarnation: newUUID()}
+		incarnation: newUUID(), logWindow: logWindow,
+		wake: make(chan struct{}, 1)}
+}
+
+// current is the session of the last registration.
+func (r *Runner) current() *client.Session {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.session
 }
 
 // Healthy reports whether the runner has a session.
@@ -165,6 +185,7 @@ func (r *Runner) register(ctx context.Context, stop <-chan struct{}) (int, bool)
 			// The first claim of every new session hands back what a dead incarnation of this id still holds.
 			r.reconcile = true
 			r.mu.Unlock()
+			r.logSeq.Store(slices.Contains(s.Features, "log-seq"))
 			r.api.SetSession(s.SessionID)
 			r.metrics.R.SetWorkerID(s.WorkerID)
 			r.log.Info("registered", "worker_id", s.WorkerID, "lease_ms", s.LeaseMillis,
@@ -227,6 +248,13 @@ func (r *Runner) claimLoop(ctx context.Context, stop <-chan struct{}, halt <-cha
 			}
 			break
 		}
+		// The tasks behind the signals so far are committed, so this claim can find them, and one is enough for all of
+		// them; a later signal is for the next claim. It may still miss them: the server can be asking only one lane
+		// for a moment, or have given up on its claim locks. Then the next poll finds them.
+		select {
+		case <-r.wake:
+		default:
+		}
 		r.mu.Lock()
 		reconcile := r.reconcile
 		held := r.heldIDs()
@@ -241,7 +269,9 @@ func (r *Runner) claimLoop(ctx context.Context, stop <-chan struct{}, halt <-cha
 			if code, stopNow := r.claimFailed(ctx, err, stop); stopNow {
 				return code
 			}
-			idle = r.wait(idle, maxPoll, stop)
+			// Not woken: the API may be overloaded, and the next claim reconciles, which counts against the rate.
+			r.wait(idle, stop, nil)
+			idle = min(idle*2, maxPoll)
 			continue
 		}
 		r.mu.Lock()
@@ -262,8 +292,8 @@ func (r *Runner) claimLoop(ctx context.Context, stop <-chan struct{}, halt <-cha
 		for i := range tasks {
 			r.start(ctx, tasks[i], sent, received)
 		}
-		if len(tasks) == 0 {
-			idle = r.wait(idle, maxPoll, stop)
+		if len(tasks) == 0 && !r.wait(idle, stop, r.wake) {
+			idle = min(idle*2, maxPoll)
 		} else {
 			idle = poll
 		}
@@ -293,12 +323,15 @@ func (r *Runner) claimFailed(ctx context.Context, err error, stop <-chan struct{
 	return 0, false
 }
 
-func (r *Runner) wait(idle, maxPoll time.Duration, stop <-chan struct{}) time.Duration {
+// wait sleeps for idle, or until stop or wake; it reports whether it was woken.
+func (r *Runner) wait(idle time.Duration, stop, wake <-chan struct{}) bool {
 	select {
 	case <-stop:
 	case <-time.After(idle):
+	case <-wake:
+		return true
 	}
-	return min(idle*2, maxPoll)
+	return false
 }
 
 func (r *Runner) releaseSlots(n int) {
@@ -334,7 +367,6 @@ func (r *Runner) start(parent context.Context, task client.Task, sent, received 
 			r.mu.Lock()
 			delete(r.held, task.TaskID)
 			r.mu.Unlock()
-			lastFlush.Delete(task.TaskID)
 			<-r.slots
 		}()
 		outcome := r.execute(ctx, run, deadline)
@@ -352,6 +384,8 @@ func (r *Runner) execute(ctx context.Context, run *running, deadline time.Time) 
 		r.release(task, "stale_claim")
 		return "released"
 	}
+	run.log = r.newTaskLog(ctx, run, deadline)
+	defer run.log.drop()
 	h, ok := r.handlers[task.Handler]
 	if !ok {
 		return r.fail(run, "handler_error", fmt.Sprintf("no handler '%s' is registered on worker %s",
@@ -376,7 +410,7 @@ func (r *Runner) execute(ctx context.Context, run *running, deadline time.Time) 
 	}
 	hc := &handler.Context{TaskID: task.TaskID, RunID: task.RunID, TaskKey: task.TaskKey, Attempt: task.Attempt,
 		IdempotencyKey: idem, Input: task.Input, Params: task.Params, FanIn: fanIn,
-		Log: func(level, message string) { r.logLine(run, level, message) }}
+		Log: run.log.add}
 	type result struct {
 		output json.RawMessage
 		err    error
@@ -428,14 +462,10 @@ func (r *Runner) execute(ctx context.Context, run *running, deadline time.Time) 
 			}
 			return outcome
 		case <-tick.C:
-			run.mu.Lock()
-			giveUp := !r.clock.Now().Before(run.giveUpAt)
-			run.mu.Unlock()
-			if giveUp {
+			if !r.clock.Now().Before(run.giveUp()) {
 				r.log.Warn("lease not renewed in time; giving it up before it expires", "task_id", task.TaskID)
 				run.cancel(errGiveUp)
 			}
-			r.maybeFlush(run, false)
 		}
 	}
 }
@@ -453,6 +483,7 @@ func timeoutMessage(task *client.Task) string {
 func (r *Runner) stopped(run *running, cause error) string {
 	switch {
 	case errors.Is(cause, errShutdown):
+		run.log.flush()
 		r.release(&run.task, "shutdown")
 		return "released"
 	case errors.Is(cause, errCancelled):
@@ -473,9 +504,9 @@ func (r *Runner) lost(result string) string {
 
 // complete records a success, or a failure for an output the API cannot store.
 func (r *Runner) complete(run *running, output json.RawMessage) string {
-	if len(output) > 0 && r.session.MaxOutputBytes > 0 && len(output) > r.session.MaxOutputBytes-64*1024 {
+	if max := r.current().MaxOutputBytes; len(output) > 0 && max > 0 && len(output) > max-64*1024 {
 		return r.fail(run, "handler_error", fmt.Sprintf("output could not be stored: it is larger than %d bytes",
-			r.session.MaxOutputBytes-64*1024))
+			max-64*1024))
 	}
 	if containsNul(output) {
 		return r.fail(run, "handler_error", "output could not be stored: it contains a NUL character (U+0000), "+
@@ -484,7 +515,7 @@ func (r *Runner) complete(run *running, output json.RawMessage) string {
 	if len(output) == 0 || string(output) == "null" {
 		output = nil
 	}
-	lines := r.takeLines(run)
+	lines := run.log.finish()
 	answer, err := r.withRetry(run, func(c context.Context) (any, error) {
 		return r.api.Complete(c, &run.task, output, lines)
 	})
@@ -498,6 +529,13 @@ func (r *Runner) complete(run *running, output json.RawMessage) string {
 	case "succeeded":
 		if !res.Replayed {
 			r.metrics.Completion(res.RecordMillis)
+		}
+		if res.Readied > 0 {
+			// The tasks are this worker's to claim, if it has a free slot, without waiting for the next poll.
+			select {
+			case r.wake <- struct{}{}:
+			default:
+			}
 		}
 		return "succeeded"
 	case "retry_scheduled", "dead":
@@ -542,7 +580,7 @@ func containsNul(output json.RawMessage) bool {
 }
 
 func (r *Runner) fail(run *running, kind, message string) string {
-	lines := r.takeLines(run)
+	lines := run.log.finish()
 	answer, err := r.withRetry(run, func(c context.Context) (any, error) {
 		return r.api.Fail(c, &run.task, kind, message, lines)
 	})
@@ -586,11 +624,8 @@ func (r *Runner) withRetry(run *running, call func(context.Context) (any, error)
 		if p, ok := client.AsProblem(err); ok && !p.Retryable() && p.Status != 401 {
 			return nil, err
 		}
-		run.mu.Lock()
-		giveUp := run.giveUpAt
-		run.mu.Unlock()
 		wait := backoff + time.Duration(rand.Int64N(int64(backoff)/2+1))
-		if r.clock.Now().Add(wait).After(giveUp) {
+		if r.clock.Now().Add(wait).After(run.giveUp()) {
 			return nil, err
 		}
 		time.Sleep(wait)
@@ -598,84 +633,9 @@ func (r *Runner) withRetry(run *running, call func(context.Context) (any, error)
 	}
 }
 
-// logLine buffers a handler's log line; lines are flushed every second, every 50 lines and with the outcome.
-func (r *Runner) logLine(run *running, level, message string) {
-	run.mu.Lock()
-	run.lines = append(run.lines, client.LogLine{Level: level, Message: message})
-	full := len(run.lines) >= 50
-	run.mu.Unlock()
-	if full {
-		r.maybeFlush(run, true)
-	}
-}
-
-var lastFlush sync.Map
-
-func (r *Runner) maybeFlush(run *running, force bool) {
-	key := run.task.TaskID
-	now := r.clock.Now()
-	if !force {
-		if last, ok := lastFlush.Load(key); ok && now.Sub(last.(time.Time)) < time.Second {
-			return
-		}
-	}
-	if !run.flushing.TryLock() {
-		return
-	}
-	defer run.flushing.Unlock()
-	lastFlush.Store(key, now)
-	limit := r.session.MaxLogLinesPerCall
-	for {
-		run.mu.Lock()
-		if len(run.lines) == 0 {
-			run.mu.Unlock()
-			return
-		}
-		n := min(len(run.lines), limit)
-		batch := append([]client.LogLine(nil), run.lines[:n]...)
-		run.lines = run.lines[n:]
-		run.mu.Unlock()
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		// At most once: a failed batch is dropped, like the Java worker's dropped lines.
-		_, err := r.api.Logs(ctx, &run.task, trimLines(batch, r.session.MaxLogMessageChars))
-		cancel()
-		if err != nil {
-			r.log.Debug("dropped task log lines", "task_id", run.task.TaskID, "error", err.Error())
-		}
-	}
-}
-
-// takeLines returns the lines left for the outcome call (at most one call's worth; older ones are flushed first).
-func (r *Runner) takeLines(run *running) []client.LogLine {
-	limit := r.session.MaxLogLinesPerCall
-	run.mu.Lock()
-	tooMany := len(run.lines) > limit
-	run.mu.Unlock()
-	if tooMany {
-		r.maybeFlush(run, true)
-	}
-	run.flushing.Lock()
-	defer run.flushing.Unlock()
-	run.mu.Lock()
-	defer run.mu.Unlock()
-	lines := run.lines
-	run.lines = nil
-	lastFlush.Delete(run.task.TaskID)
-	return trimLines(lines, r.session.MaxLogMessageChars)
-}
-
-func trimLines(lines []client.LogLine, max int) []client.LogLine {
-	for i := range lines {
-		if max > 0 && len([]rune(lines[i].Message)) > max {
-			lines[i].Message = string([]rune(lines[i].Message)[:max])
-		}
-	}
-	return lines
-}
-
 // heartbeats renews every held lease each heartbeat interval; an empty call keeps the session alive.
 func (r *Runner) heartbeats(ctx context.Context, halt chan<- int) {
-	interval := time.Duration(r.session.HeartbeatMillis) * time.Millisecond
+	interval := time.Duration(r.current().HeartbeatMillis) * time.Millisecond
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	for {

@@ -128,6 +128,8 @@ type Result struct {
 	MaxAttempts   int    `json:"maxAttempts"`
 	RecordMillis  int64  `json:"recordMillis"`
 	Written       int    `json:"written"`
+	// Readied is the number of tasks a success recorded now made claimable; 0 on a replay and from an older API.
+	Readied int `json:"readied"`
 }
 
 // FanIn is the answer to a fan-in read; FanIn keeps the order of its members.
@@ -231,11 +233,15 @@ func (c *Client) FanInOf(ctx context.Context, t *Task) (*FanIn, error) {
 		&out, true, tp(t))
 }
 
-// Logs appends task log lines.
-func (c *Client) Logs(ctx context.Context, t *Task, lines []LogLine) (*Result, error) {
+// Logs appends task log lines. With the feature log-seq, seq numbers the batch (1 and up, rising within a lease), and a
+// repeat with the same number and lines is written once; 0 sends no number, and then every call writes.
+func (c *Client) Logs(ctx context.Context, t *Task, seq int, lines []LogLine) (*Result, error) {
+	body := map[string]any{"leaseToken": t.LeaseToken, "attempt": t.Attempt, "lines": lines}
+	if seq > 0 {
+		body["seq"] = seq
+	}
 	var out Result
-	return &out, c.call(ctx, "/worker/v1/tasks/"+t.TaskID+"/logs", map[string]any{
-		"leaseToken": t.LeaseToken, "attempt": t.Attempt, "lines": lines}, &out, true, tp(t))
+	return &out, c.call(ctx, "/worker/v1/tasks/"+t.TaskID+"/logs", body, &out, true, tp(t))
 }
 
 // Complete records a success; output nil stores no output.
