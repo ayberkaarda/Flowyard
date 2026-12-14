@@ -361,6 +361,11 @@
   font-weight: 600;
 }
 
+/* The last gap and the first row without one: the line of the gap parts the two lists. */
+.wk-hl + .wk-hl {
+  margin-top: -12px;
+}
+
 .wk-hl .off > svg {
   color: var(--fy-ink-3);
 }

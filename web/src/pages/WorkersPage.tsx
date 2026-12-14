@@ -9,7 +9,7 @@ import { clock } from '../domain/format';
 import { HandlersCard } from '../features/workers/HandlersCard';
 import { SlotsStage } from '../features/workers/SlotsStage';
 import { ago, number } from '../features/workers/stage';
-import { announcement, filterRows, workersScreen, type WorkerFilter, type WorkersView } from '../features/workers/view';
+import { announcement, filterRows, isOld, workersScreen, type WorkerFilter, type WorkersView } from '../features/workers/view';
 import { WorkerList } from '../features/workers/WorkerList';
 import { useNow } from '../hooks/useNow';
 import '../features/scheduling/scheduling.css';
@@ -32,14 +32,15 @@ function Figure({ value, of, label, tone }: { value: string; of?: string; label:
 
 /** The header's numbers. After a failed read they are the last ones known, and lose their colour. */
 function Figures({ view, receivedAt, elapsed, stale }: { view: WorkersView; receivedAt: number; elapsed: number; stale: boolean }) {
-  const { live, lost } = view.counts.byState;
+  const { live } = view.counts.byState;
+  const lost = view.counts.lostWorkers;
   const { covered, items } = view.handlers;
   return (
     <div className="stats wk-stats">
       <div className="stat" data-testid="stat-live">
         <Figure
           value={number(live)}
-          label={`live ${live === 1 ? 'worker' : 'workers'}${stale ? ' at the last read' : ''}`}
+          label={`${view.truncated ? 'listed ' : ''}live ${live === 1 ? 'worker' : 'workers'}${stale ? ' at the last read' : ''}`}
           tone={stale ? undefined : live > 0 ? 'stat__accent' : 'wk-none'}
         />
       </div>
@@ -53,7 +54,7 @@ function Figures({ view, receivedAt, elapsed, stale }: { view: WorkersView; rece
           <Figure
             value={number(covered)}
             of={number(items.length)}
-            label="handlers on every worker"
+            label={`handlers on every ${view.truncated ? 'listed ' : ''}worker`}
             tone={!stale && covered < items.length ? 'stat__accent--warn' : undefined}
           />
         </a>
@@ -123,7 +124,7 @@ function NoWorkers() {
     <section className="card empty" aria-label="No workers">
       <h2 className="disp empty__title">No workers yet.</h2>
       <p style={{ maxWidth: 720 }}>
-        Nothing can run your tasks. Runs still start, and their tasks wait as Ready until a worker claims them. A worker shows up here within seconds of
+        No worker is registered. Runs still start, and their tasks wait as Ready until a worker claims them. A worker shows up here within seconds of
         starting.
       </p>
       <code className="mono">docker compose up -d worker</code>
@@ -136,26 +137,22 @@ function NoWorkers() {
 
 /** Says what changed between two reads, and nothing on an ordinary one. */
 function Announcer({ view }: { view: WorkersView }) {
-  const [said, setSaid] = useState<{ view: WorkersView; text: string }>({ view, text: '' });
-  if (said.view !== view) setSaid({ view, text: announcement(said.view, view) ?? said.text });
+  const [said, setSaid] = useState({ view, text: '', times: 0 });
+  if (said.view !== view) {
+    const text = announcement(said.view, view);
+    setSaid(text === null ? { ...said, view } : { view, text, times: said.times + 1 });
+  }
   return (
     <p className="sr-only" role="status" data-testid="workers-announcer">
-      {said.text}
+      {/* A new element each time: the same sentence twice in a row is news twice. */}
+      <span key={said.times}>{said.text}</span>
     </p>
   );
 }
 
-/** The list, the handlers beside it, and what the two filter together. */
-function Workers({ view, elapsed }: { view: WorkersView; elapsed: number }) {
+/** The text of the search field lives in the address. */
+function useWorkerSearch() {
   const [params, setParams] = useSearchParams();
-  const search = params.get('worker') ?? '';
-  const [searched, setSearched] = useState(search !== '');
-  const [filter, setFilter] = useState<WorkerFilter>('all');
-  const [without, setWithout] = useState<string | null>(null);
-  const [page, setPage] = useState(0);
-
-  const rows = useMemo(() => filterRows(view.rows, { filter, search, without }), [view.rows, filter, search, without]);
-
   const setSearch = useCallback(
     (next: string) => {
       setParams(
@@ -167,9 +164,30 @@ function Workers({ view, elapsed }: { view: WorkersView; elapsed: number }) {
         },
         { replace: true },
       );
-      setPage(0);
     },
     [setParams],
+  );
+  return { search: params.get('worker') ?? '', setSearch };
+}
+
+/** The list, the handlers beside it, and what the two filter together. */
+function Workers({ view, elapsed }: { view: WorkersView; elapsed: number }) {
+  const { search, setSearch } = useWorkerSearch();
+  const [searched, setSearched] = useState(search !== '');
+  const [filter, setFilter] = useState<WorkerFilter>('all');
+  const [without, setWithout] = useState<string | null>(null);
+  const [page, setPage] = useState(0);
+
+  const rows = useMemo(() => filterRows(view.rows, { filter, search, without }), [view.rows, filter, search, without]);
+
+  const showWithout = useCallback(
+    (name: string) => {
+      setFilter('all');
+      setSearch('');
+      setWithout(name);
+      setPage(0);
+    },
+    [setSearch],
   );
 
   return (
@@ -190,6 +208,7 @@ function Workers({ view, elapsed }: { view: WorkersView; elapsed: number }) {
         onSearch={(next) => {
           setSearched(true);
           setSearch(next);
+          setPage(0);
         }}
         onClearWithout={() => {
           setWithout(null);
@@ -199,26 +218,22 @@ function Workers({ view, elapsed }: { view: WorkersView; elapsed: number }) {
           setFilter('all');
           setWithout(null);
           setSearch('');
+          setPage(0);
         }}
         onPage={setPage}
       />
       {view.handlers.items.length > 0 && (
-        <HandlersCard
-          handlers={view.handlers}
-          onShow={(name) => {
-            setFilter('all');
-            setSearch('');
-            setWithout(name);
-          }}
-        />
+        <HandlersCard handlers={view.handlers} truncated={view.truncated} onShow={showWithout} />
       )}
     </div>
   );
 }
 
-function Screen({ snapshot, view, stale, error }: { snapshot: WorkersSnapshot; view: WorkersView; stale: boolean; error: unknown }) {
+/** `error`: why the latest read failed, null when it did not. */
+function Screen({ snapshot, view, error }: { snapshot: WorkersSnapshot; view: WorkersView; error: Error | null }) {
   const now = useNow(1000);
   const elapsed = Math.max(0, now - snapshot.receivedAt);
+  const stale = isOld(error !== null, elapsed);
   return (
     <>
       <PageHead>
@@ -229,7 +244,7 @@ function Screen({ snapshot, view, stale, error }: { snapshot: WorkersSnapshot; v
         <div className="banner banner--error" role="alert" data-testid="workers-stale">
           <Icon name="warning" size={16} strokeWidth={1.8} />
           <span>
-            {describeError(error)} Showing the workers as of {clock(snapshot.receivedAt)}; the page keeps trying.
+            {error ? describeError(error) : 'No newer answer has come in.'} Showing the workers as of {clock(snapshot.receivedAt)}; the page keeps trying.
           </span>
         </div>
       )}
@@ -267,7 +282,7 @@ export function WorkersPage() {
   const screen = useMemo(() => workersScreen({ data, failed }), [data, failed]);
 
   if (screen.kind === 'list' || screen.kind === 'empty') {
-    return data ? <Screen snapshot={data} view={screen.view} stale={screen.stale} error={error} /> : null;
+    return data ? <Screen snapshot={data} view={screen.view} error={workers.error} /> : null;
   }
   return (
     <>

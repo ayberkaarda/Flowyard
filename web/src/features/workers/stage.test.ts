@@ -32,14 +32,19 @@ describe('the stage with free slots', () => {
     expect(three.sentence).toContain('The 24 slots of the 3 lost workers count again once they report back.');
   });
 
-  it('warns of a single worker, and counts tasks on unregistered ones', () => {
+  it('warns of a single worker, unless an unregistered one runs tasks too', () => {
+    const warning = 'With a single worker, nothing runs while it restarts.';
+    expect(stage([w('a', 'live', 8, 3)]).sentence).toContain(warning);
     const s = stage([w('a', 'live', 8, 3), w('old', 'unregistered', null, 2)]);
-    expect(s.sentence).toContain('With a single worker, nothing runs while it restarts.');
+    expect(s.sentence).not.toContain(warning);
     expect(pills(s)).toEqual(['Busy 3', 'Free 5', 'Tasks on unregistered workers 2']);
+    expect(stage([w('a', 'live', 8, 3)], { truncated: true }).sentence).not.toContain(warning);
   });
 
-  it('gives a lower bound when the list was cut', () => {
-    expect(stage([w('a', 'live', 8, 3)], { truncated: true }).headline).toBe('Room for at least 5 more tasks.');
+  it('speaks of the listed slots when the list was cut', () => {
+    const s = stage([w('a', 'live', 8, 3)], { truncated: true });
+    expect(s.headline).toBe('Room for at least 5 more tasks.');
+    expect(s.bar?.label).toBe('3 of 8 listed slots busy, 5 free');
   });
 });
 
@@ -65,22 +70,35 @@ describe('the stage without free slots', () => {
 });
 
 describe('the stage with nobody live', () => {
-  it('turns red when every worker went silent', () => {
+  const caveat = 'An older worker that does not report itself shows up only while it runs a task.';
+
+  it('turns red when every registered worker went silent', () => {
     const s = stage([w('a', 'lost', 8, 2)]);
-    expect(s).toMatchObject({ headline: 'Nothing can run your tasks.', red: true });
-    expect(s.sentence).toBe(
-      'The only worker went silent. Ready tasks wait, and held ones are requeued when their leases end. They run once a worker is live.',
-    );
+    expect(s).toMatchObject({ headline: 'No registered worker is live.', red: true });
+    expect(s.sentence).toBe(`The only one went silent. Ready tasks wait until a worker is live, and held ones until their leases end. ${caveat}`);
     expect(parts(s)).toEqual(['gone 8']);
     expect(pills(s)).toEqual(['Gone with lost workers 8']);
-    expect(stage([w('a', 'lost', 8, 0), w('b', 'lost', 8, 0)]).sentence).toMatch(/^Both workers went silent\./);
-    expect(stage(['a', 'b', 'c'].map((id) => w(id, 'lost', 8, 0))).sentence).toMatch(/^All 3 workers went silent\./);
+    expect(stage([w('a', 'lost', 8, 0), w('b', 'lost', 8, 0)]).sentence).toMatch(/^Both went silent\./);
+    expect(stage(['a', 'b', 'c'].map((id) => w(id, 'lost', 8, 0))).sentence).toMatch(/^All 3 went silent\./);
+  });
+
+  it('takes the processes of one id as one worker, and names the ones that stopped', () => {
+    const s = stage([w('a', 'lost', 8, 2, { startedAt: '2026-12-14T09:00:00Z' }), w('a', 'lost', 8, 2, { startedAt: '2026-12-14T09:10:00Z' })]);
+    expect(s.sentence).toMatch(/^The only one went silent\./);
+    expect(parts(s)).toEqual(['gone 8']);
+    expect(stage([w('a', 'lost', 8, 2), w('b', 'ended', 8, 0), w('c', 'ended', 8, 0)]).sentence).toMatch(/^1 worker went silent and 2 stopped\./);
   });
 
   it('says when the last worker stopped', () => {
     const s = stage([w('a', 'ended', 8, 0, { endedAt: '2026-12-14T09:50:00Z' }), w('b', 'ended', 8, 0, { endedAt: '2026-12-14T09:55:57Z' })]);
-    expect(s).toMatchObject({ headline: 'Nothing can run your tasks.', red: true, bar: null, pills: [] });
-    expect(s.sentence).toBe('The last worker stopped 4 min 06 s ago. Ready tasks wait until a worker is live.');
+    expect(s).toMatchObject({ headline: 'No registered worker is live.', red: true, bar: null, pills: [] });
+    expect(s.sentence).toBe(`The last one stopped 4 min 06 s ago. Ready tasks wait until a worker is live. ${caveat}`);
+  });
+
+  it('does not vouch for unregistered workers when the running tasks were not counted', () => {
+    expect(stage([w('a', 'lost', 8, null)]).sentence).toContain(
+      'Running tasks were not counted, so a worker that does not report itself would be missing here.',
+    );
   });
 
   it('does not know the room when only unregistered workers run tasks', () => {
@@ -99,7 +117,7 @@ describe('the stage after a failed read', () => {
       sentence: 'Workers may have come or gone since. The ages in the list keep counting.',
     });
     expect(old([w('a', 'live', 8, 8)]).headline).toBe('48 s ago every slot was busy.');
-    expect(old([w('a', 'lost', 8, 8)])).toMatchObject({ headline: '48 s ago nothing could run your tasks.', red: false });
+    expect(old([w('a', 'lost', 8, 8)])).toMatchObject({ headline: '48 s ago no registered worker was live.', red: false });
     expect(old([w('a', 'live', 8, null)]).headline).toBe('48 s ago 1 worker was live, load unknown.');
     expect(old([w('a', 'unregistered', null, 1)]).headline).toBe('48 s ago only unregistered workers were running tasks.');
   });

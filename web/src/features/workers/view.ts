@@ -1,4 +1,4 @@
-import type { WorkerEntry, WorkersSnapshot, WorkerState } from '../../api/workers';
+import { WORKERS_POLL_MS, type WorkerEntry, type WorkersSnapshot, type WorkerState } from '../../api/workers';
 
 /**
  * What the Workers view shows, as plain data. Everything here belongs to one read; times are given as they
@@ -14,11 +14,12 @@ export interface WorkerRow extends WorkerEntry {
   endedAgoMillis: number | null;
   /** Live processes with this id. Above 1 they share `runningTasks`, which counts by id. */
   processes: number;
-  /** Not live itself while a live process has its id: the tasks may be that one's. */
-  sharesTasks: boolean;
+  /** Gone itself, and its id is counted with another process: a live one, or one that started later. */
+  countedWith: 'live' | 'newer' | null;
   /** Live and every slot is taken. */
   full: boolean;
-  /** Handlers another live worker has and this live one does not. */
+  /** How many handlers another live worker has and this live one does not, and the names of the first few. */
+  lackCount: number;
   lacks: string[];
   /** Names the API left out of `handlers`. */
   handlersCut: number;
@@ -27,15 +28,15 @@ export interface WorkerRow extends WorkerEntry {
 /** The reader asks which worker is missing, so lost comes first. Live rows with a warning go before the others. */
 export const STATE_ORDER: readonly WorkerState[] = ['lost', 'unregistered', 'live', 'ended'];
 
+const collator = new Intl.Collator(undefined, { numeric: true });
+
 /** go-2 before go-10. */
-export function compareNames(a: string, b: string): number {
-  return a.localeCompare(b, undefined, { numeric: true });
-}
+export const compareNames = (a: string, b: string): number => collator.compare(a, b);
 
 function warningRank(row: WorkerRow): number {
   if (row.state !== 'live') return 0;
   if (row.duplicateId) return 0;
-  return row.lacks.length > 0 ? 1 : 2;
+  return row.lackCount > 0 ? 1 : 2;
 }
 
 const lastIfNull = (n: number | null) => n ?? Number.MAX_SAFE_INTEGER;
@@ -72,13 +73,32 @@ function liveIds(workers: readonly WorkerEntry[]): Map<string, LiveId> {
   return ids;
 }
 
+/**
+ * The process of each id without a live one that started last. A worker that crashes again and again under one id
+ * leaves a row per process, but it is one worker with the slots of one.
+ */
+function lastGone(workers: readonly WorkerEntry[], live: ReadonlyMap<string, LiveId>, state: 'lost' | 'ended' | null): Map<string, WorkerEntry> {
+  const last = new Map<string, WorkerEntry>();
+  for (const w of workers) {
+    if (w.state !== 'lost' && w.state !== 'ended') continue;
+    if ((state !== null && w.state !== state) || live.has(w.workerId)) continue;
+    const other = last.get(w.workerId);
+    if (!other || (Date.parse(w.startedAt ?? '') || 0) > (Date.parse(other.startedAt ?? '') || 0)) last.set(w.workerId, w);
+  }
+  return last;
+}
+
 export interface WorkerCounts {
   total: number;
+  /** Rows, one per process. */
   byState: Record<WorkerState, number>;
+  /** Worker ids with a lost process and no live one, and those whose processes all ended. */
+  lostWorkers: number;
+  endedWorkers: number;
   /** Slots of live workers, and those taken. Never more taken than there are, although a count can run ahead. */
   slots: number;
   busySlots: number;
-  /** Some live worker's running tasks were not counted. */
+  /** Running tasks were not counted. Unregistered workers, which only their tasks reveal, are then missing too. */
   loadUnknown: boolean;
   /** Slots that went with the lost workers. */
   lostSlots: number;
@@ -90,25 +110,28 @@ export function countWorkers(workers: readonly WorkerEntry[]): WorkerCounts {
   const counts: WorkerCounts = {
     total: workers.length,
     byState: { live: 0, lost: 0, ended: 0, unregistered: 0 },
+    lostWorkers: 0,
+    endedWorkers: 0,
     slots: 0,
     busySlots: 0,
-    loadUnknown: false,
+    loadUnknown: workers.some((w) => w.runningTasks === null),
     lostSlots: 0,
     unregisteredTasks: 0,
     full: 0,
   };
   for (const w of workers) {
     counts.byState[w.state] += 1;
-    if (w.state === 'lost') counts.lostSlots += w.concurrency ?? 0;
     if (w.state === 'unregistered') counts.unregisteredTasks += w.runningTasks ?? 0;
   }
+  const live = liveIds(workers);
+  const lost = lastGone(workers, live, 'lost');
+  counts.lostWorkers = lost.size;
+  counts.endedWorkers = [...lastGone(workers, live, 'ended').keys()].filter((id) => !lost.has(id)).length;
+  for (const w of lost.values()) counts.lostSlots += w.concurrency ?? 0;
   // Running tasks carry a worker id, not a process: two rows with one id show the same number.
-  for (const id of liveIds(workers).values()) {
+  for (const id of live.values()) {
     counts.slots += id.slots;
-    if (id.running === null) {
-      counts.loadUnknown = true;
-      continue;
-    }
+    if (id.running === null) continue;
     counts.busySlots += Math.min(id.slots, id.running);
     if (isFull(id)) counts.full += id.processes;
   }
@@ -129,12 +152,12 @@ export type CoverageStatus = 'none' | 'some' | 'unsure' | 'all' | 'idle';
 export interface HandlerCoverage {
   name: string;
   status: CoverageStatus;
-  /** Live processes that name it. */
+  /** Live processes that name it, that do not have it, and whose cut list does not name it. */
   have: number;
-  /** The ids of live processes that do not have it, one per process. */
-  missingOn: string[];
-  /** Live processes whose cut list does not name it. */
+  missing: number;
   unsure: number;
+  /** The ids of those that do not have it, while they are few enough to be named. */
+  missingOn: string[];
 }
 
 export interface Handlers {
@@ -150,6 +173,11 @@ export interface Handlers {
   cut: number;
 }
 
+/** Up to this many workers without a handler are named. */
+export const MAX_NAMED = 2;
+/** Up to this many missing handlers of one worker are named. */
+const MAX_LACKS = 10;
+
 const COVERAGE_ORDER: readonly CoverageStatus[] = ['none', 'some', 'unsure', 'all', 'idle'];
 
 export const handlersCutOf = (w: WorkerEntry): number => Math.max(0, w.handlerCount - w.handlers.length);
@@ -159,31 +187,62 @@ export function lacksHandler(w: WorkerEntry, name: string): boolean {
   return w.state === 'live' && handlersCutOf(w) === 0 && !w.handlers.includes(name);
 }
 
+function coverageStatus(live: number, have: number, missing: number): CoverageStatus {
+  if (live === 0) return 'idle';
+  if (missing > 0) return have === 0 ? 'none' : 'some';
+  return have < live ? 'unsure' : 'all';
+}
+
+/**
+ * Counts who has what in one pass over the lists. Never asks each worker about each name: one credential may register
+ * a hundred workers with names of their own, and five thousand names times five hundred workers would stop the page.
+ */
 export function handlerCoverage(workers: readonly WorkerEntry[]): Handlers {
   const live = workers.filter((w) => w.state === 'live');
-  const names = new Set(workers.flatMap((w) => w.handlers));
-  const lacking = new Set<WorkerEntry>();
-  const items = [...names].map((name): HandlerCoverage => {
-    const have = live.filter((w) => w.handlers.includes(name)).length;
-    const missing = live.filter((w) => lacksHandler(w, name));
-    for (const w of missing) lacking.add(w);
-    const unsure = live.length - have - missing.length;
-    let status: CoverageStatus = 'all';
-    if (live.length === 0) status = 'idle';
-    else if (have === 0 && missing.length > 0) status = 'none';
-    else if (missing.length > 0) status = 'some';
-    else if (unsure > 0) status = 'unsure';
-    return { name, status, have, missingOn: missing.map((w) => w.workerId).sort(compareNames), unsure };
-  });
-  items.sort((a, b) => COVERAGE_ORDER.indexOf(a.status) - COVERAGE_ORDER.indexOf(b.status) || compareNames(a.name, b.name));
+  /** Live workers with a full list: the only ones that can lack a handler. */
+  const full = live.filter((w) => handlersCutOf(w) === 0).map((w) => ({ workerId: w.workerId, has: new Set(w.handlers) }));
+  const counted = new Map<string, { have: number; haveFull: number }>();
+  for (const w of workers) {
+    const isLive = w.state === 'live';
+    const isFull = isLive && handlersCutOf(w) === 0;
+    for (const name of new Set(w.handlers)) {
+      let n = counted.get(name);
+      if (!n) counted.set(name, (n = { have: 0, haveFull: 0 }));
+      if (isLive) n.have += 1;
+      if (isFull) n.haveFull += 1;
+    }
+  }
+  const byStatus = new Map<CoverageStatus, HandlerCoverage[]>(COVERAGE_ORDER.map((status) => [status, []]));
+  for (const [name, { have, haveFull }] of counted) {
+    const missing = full.length - haveFull;
+    const status = coverageStatus(live.length, have, missing);
+    // Few names are missing on one or two workers only when many lists hold them, so this stays short too.
+    const missingOn = missing > 0 && missing <= MAX_NAMED ? full.filter((w) => !w.has.has(name)).map((w) => w.workerId) : [];
+    byStatus.get(status)?.push({ name, status, have, missing, unsure: live.length - have - missing, missingOn: missingOn.sort(compareNames) });
+  }
+  const items = COVERAGE_ORDER.flatMap((status) => (byStatus.get(status) ?? []).sort((a, b) => compareNames(a.name, b.name)));
   return {
     live: live.length,
     items,
-    covered: items.filter((h) => h.status === 'all').length,
-    gaps: items.filter((h) => h.status === 'none' || h.status === 'some').length,
-    lacking: lacking.size,
+    covered: byStatus.get('all')?.length ?? 0,
+    gaps: (byStatus.get('none')?.length ?? 0) + (byStatus.get('some')?.length ?? 0),
+    // Every name is among the counted ones: who has fewer than all of them lacks one.
+    lacking: full.filter((w) => w.has.size < counted.size).length,
     cut: Math.max(0, ...live.map(handlersCutOf)),
   };
+}
+
+/** Which of the `uneven` handlers a live worker lacks: how many, and the first few by name. */
+function lacksOf(w: WorkerEntry, uneven: readonly string[], isUneven: ReadonlySet<string>): { lackCount: number; lacks: string[] } {
+  if (w.state !== 'live' || handlersCutOf(w) > 0) return { lackCount: 0, lacks: [] };
+  const has = new Set(w.handlers);
+  const lackCount = uneven.length - [...has].filter((name) => isUneven.has(name)).length;
+  const lacks: string[] = [];
+  for (const name of uneven) {
+    if (lacks.length === Math.min(lackCount, MAX_LACKS)) break;
+    if (!has.has(name)) lacks.push(name);
+  }
+  return { lackCount, lacks };
 }
 
 /** Everything the page draws from one read. */
@@ -208,6 +267,8 @@ export function workersView(snapshot: WorkersSnapshot): WorkersView {
   const handlers = handlerCoverage(workers);
   // A handler no live worker has says nothing about one of them: the handlers card tells that story.
   const uneven = handlers.items.filter((h) => h.status === 'some').map((h) => h.name);
+  const isUneven = new Set(uneven);
+  const last = lastGone(workers, ids, null);
   const seen = new Map<string, number>();
   const rows = workers.map((w): WorkerRow => {
     const id = ids.get(w.workerId);
@@ -221,9 +282,9 @@ export function workersView(snapshot: WorkersSnapshot): WorkersView {
       endedAgoMillis: millisBefore(w.endedAt, snapshot),
       // The API says which ids are shared; a cut list can hold only one of the rows.
       processes: w.state !== 'live' ? 0 : w.duplicateId ? Math.max(2, id?.processes ?? 0) : 1,
-      sharesTasks: w.state !== 'live' && id !== undefined,
+      countedWith: w.state !== 'lost' && w.state !== 'ended' ? null : id !== undefined ? 'live' : last.get(w.workerId) === w ? null : 'newer',
       full: w.state === 'live' && id !== undefined && isFull(id),
-      lacks: w.state === 'live' ? uneven.filter((name) => lacksHandler(w, name)) : [],
+      ...lacksOf(w, uneven, isUneven),
       handlersCut: handlersCutOf(w),
     };
   });
@@ -235,7 +296,7 @@ export type WorkersScreen =
   | { kind: 'loading' }
   | { kind: 'unsupported' }
   | { kind: 'failed' }
-  | { kind: 'empty' | 'list'; view: WorkersView; stale: boolean };
+  | { kind: 'empty' | 'list'; view: WorkersView };
 
 export interface WorkersInput {
   /** `undefined`: nothing read yet; `null`: the API has no /workers. */
@@ -244,11 +305,17 @@ export interface WorkersInput {
   failed: boolean;
 }
 
+/** Three polls without a new answer, for whatever reason: a read that hangs, a tab that slept, a browser offline. */
+export const OLD_AFTER_MS = 3 * WORKERS_POLL_MS;
+
+/** The read on screen no longer speaks for now. */
+export const isOld = (failed: boolean, elapsed: number): boolean => failed || elapsed > OLD_AFTER_MS;
+
 export function workersScreen({ data, failed }: WorkersInput): WorkersScreen {
   if (data === null) return { kind: 'unsupported' };
   if (data === undefined) return failed ? { kind: 'failed' } : { kind: 'loading' };
   const view = workersView(data);
-  return { kind: view.rows.length === 0 ? 'empty' : 'list', view, stale: failed };
+  return { kind: view.rows.length === 0 ? 'empty' : 'list', view };
 }
 
 /* ---------- Filters ---------- */
@@ -294,14 +361,15 @@ export function filterRows(rows: readonly WorkerRow[], { filter, search, without
 
 /* ---------- What a screen reader hears ---------- */
 
-const canRun = (view: WorkersView) => view.counts.byState.live + view.counts.byState.unregistered > 0;
-
 /** Lost only when no live process has the id. */
 function lostIds(view: WorkersView): Set<string> {
-  return new Set(view.rows.filter((r) => r.state === 'lost' && !r.sharesTasks).map((r) => r.workerId));
+  return new Set(view.rows.filter((r) => r.state === 'lost' && r.countedWith !== 'live').map((r) => r.workerId));
 }
 
-/** What changed between two reads that is worth saying, or null. Never for an ordinary read. */
+/**
+ * What changed between two reads that is worth saying, or null. Never for an ordinary read, and never that nothing can
+ * run: an older worker that does not report itself is in the list only while it holds a task.
+ */
 export function announcement(before: WorkersView, after: WorkersView): string | null {
   const said: string[] = [];
   const wasLost = lostIds(before);
@@ -311,6 +379,5 @@ export function announcement(before: WorkersView, after: WorkersView): string | 
   const back = [...wasLost].filter((id) => live.has(id));
   if (lost.length > 0) said.push(lost.length === 1 ? `${lost[0] ?? ''} is lost.` : `${String(lost.length)} workers are lost.`);
   if (back.length > 0) said.push(back.length === 1 ? `${back[0] ?? ''} is live again.` : `${String(back.length)} workers are live again.`);
-  if (canRun(before) && !canRun(after)) said.push('Nothing can run your tasks.');
   return said.length > 0 ? said.join(' ') : null;
 }

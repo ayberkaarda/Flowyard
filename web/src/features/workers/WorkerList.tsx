@@ -39,18 +39,19 @@ function Warning({ row }: { row: WorkerRow }) {
       </span>
     );
   }
-  if (row.lacks.length === 0) return null;
-  const names = row.lacks.join(', ');
+  if (row.lackCount === 0) return null;
+  const rest = row.lackCount - row.lacks.length;
+  const names = row.lacks.join(', ') + (rest > 0 ? ` and ${number(rest)} more` : '');
   return (
     <span className="wk-warn">
       <Icon name="warning" size={14} />
-      {row.lacks.length === 1 ? (
+      {row.lackCount === 1 ? (
         <span>
           Lacks <span className="mono">{names}</span>
         </span>
       ) : (
         <span title={names}>
-          Lacks {number(row.lacks.length)} handlers<SrOnly>: {names}</SrOnly>
+          Lacks {number(row.lackCount)} handlers<SrOnly>: {names}</SrOnly>
         </span>
       )}
     </span>
@@ -90,12 +91,12 @@ function SlotDrawing({ running, slots }: { running: number; slots: number }) {
 
 function Slots({ row }: { row: WorkerRow }) {
   const { state, runningTasks: running, concurrency: slots } = row;
-  if (state === 'ended') return <span className="faint">no tasks</span>;
-  if (state === 'lost') {
+  if (state === 'lost' || state === 'ended') {
     if (running === null) return <span className="faint">tasks not counted</span>;
-    if (running === 0) return <span className="faint">no tasks held</span>;
-    if (row.sharesTasks) return <Tasks count={running} note="counted with the live process" />;
-    return <Tasks count={running} note={running === 1 ? 'requeued when its lease ends' : 'requeued when their leases end'} />;
+    if (running === 0) return <span className="faint">{state === 'lost' ? 'no tasks held' : 'no tasks'}</span>;
+    if (row.countedWith !== null) return <Tasks count={running} note={`counted with the ${row.countedWith} process`} />;
+    // Then the task runs again or, after its last attempt, goes to the dead letters.
+    return <Tasks count={running} note={running === 1 ? 'held until its lease ends' : 'held until their leases end'} />;
   }
   if (running === null) {
     return (

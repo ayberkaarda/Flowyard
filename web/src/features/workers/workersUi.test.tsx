@@ -1,8 +1,8 @@
-import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import { QueryClient, QueryClientProvider, focusManager, onlineManager } from '@tanstack/react-query';
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { RouterProvider, createMemoryRouter, useLocation } from 'react-router';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { WORKERS_POLL_MS } from '../../api/workers';
+import { WORKERS_POLL_MS, WORKERS_RETRY_MS } from '../../api/workers';
 import type { RunDetail } from '../../api/types';
 import { WorkersPage } from '../../pages/WorkersPage';
 import { TaskInspector } from '../run/TaskInspector';
@@ -56,6 +56,7 @@ const unregistered = (workerId: string) => ({
 });
 
 type Answer = { status: number; body: unknown } | 'down' | 'never';
+const MISSING: Answer = { status: 404, body: { status: 404 } };
 let answer: Answer;
 let reads = 0;
 
@@ -104,11 +105,12 @@ function renderPage(given: Answer, path = '/workers') {
     ],
     { initialEntries: [path] },
   );
-  return render(
+  render(
     <QueryClientProvider client={client}>
       <RouterProvider router={router} />
     </QueryClientProvider>,
   );
+  return { router };
 }
 
 /** Lets the clock run, and the next polls with it. */
@@ -135,13 +137,92 @@ describe('the states of the Workers view', () => {
     expect(screen.queryByTestId('stat-live')).toBeNull();
   });
 
-  it('unsupported: says so on 404 and stops asking', async () => {
-    renderPage({ status: 404, body: { status: 404 } });
+  it('unsupported: says so on 404, asks again once a minute, and shows the list after an upgrade', async () => {
+    renderPage(MISSING);
     expect(await screen.findByRole('heading', { name: "This API can't list workers." })).toBeInTheDocument();
     expect(screen.getByRole('link', { name: 'Open runs' })).toHaveAttribute('href', '/runs');
     expect(screen.queryByTestId('stat-live')).toBeNull();
     await pass(3 * WORKERS_POLL_MS);
     expect(reads).toBe(1);
+    answer = list([worker('a')]);
+    await pass(WORKERS_RETRY_MS);
+    expect(await headline()).toHaveTextContent('Room for 5 more tasks.');
+  });
+
+  it('a 404 beside a good list: an older replica answered, so the list stays, until the endpoint is gone for a minute', async () => {
+    renderPage(list([worker('a')]));
+    await headline();
+    answer = MISSING;
+    await pass(WORKERS_POLL_MS);
+    expect(await screen.findByTestId('workers-stale')).toHaveTextContent("The API replica that answered can't list workers");
+    expect(ids()).toEqual(['a']);
+    answer = list([worker('a'), worker('b')]);
+    await pass(WORKERS_POLL_MS);
+    await waitFor(() => {
+      expect(ids()).toEqual(['a', 'b']);
+    });
+    expect(screen.queryByTestId('workers-stale')).toBeNull();
+    answer = MISSING;
+    for (let i = 0; i < WORKERS_RETRY_MS / WORKERS_POLL_MS; i++) await pass(WORKERS_POLL_MS);
+    expect(await screen.findByRole('heading', { name: "This API can't list workers." })).toBeInTheDocument();
+  });
+
+  it('a read that hangs: the list turns old after three polls, without an error', async () => {
+    renderPage(list([worker('a')]));
+    expect(await headline()).toHaveTextContent('Room for 5 more tasks.');
+    answer = 'never';
+    await pass(3 * WORKERS_POLL_MS);
+    expect(screen.queryByTestId('workers-stale')).toBeNull();
+    await pass(1000);
+    expect(screen.getByTestId('workers-stale')).toHaveTextContent('No newer answer has come in. Showing the workers as of');
+    expect(await headline()).toHaveTextContent('16 s ago there was room for 5 more tasks.');
+    expect(screen.getByTestId('worker-slots')).toHaveClass('stage--stale');
+  });
+
+  it('a browser that says it is offline: the polls go on, and show that they fail', async () => {
+    renderPage(list([worker('a')]));
+    await headline();
+    answer = 'down';
+    act(() => {
+      onlineManager.setOnline(false);
+    });
+    try {
+      await pass(WORKERS_POLL_MS);
+      expect(reads).toBe(2);
+      expect(await screen.findByTestId('workers-stale')).toHaveTextContent("Couldn't reach the API.");
+    } finally {
+      onlineManager.setOnline(true);
+    }
+  });
+
+  it('a tab that comes back: reads at once', async () => {
+    renderPage(list([worker('a')]));
+    await headline();
+    act(() => {
+      focusManager.setFocused(false);
+    });
+    try {
+      await pass(4 * WORKERS_POLL_MS);
+      expect(reads).toBe(1);
+      expect(screen.getByTestId('workers-stale')).toBeInTheDocument();
+      act(() => {
+        focusManager.setFocused(true);
+      });
+      await waitFor(() => {
+        expect(reads).toBe(2);
+      });
+      await waitFor(() => {
+        expect(screen.queryByTestId('workers-stale')).toBeNull();
+      });
+    } finally {
+      focusManager.setFocused(undefined);
+    }
+  });
+
+  it('an answer that is no list: an error, not "No workers yet."', async () => {
+    renderPage({ status: 200, body: {} });
+    expect(await screen.findByRole('alert')).toHaveTextContent('The API answered without a list of workers.');
+    expect(screen.queryByText('No workers yet.')).toBeNull();
   });
 
   it('failed with nothing read: the error stays while the page keeps trying, then the list shows', async () => {
@@ -189,19 +270,20 @@ describe('the states of the Workers view', () => {
     renderPage(list([]));
     expect(await screen.findByRole('heading', { name: 'No workers yet.' })).toBeInTheDocument();
     expect(screen.getByText('docker compose up -d worker')).toBeInTheDocument();
+    expect(screen.queryByText(/Nothing can run/)).toBeNull();
     expect(screen.getByTestId('stat-live')).toHaveTextContent('0live workers');
     expect(screen.queryByTestId('stat-lost')).toBeNull();
     expect(screen.queryByTestId('worker-slots')).toBeNull();
   });
 
-  it('only lost workers: nothing can run, and the handlers have no count', async () => {
+  it('only lost workers: no registered one is live, and the handlers have no count', async () => {
     renderPage(list([lost('a'), lost('b')]));
-    expect(await headline()).toHaveTextContent('Nothing can run your tasks.');
-    expect(screen.getByTestId('worker-slots')).toHaveTextContent('Both workers went silent.');
+    expect(await headline()).toHaveTextContent('No registered worker is live.');
+    expect(screen.getByTestId('worker-slots')).toHaveTextContent('Both went silent.');
     expect(screen.queryByTestId('stat-handlers')).toBeNull();
     expect(filters()).toEqual(['All2', 'Live0', 'Lost2']);
     const handlers = screen.getByTestId('worker-handlers');
-    expect(handlers).toHaveTextContent('No live worker, so none of these can run.');
+    expect(handlers).toHaveTextContent('No live worker to check these on.');
     expect(within(handlers).getAllByRole('listitem').map((li) => li.textContent)).toEqual(HANDLERS);
   });
 
@@ -224,6 +306,9 @@ describe('the states of the Workers view', () => {
     renderPage(list([worker('a')], true));
     expect(await screen.findByTestId('workers-truncated')).toHaveTextContent('The API lists at most 500 workers');
     expect(await headline()).toHaveTextContent('Room for at least 5 more tasks.');
+    expect(screen.getByTestId('stat-live')).toHaveTextContent('1listed live worker');
+    expect(screen.getByTestId('stat-handlers')).toHaveTextContent('handlers on every listed worker');
+    expect(screen.getByTestId('worker-handlers')).toHaveTextContent('Every listed live worker has all 3.');
   });
 });
 
@@ -256,10 +341,28 @@ describe('the rows', () => {
   it('a lost worker: what becomes of its tasks', async () => {
     renderPage(list([lost('a'), lost('b', { runningTasks: 1 }), lost('c', { runningTasks: 0 }), lost('d', { runningTasks: null })]));
     await headline();
-    expect(cells('a').slice(1)).toEqual(['Lost', '2 tasksrequeued when their leases end', '—unknown', '1 min 12 s ago']);
-    expect(cells('b')[2]).toBe('1 taskrequeued when its lease ends');
+    expect(cells('a').slice(1)).toEqual(['Lost', '2 tasksheld until their leases end', '—unknown', '1 min 12 s ago']);
+    expect(cells('b')[2]).toBe('1 taskheld until its lease ends');
     expect(cells('c')[2]).toBe('no tasks held');
     expect(cells('d')[2]).toBe('tasks not counted');
+  });
+
+  it('a worker that crashed twice under one id: one lost worker, its tasks told once', async () => {
+    renderPage(list([lost('a'), lost('a', { startedAt: before(20_000), lastSeenAgoMillis: 300_000 })]));
+    await headline();
+    expect(screen.getByTestId('stat-lost')).toHaveTextContent('1lost');
+    expect(screen.getByRole('img', { name: 'No slots on live workers; 8 gone with lost workers' })).toBeInTheDocument();
+    expect(cells('a', 0)[2]).toBe('2 tasksheld until their leases end');
+    expect(cells('a', 1)[2]).toBe('2 taskscounted with the newer process');
+  });
+
+  it('an ended worker that still holds tasks', async () => {
+    const still = (id: string, runningTasks: number | null) => ({ ...ended(id), runningTasks });
+    renderPage(list([still('a', 3), still('b', null), worker('c'), still('c', 3)]));
+    await headline();
+    expect(cells('a')[2]).toBe('3 tasksheld until their leases end');
+    expect(cells('b')[2]).toBe('tasks not counted');
+    expect(cells('c', 1)[2]).toBe('3 taskscounted with the live process');
   });
 
   it('an unregistered worker and an ended one', async () => {
@@ -314,7 +417,7 @@ describe('the handlers card', () => {
     renderPage(list([worker('a', { handlers: ['echo'], handlerCount: 1 }), worker('b', { handlers: ['sleep', 'echo'], handlerCount: 2 }), worker('c'), lost('d', { handlers: ['invoice.print'] })]));
     await headline();
     expect(screen.getByTestId('worker-handlers')).toHaveTextContent('3 of 4 are missing on 3 workers.');
-    expect(handlerRow('invoice.print')).toHaveTextContent('on 0/3 live workersNo live worker has it. Every attempt fails.');
+    expect(handlerRow('invoice.print')).toHaveTextContent('on 0/3 live workersNo live worker has it, so every attempt on them fails.');
     expect(handlerRow('collect')).toHaveTextContent('1/3 live workersAttempts that land on a or b fail.');
     expect(handlerRow('sleep')).toHaveTextContent('2/3 live workersAttempts that land on a fail.');
     expect(handlerRow('echo')).toHaveTextContent('3/3');
@@ -333,6 +436,18 @@ describe('the handlers card', () => {
     fireEvent.click(within(note).getByRole('button', { name: 'Clear' }));
     expect(ids()).toHaveLength(5);
     expect(screen.getByRole('table', { name: 'Workers' })).toHaveFocus();
+  });
+
+  it('draws fifty gaps at most, and says how many more there are', async () => {
+    const names = Array.from({ length: 80 }, (_, i) => `h${String(i + 1)}`);
+    renderPage(list([worker('a', { handlers: names.slice(0, 50), handlerCount: 50 }), worker('b', { handlers: names.slice(40), handlerCount: 40 })]));
+    await headline();
+    const card = screen.getByTestId('worker-handlers');
+    expect(card).toHaveTextContent('70 of 80 are missing on 2 workers.');
+    expect(card.querySelectorAll('li.gap')).toHaveLength(50);
+    expect(card).toHaveTextContent('+20 more with a gap.');
+    expect(card.querySelectorAll('li:not(.gap)')).toHaveLength(10);
+    expect(cells('b')[0]).toContain('Lacks 40 handlers: h1, h2, h3, h4, h5, h6, h7, h8, h9, h10 and 30 more');
   });
 
   it('folds a long list without gaps', async () => {
@@ -405,7 +520,7 @@ describe('changes between two reads', () => {
     expect(status).toHaveAttribute('role', 'status');
     await pass(WORKERS_POLL_MS);
     expect(reads).toBe(2);
-    expect(status).toBeEmptyDOMElement();
+    expect(status.textContent).toBe('');
     answer = list([worker('a'), lost('b')]);
     await pass(WORKERS_POLL_MS);
     await waitFor(() => {
@@ -416,6 +531,29 @@ describe('changes between two reads', () => {
     await waitFor(() => {
       expect(status).toHaveTextContent('b is live again.');
     });
+  });
+
+  it('are said again when the same sentence is news twice', async () => {
+    const alive = ['a', 'b', 'c', 'd', 'e'];
+    const without = (...gone: string[]) => list(alive.map((id) => (gone.includes(id) ? lost(id) : worker(id))));
+    renderPage(without());
+    await headline();
+    const status = screen.getByTestId('workers-announcer');
+    answer = without('a', 'b');
+    await pass(WORKERS_POLL_MS);
+    await waitFor(() => {
+      expect(status).toHaveTextContent('2 workers are lost.');
+    });
+    const first = status.firstElementChild;
+    answer = without('a', 'b', 'c', 'd');
+    await pass(WORKERS_POLL_MS);
+    await waitFor(() => {
+      expect(status.firstElementChild).not.toBe(first);
+    });
+    expect(status).toHaveTextContent('2 workers are lost.');
+    const second = status.firstElementChild;
+    await pass(WORKERS_POLL_MS);
+    expect(status.firstElementChild).toBe(second);
   });
 });
 
@@ -487,7 +625,7 @@ describe('the worker label', () => {
   });
 
   it('stays short when the API cannot list workers', async () => {
-    renderInspector({ status: 404, body: { status: 404 } });
+    renderInspector(MISSING);
     const inspector = await screen.findByTestId('inspector');
     await waitFor(() => {
       expect(reads).toBe(1);
