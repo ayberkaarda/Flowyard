@@ -74,7 +74,7 @@ test('a worker that holds a task is listed, and the run shows how it is connecte
     const listed = (await readWorkers(request)).find((w) => w.workerId === holder);
     expect(listed?.state).toMatch(/^(live|unregistered)$/);
     await expect(row).toContainText(LABEL[listed?.state ?? 'live']);
-    await expect(page.getByTestId('slots-headline')).not.toHaveText('Nothing can run your tasks.');
+    await expect(page.getByTestId('slots-headline')).not.toHaveText('No registered worker is live.');
     await expect(page.getByRole('searchbox', { name: 'Find a worker by id' })).toHaveValue(holder);
 
     // The connection follows from the id alone, so the label is there for a worker that never reported.
