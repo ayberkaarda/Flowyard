@@ -258,7 +258,7 @@ bash scripts/failover-demo.sh
 
 Demo bir çalıştırma başlatır, görev tutan bir worker'ı ve ardından lider kopyayı öldürür, diğer kopyanın devralmasının ne kadar sürdüğünü yazar ve onun reaper'ı görevi geri alıp çalıştırma başarıyla bitene kadar bekler. Override dosyasıyla API'ye proxy üzerinden, http://127.0.0.1:3000/api adresinden erişilir.
 
-![Kontrol düzlemi kartıyla Internals sayfası: epoch 7, 02:52:13'ten beri lider, rolleriyle kopya listesi ve iki kopya arasındaki son devir, dashboard'un gördüğü boşlukla birlikte](docs/images/app/13-control-plane.png)
+![Kontrol düzlemi kartıyla Internals sayfası: epoch 7, 12:49:48'den beri lider, leader ve standby rolleriyle iki kopya ve aralarındaki son devir, dashboard'un gördüğü 0,4 saniyelik boşlukla birlikte](docs/images/app/13-control-plane.png)
 
 Birden çok kopya için kurulum ve kurallar: [Several API replicas](docs/deployment.md#several-api-replicas), [`GET /cluster`](docs/api.md#cluster). Seçim, zamanlamalar, split brain ve ölçülen devir süreleri: [ADR-0007](docs/adr/0007-highly-available-control-plane.md).
 
@@ -280,7 +280,13 @@ Eylemler, ayarlar ve kötüye kullanıma karşı önlemler: [docs/chaos.md](docs
 
 ### Çok dilli worker (M8)
 
-Worker'lar HTTP ve JSON konuşan herhangi bir dilde yazılabilir. API, kendi portunda, kendi kimlik bilgileri ve kendi veritabanı havuzuyla küçük bir worker API'si sunar ve her çağrı için Java worker'ın kendi claim ve sonuç kodunu çalıştırır: aynı adil claim, aynı tamamlama işlemi, aynı yeniden deneme politikası. Durumu koruyan her şeye sunucu karar verir (lease süresi, heartbeat aralığı, deneme zaman aşımı, yeniden denemeler, bırakma sınırı, çıktı denetimleri); her görev çağrısı lease token'ıyla fencing'lenir ve görevi alan worker'a bağlıdır; uzak bir worker veritabanı kimlik bilgisi tutmaz. `worker-go/`, üçüncü taraf bağımlılığı olmayan, Go ile yazılmış bir worker'dır; `echo`, `sleep`, `fail.randomly` ve `collect` handler'larını Java davranışıyla çalıştırır ve bu davranış iki dilin de koştuğu handler vektörleriyle sabitlenmiştir. Bir uygunluk paketi; çökme, duraklatma, yinelenen tamamlama, iptal, yeniden deneme, fan-out, zaman aşımı, kapanış ve kaybolan yanıt senaryolarını yalnız Go'dan oluşan ve karma worker filolarına karşı koşar. Denemek için:
+Worker'lar HTTP ve JSON konuşan herhangi bir dilde yazılabilir. API, kendi portunda, kendi kimlik bilgileri ve kendi veritabanı havuzuyla küçük bir worker API'si sunar ve her çağrı için Java worker'ın kendi claim ve sonuç kodunu çalıştırır: aynı adil claim, aynı tamamlama işlemi, aynı yeniden deneme politikası. Durumu koruyan her şeye sunucu karar verir (lease süresi, heartbeat aralığı, deneme zaman aşımı, yeniden denemeler, bırakma sınırı, çıktı denetimleri); her görev çağrısı lease token'ıyla fencing'lenir ve görevi alan worker'a bağlıdır; uzak bir worker veritabanı kimlik bilgisi tutmaz. `worker-go/`, üçüncü taraf bağımlılığı olmayan, Go ile yazılmış bir worker'dır; `echo`, `sleep`, `fail.randomly` ve `collect` handler'larını Java davranışıyla çalıştırır ve bu davranış iki dilin de koştuğu handler vektörleriyle sabitlenmiştir. Bir uygunluk paketi; çökme, duraklatma, yinelenen tamamlama, iptal, yeniden deneme, fan-out, zaman aşımı, kapanış ve kaybolan yanıt senaryolarını yalnız Go'dan oluşan ve karma worker filolarına karşı koşar.
+
+Log, `fail` ve `complete` çağrıları, yanıt kaybolduğunda tekrarlanabilir. Bir tamamlama başka görevleri hazır hale getirdiğinde worker onları normalde hemen ister; böylece zincirin bir adımı 207 ms yerine yaklaşık 7 ms sürer. *Workers* sayfası uzak worker'ları ve Java worker'larını birlikte listeler.
+
+![Karma bir filonun Workers sayfası: üçü Java, üçü Go altı canlı worker ve kaybolmuş bir Java worker'ı; çubuk 29 dolu, 19 boş ve kaybolan worker'la giden 8 slotu gösteriyor, liste her worker'ın durumunu, dolu slotlarını, çalışma süresini ve son görülme zamanını veriyor, Handlers kartı da Go worker'larında http.call olmadığı konusunda uyarıyor](docs/images/app/18-workers.png)
+
+Denemek için:
 
 ```sh
 bash scripts/polyglot.sh --scale worker=0
@@ -292,7 +298,7 @@ Protokol, kimlik bilgileri, TLS, karma filolar ve başka bir dilde worker yazmak
 
 *Internals* sayfası, worker'ın claim sorgusunu `EXPLAIN (ANALYZE, BUFFERS)` ile çalıştırır ve planı, sürelerini ve buffer sayılarını gösterir; claim'in `READY` görevler üzerindeki kısmi (partial) indeksi kullanıp kullanmadığını da söyler. Kullanıyorsa sorgu, tablo ne kadar geçmiş tutarsa tutsun yalnızca alınabilir satırlara dokunur. Ölçüm her zaman geri alınan bir transaction içinde yapılır: hiçbir şey alınmış ya da kilitli kalmaz. Aynı veri `GET /internals/claim-plan` ile de sunulur.
 
-![Internals sayfası: claim, 1.000 hazır görevle ix_task_instance_ready kısmi indeksini kullanıyor, sıradaki görevi bulmak 0,04 ms sürüyor; claim sorgusunun yanında satır, süre ve buffer bilgileriyle plan ağacı](docs/images/app/11-claim-plan.png)
+![Internals sayfası: claim, 1.000 hazır görevle ix_task_instance_ready kısmi indeksini kullanıyor, sıradaki görevi bulmak 0,06 ms sürüyor; claim sorgusunun yanında satır, süre ve buffer bilgileriyle plan ağacı](docs/images/app/11-claim-plan.png)
 
 Yanıt ve güvenlik önlemleri: [Internals](docs/api.md#internals-get-internalsclaim-plan).
 
@@ -383,21 +389,30 @@ Bütün metrikler, örnek PromQL sorguları, trace yapısı ve tracing ayarları
 
 ## Benchmark'lar
 
-`scripts/bench.sh` PostgreSQL'i, API'yi ve worker'ları ayrı bir compose projesi olarak başlatır ve veritabanı zaman damgalarından ölçer: tek bir çalıştırmada ve 16 eşzamanlı çalıştırmaya bölünmüş 2.000 bağımsız `echo` görevi, claim gecikmesi için 30 görevlik bir zincir ve öldürülen bir worker'dan sonra kurtarma. Tek bir masaüstü makinede (Windows üzerinde Docker Desktop, worker başına 8 slot, tek bir PostgreSQL 16 container'ı), [ADR-0005](docs/adr/0005-event-delivery-without-per-row-notify.md) sonrasında:
+`scripts/bench.sh` PostgreSQL'i, API'yi ve worker'ları ayrı bir compose projesi olarak başlatır ve veritabanı zaman damgalarından ölçer. `echo` hiçbir iş yapmaz; bu yüzden rakamlar bir görevi koordine etmenin maliyetini gösterir. Ölçümler 14 Aralık 2026'da tek bir masaüstü makinede yapıldı (Windows üzerinde Docker Desktop, worker başına 8 slot, tek bir PostgreSQL 16 container'ı). Rakamlar üç ölçümün, ısınmış worker'larda beş ölçümün medyanıdır; kurtarma bir kez ölçüldü.
+
+**Uzun çalıştırmalar.** Motorun gerçek hızını, worker'lar meşgulken saniyede biten görev sayısı gösterir.
+
+| Tek çalıştırmada 8.000 görev | 1 worker | 8 worker |
+|---|---:|---:|
+| Varsayılan ayarlar, worker'lar yeni başlamış | 464 | 975 |
+| Isınmış, 200 ms'de bir yoklayan worker'lar | 764 | 1.331 |
+
+100.000 görev beklerken ısınmış 8 worker saniyede 1.721 göreve ulaşıyor.
+
+**Kısa yükler.** Worker'lar boştayken gelen 2.000 görev 2-5 saniyede bitiyor. Bunun 1,8 saniyeye kadarı ilk yoklamayı beklemekle geçtiği için rakamlar ölçümden ölçüme çok oynuyor.
 
 | Worker | Slot | Görev/sn | Görev/sn, 16 çalıştırma | Claim gecikmesi p50 / p99 (ms) |
 |---:|---:|---:|---:|---:|
-| 1 | 8 | 436 | 624 | 199 / 199 |
-| 2 | 16 | 757 | 636 | 176 / 199 |
-| 4 | 32 | 1065 | 600 | 13 / 193 |
-| 8 | 64 | 731 | 619 | 6 / 188 |
-| 16 | 128 | 973 | 557 | 6 / 131 |
+| 1 | 8 | 465 | 497 | 200 / 201 |
+| 2 | 16 | 631 | 592 | 169 / 200 |
+| 4 | 32 | 800 | 605 | 168 / 200 |
+| 8 | 64 | 706 | 583 | 8 / 188 |
+| 16 | 128 | 718 | 545 | 12 / 164 |
 
-30 sn lease, 10 sn heartbeat ve 5 sn reaper aralığıyla, 15 sn'lik bir `sleep` görevi sırasında bir worker öldürüldüğünde: lease öldürmeden 26,5 sn sonra doluyor, görevi diğer worker 28,7 sn sonra geri alıyor, çalıştırma 43,7 sn sonra 2 denemede `SUCCEEDED` oluyor.
+**Kurtarma.** 15 saniyelik bir görev sırasında worker öldürülüyor; lease 30 sn, heartbeat 10 sn, reaper aralığı 5 sn. Lease öldürmeden 26,6 sn sonra doluyor, görevi 28,0 sn sonra başka bir worker alıyor ve çalıştırma 43,0 sn sonra başarıyla bitiyor.
 
-Önceki ölçümler, [ADR-0004](docs/adr/0004-completion-without-run-lock.md) sonrasında ve ADR-0005 öncesinde, worker sayısı ne olursa olsun 290-297 görev/sn civarında kalıyordu; iki karşılaştırma da [docs/benchmarks.md](docs/benchmarks.md) dosyasında.
-
-`echo` hiçbir iş yapmadığı için ölçülen şey görev başına koordinasyon maliyeti. ADR-0005 öncesinde her claim, tamamlama ve log satırı olay trigger'ları üzerinden `NOTIFY` gönderiyordu; PostgreSQL bildirim kuyruğu kilidini aynı anda yalnızca tek bir transaction'a verdiği için meşgul bağlantıların %96'sı bu kilidi bekliyordu. Trigger'lar artık API'nin yokladığı bir outbox tablosuna yazıyor, bu bekleme 0'a indi ve commit'ler yeniden WAL flush'larını paylaşıyor. 2.000 görevlik bir çalıştırma yalnızca 2-5 sn sürdüğü için bu rakamlar bir ölçümden diğerine yüzde onlarca oynuyor; daha uzun, 8.000 görevlik çalıştırmalarda 8 worker tek worker'ın 1,05-1,3 katına ulaşıyor. İş hacmi worker sayısıyla artmaya devam etmiyor: her görev dört ya da beş kez senkron commit yapıyor, bu yüzden sınırı WAL flush'ı (meşgul bağlantıların %41'i bir flush'ı bekliyor) ve CPU belirliyor; bu makinede uzun çalıştırmalar için bu sınır 600-800 görev/sn civarında. Gerçek iş yapan görevler slot başına saniyede daha az tamamlanır ve bu tavanın altında kalır.
+İş hacmi worker sayısıyla aynı oranda artmıyor. Her görev dört ya da beş kez commit yapıyor; tek makinede sınırı PostgreSQL'in WAL yazmaları ve işlemci belirliyor. Gerçek iş yapan görevler bu sınırın altında kalır. Eski bir ölçüme göre sekiz worker yaklaşık %45 hızlandı, tek worker yaklaşık %20 yavaşladı; bu karşılaştırma ve önceki sürümlerin rakamları [docs/benchmarks.md](docs/benchmarks.md) dosyasında.
 
 ```sh
 bash scripts/bench.sh                                   # full run: 1, 2, 4, 8 and 16 workers, plus recovery
@@ -482,8 +497,8 @@ Yığının tamamı için bir güvenlik incelemesi yapıldı ve bulguları düze
 - **Lider değişiminde kısa bir boşluk kalır.** Birden çok API kopyasıyla, lider değişirken çöken worker'ların görevlerinin geri alınması bekler: lider ölürse yaklaşık bir saniye, donarsa en fazla 7 sn. Seçim için doğrudan bağlantı ya da session modunda bir pooler gerekir; HA override dosyası da Docker Compose 2.24 veya üstünü ister (`ports: !reset []`) ([Several API replicas](docs/deployment.md#several-api-replicas)).
 - **Fan-out'ta hata toleransı ve iç içe fan-out yok.** Bir join ancak bütün alt görevler başarılı olduğunda çalışır; tek bir ölü alt görev, yeniden kuyruğa alınana kadar çalıştırmayı başarısız kılar. Bir fan-out başka bir fan-out'tan beslenemez ve kaynağından başka ebeveyni olamaz ([ADR-0006](docs/adr/0006-dynamic-fan-out.md)).
 - **Kaos demo düzeyinde.** Yerel bir yığın için düşünüldü: API ve worker'lar aynı veritabanı rolünü paylaşır, bu yüzden uygulamanın veritabanı kimlik bilgilerine sahip biri token ve hız sınırı olmadan bir worker'ı durdurma komutu sıraya koyabilir. Demolar dışında kapalı tutun ([Abuse resistance](docs/chaos.md#abuse-resistance)).
-- **İş hacmini commit'ler sınırlar.** Her görev dört ya da beş kez senkron commit yapar; bu yüzden benchmark makinesinde uzun çalıştırmalar worker sayısından bağımsız olarak 600-800 görev/sn civarında kalır ([docs/benchmarks.md](docs/benchmarks.md)).
-- **Görev alma yoklamayla çalışır.** Worker'lar veritabanını uyarlanabilir bir aralıkla yoklar (200 ms, boştayken 2 sn'ye kadar uzar); bu yüzden boştaki worker'lar varken hazır hale gelen bir görev en fazla bir yoklama aralığı bekler.
+- **İş hacmini commit'ler sınırlar.** Her görev dört ya da beş kez senkron commit yapar; bu yüzden benchmark makinesinde uzun çalıştırmalar, worker sayısına ve ayarlarına göre yaklaşık 450 ile 1.300 görev/sn arasında kalır ([docs/benchmarks.md](docs/benchmarks.md)).
+- **Görev alma yoklamayla çalışır.** Worker'lar veritabanını uyarlanabilir bir aralıkla yoklar (200 ms, boştayken 2 sn'ye kadar uzar); bu yüzden bütün worker'lar boştayken hazır hale gelen bir görev en fazla bir yoklama aralığı bekler. Go worker'ı, kendi tamamlamasıyla hazır olan görevlerde bu beklemeyi atlar; Java worker'ı atlamaz.
 - **Olay tekrarı (replay) yok.** Olay akışına yeniden bağlanan bir istemci `Last-Event-ID` ile kaldığı yerden devam etmez, çalıştırmayı yeniden yükler.
 - **Handler'lar worker'a derlenir.** Tasarım gereği kod yükleme yoktur.
 

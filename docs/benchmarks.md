@@ -1,6 +1,7 @@
 # Benchmarks
 
-Produced by `bash scripts/bench.sh` on 2026-12-08. Rerun it to get numbers for your machine;
+Produced by `bash scripts/bench.sh` on 2026-12-14 (medians of three runs); the sections "Before and after" are from 2026-12-08.
+Rerun it to get numbers for your machine;
 they depend far more on the host and on Docker than on Flowyard itself.
 
 ## Machine
@@ -24,16 +25,35 @@ they depend far more on the host and on Docker than on Flowyard itself.
 
 | Workers | Slots | Tasks | Wall (s) | First claim after (s) | Tasks/s | Tasks/s from first claim | Tasks/s, 16 runs | Queue wait p50 / p99 (ms) | Claim latency p50 / p99 (ms) |
 |---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| 1 | 8 | 2000 | 4.58 | 1.77 | **436** | 710 | **624** | 3419 / 4564 | 199 / 199 |
-| 2 | 16 | 2000 | 2.64 | 0.86 | **757** | 1123 | **636** | 1681 / 2622 | 176 / 199 |
-| 4 | 32 | 2000 | 1.88 | 0.19 | **1065** | 1188 | **600** | 1134 / 1855 | 13 / 193 |
-| 8 | 64 | 2000 | 2.74 | 0.79 | **731** | 1026 | **619** | 1804 / 2705 | 6 / 188 |
-| 16 | 128 | 2000 | 2.05 | 0.16 | **973** | 1054 | **557** | 967 / 1950 | 6 / 131 |
+| 1 | 8 | 2000 | 4.30 | 1.48 | **465** | 707 | **497** | 2939 / 4273 | 200 / 201 |
+| 2 | 16 | 2000 | 3.17 | 1.60 | **631** | 1280 | **592** | 2451 / 3156 | 169 / 200 |
+| 4 | 32 | 2000 | 2.50 | 1.04 | **800** | 1371 | **605** | 1721 / 2483 | 168 / 200 |
+| 8 | 64 | 2000 | 2.83 | 0.53 | **706** | 1138 | **583** | 1922 / 2792 | 8 / 188 |
+| 16 | 128 | 2000 | 2.79 | 0.44 | **718** | 842 | **545** | 1658 / 2705 | 12 / 164 |
 
-This is the run after [ADR 0005](adr/0005-event-delivery-without-per-row-notify.md) (event outbox instead of
-`NOTIFY`). A 2,000-task run now lasts 2 to 5 s, so the start delay of idle workers (*first claim after*, up to
-1.8 s) and the timing of single polls move these figures by tens of percent from run to run; the 8,000-task runs
-below are steadier.
+Each figure is the median of its column over three runs. A 2,000-task run lasts 2 to 5 s, so the start delay of idle workers
+(*first claim after*, up to 1.8 s) and the timing of single polls move these figures by tens of percent: at 8 workers the
+three runs gave 644, 706 and 1,047 tasks/s.
+
+### Long runs
+
+One run of 8,000 `echo` tasks, tasks/s from the creation of the run to its end:
+
+| Setting | 1 worker | 8 workers |
+|---|---:|---:|
+| Product defaults, 2026-12-08, two runs | 557, 606 | 639, 716 |
+| Product defaults, 2026-12-14, three runs | 444, 469, 464 | 975, 959, 1,003 |
+| Gate mode, 2026-12-14, median of five | 764 | 1,331 |
+
+Gate mode (`scripts/bench.sh --gate`, see `scripts/bench/method.md`) warms the workers up with 2,000 tasks instead of 200 and
+keeps them polling every 200 ms when they are idle. With 100,000 tasks waiting, 8 workers reach 1,721 tasks/s in gate mode
+(median of five).
+
+With the defaults, 8 workers are about 45 % faster than on 2026-12-08 and reach 2.1x of one worker instead of 1.05x to 1.3x:
+a completion no longer reads the whole run ([ADR 0004](adr/0004-completion-without-run-lock.md), "Amendment: statement
+forms"), which pays off when many finish at once. One worker is about 20 % slower. Since then every change is also recorded for
+the run history (ADR 0009) and the claim shares slots between tenants (ADR 0010), and both add work to each task. How much of the
+difference each of them explains was not measured.
 
 ### Before and after ADR 0005
 
@@ -75,7 +95,7 @@ tasks (205 samples, 33 busy connections per sample on average, against about 55 
 
 The notification queue lock is gone and throughput rose 1.5x (1 worker) to 3.7x (4 workers) on the 2,000-task
 runs, 2.5x at 8 workers. It does not keep growing with the worker count: on the steadier 8,000-task runs 8 workers
-reach 1.05x to 1.3x of one worker. The next limit is the WAL flush. Every task still commits four or five times
+reached 1.05x to 1.3x of one worker. The next limit is the WAL flush. Every task still commits four or five times
 synchronously (claim, `attempt N started`, completion, `attempt N succeeded`, and the run's finish check), and
 commits now share flushes (group commit, `LWLock:WALWrite`) instead of queueing for the lock one by one; under Docker
 Desktop a flush is slow. Next come CPU (8 worker JVMs and PostgreSQL share 12 logical CPUs) and row-lock waits.
@@ -116,7 +136,7 @@ is not reached.
 
 | Lease / heartbeat / reaper | Sleep task (ms) | Kill to lease expiry (s) | Kill to reclaimed (s) | Kill to run SUCCEEDED (s) | Attempts |
 |---|---:|---:|---:|---:|---:|
-| 30s / 10s / 5s | 15000 | 26.5 | 28.7 | 43.7 | 2 |
+| 30s / 10s / 5s | 15000 | 26.6 | 28.0 | 43.0 | 2 |
 
 ## Method
 
@@ -155,7 +175,7 @@ PostgreSQL), so the polling of the script does not add to them.
   The bench override sets `restart: "no"` on workers: a worker restarted in the same container keeps its worker
   id and would hand the task back at once instead of waiting for the reaper.
 
-## Why throughput does not grow with the worker count
+## Why throughput does not grow in step with the worker count
 
 Before ADR 0004 every success locked its run row until commit, so the completions of one run were serialized on
 that row: about 59 of 64 busy connections waited on `Lock:tuple`. A success now locks only its own row and its
@@ -169,9 +189,9 @@ it, and throughput stayed near 290 tasks/s for any worker count. ADR 0005 remove
 the triggers insert into an unlogged outbox table that the API reads with a snapshot cursor, so commits group at the
 WAL flush again.
 
-What limits throughput now is the WAL flush itself (41 % of the busy connections wait for a flush in progress)
-and CPU. Each task costs four or five synchronous commits; on this host, with the database in a Docker Desktop VM,
-that ends near 600 to 800 tasks/s for long runs whatever the worker count. Tasks that do real work (tens of
+What limits throughput now is the WAL flush itself (41 % of the busy connections waited for a flush in progress when
+this was sampled on 2026-12-08) and CPU. Each task costs four or five synchronous commits; on this host, with the database in a Docker Desktop VM,
+that ends near 460 tasks/s with one worker and 1,000 with eight for long runs with the product defaults. Tasks that do real work (tens of
 milliseconds or more) complete fewer times per second per slot and stay below this ceiling with more workers. Fewer
 commits per task (for example writing the `attempt N started` line in the claim transaction) or a faster WAL
 device would be the next levers; turning off synchronous commit for the log lines alone did not help measurably.
@@ -187,5 +207,5 @@ device would be the next levers; turning off synchronous commit for the log line
   that the benchmark works, its numbers are not comparable.
 - All workers and the database share the host's CPUs, so more workers eventually compete with PostgreSQL for
   them; past that point adding workers lowers throughput.
-- Single runs, no repetitions or confidence intervals: treat differences below about 10 % as noise.
+- Three runs, no confidence intervals: treat differences below about 10 % as noise, and more on the short runs.
 - Concurrency per worker is fixed, so the worker count and the number of slots grow together.
