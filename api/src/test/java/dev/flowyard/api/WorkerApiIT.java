@@ -13,6 +13,11 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.Test;
 import org.springframework.http.ResponseEntity;
 
@@ -346,6 +351,54 @@ class WorkerApiIT extends WorkerApiITBase {
         Response timedOut = client.complete(late, "1");
         assertThat(timedOut.result()).isEqualTo("dead");
         assertThat(state(late.path("taskId").asText())).isEqualTo("DEAD");
+    }
+
+    /** Last attempts of one run failing at once share most of their descendants, while siblings complete. */
+    @Test
+    void lastAttemptsOfOneRunFailingAtOnceBlockEverythingBelowThem() throws Exception {
+        for (int round = 0; round < 10; round++) {
+            int width = 12;
+            StringBuilder tasks = new StringBuilder();
+            for (int layer = 0; layer < 4; layer++) {
+                for (int i = 0; i < width; i++) {
+                    tasks.append(tasks.isEmpty() ? "" : ",").append("{\"key\":\"l").append(layer).append('-').append(i)
+                            .append("\",\"handler\":\"echo\",\"input\":1,\"maxAttempts\":1");
+                    if (layer > 0) {
+                        tasks.append(",\"dependsOn\":[\"l").append(layer - 1).append('-').append(i).append("\",\"l")
+                                .append(layer - 1).append('-').append((i + 1) % width).append("\"]");
+                    }
+                    tasks.append('}');
+                }
+            }
+            WorkerClient client = registered("many", width);
+            UUID run = startRun("{\"name\":\"many-" + UUID.randomUUID().toString().substring(0, 8) + "\",\"tasks\":["
+                    + tasks + "]}");
+            List<JsonNode> roots = new ArrayList<>();
+            while (roots.size() < width) {
+                roots.add(claimTaskOf(client, run));
+            }
+            try (ExecutorService threads = Executors.newVirtualThreadPerTaskExecutor()) {
+                CountDownLatch start = new CountDownLatch(1);
+                List<Future<String>> results = new ArrayList<>();
+                for (JsonNode root : roots) {
+                    boolean fails = Integer.parseInt(root.path("taskKey").asText().substring(3)) % 2 == 0;
+                    results.add(threads.submit(() -> {
+                        start.await();
+                        String result = fails ? client.fail(root, "handler_error", "boom").result()
+                                : client.complete(root, "1").result();
+                        return result.equals(fails ? "dead" : "succeeded") ? "as expected" : result;
+                    }));
+                }
+                start.countDown();
+                for (Future<String> result : results) {
+                    assertThat(result.get(30, TimeUnit.SECONDS)).isEqualTo("as expected");
+                }
+            }
+            // Every task of the second layer has one failed parent, so nothing below the roots can run.
+            assertThat(jdbc.queryForList("SELECT state || ' ' || count(*) FROM task_instance WHERE run_id = ? GROUP BY state "
+                    + "ORDER BY state", String.class, run)).containsExactly("DEAD 6", "SUCCEEDED 6", "UPSTREAM_FAILED 36");
+            assertThat(jdbc.queryForObject("SELECT state FROM run WHERE id = ?", String.class, run)).isEqualTo("FAILED");
+        }
     }
 
     @Test
