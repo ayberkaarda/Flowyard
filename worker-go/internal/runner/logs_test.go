@@ -518,3 +518,24 @@ func (b *lockedBuffer) String() string {
 	defer b.mu.Unlock()
 	return b.buf.String()
 }
+
+// A handler that logs enough lines to wake the sender and returns at once: both signals are there when the sender looks.
+func TestAnEndedTaskKeepsItsLinesForTheOutcomeAlsoWhenTheBufferHadCalled(t *testing.T) {
+	for i := range 50 {
+		api := talkingAPI("log-seq")
+		r := newRunner(api, time.Second)
+		r.session = api.session
+		l := &taskLog{runner: r, run: &running{task: api.tasks[0]}, deadline: time.Now().Add(time.Minute),
+			full: make(chan struct{}, 1), closing: make(chan struct{}), closed: make(chan struct{})}
+		l.ctx, l.abort = context.WithCancelCause(context.Background())
+		for range flushLines {
+			l.add("INFO", "x")
+		}
+		l.close(100)
+		l.send()
+		if calls := len(api.snapshot().logCalls); calls > 0 || l.buffered() != flushLines {
+			t.Fatalf("round %d: %d calls, %d of %d lines left for the outcome", i, calls, l.buffered(), flushLines)
+		}
+		l.abort(errTaskOver)
+	}
+}

@@ -197,6 +197,13 @@ func (l *taskLog) send() {
 		case <-timer.C:
 		case <-l.full:
 		}
+		// The select picks any case that is ready: a task that has ended decides what is left for its outcome.
+		select {
+		case <-l.closing:
+			l.sendAllBut(l.keep)
+			return
+		default:
+		}
 		if l.sendAllBut(0) {
 			l.sendAllBut(l.keep)
 			return
