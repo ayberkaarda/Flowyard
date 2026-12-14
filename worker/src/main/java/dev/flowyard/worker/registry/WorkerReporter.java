@@ -45,14 +45,16 @@ public final class WorkerReporter implements SmartLifecycle {
 
     /**
      * The whole row every time: the table is unlogged and may be emptied under a running worker. All times come from
-     * the database clock; the worker sends how long ago it started.
+     * the database clock; the worker sends how long ago it started. An ended row stays as it is: a report the client
+     * gave up on may still be waiting in the server and commit after the goodbye.
      */
     static final String REPORT = """
             INSERT INTO worker_process (incarnation, worker_id, kind, version, handlers, concurrency, report_millis,
                                         started_at, last_seen, ended_at)
             VALUES (?, ?, 'java', ?, ?, ?, ?, now() - ? * interval '1 millisecond', now(),
                     CASE WHEN ? THEN now() END)
-            ON CONFLICT (incarnation) DO UPDATE SET last_seen = EXCLUDED.last_seen, ended_at = EXCLUDED.ended_at""";
+            ON CONFLICT (incarnation) DO UPDATE SET last_seen = EXCLUDED.last_seen, ended_at = EXCLUDED.ended_at
+            WHERE worker_process.ended_at IS NULL""";
 
     private final UUID incarnation = UUID.randomUUID();
     private final long startedAt = System.nanoTime();

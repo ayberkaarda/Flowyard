@@ -120,6 +120,22 @@ class WorkerReporterIT {
     }
 
     @Test
+    void aReportThatCommitsAfterTheGoodbyeDoesNotReviveTheRow() throws Exception {
+        WorkerReporter reporter = reporter("r-late", FAST);
+        reporter.start();
+        await("the first report", () -> rows("worker_id = 'r-late'") == 1);
+        reporter.stop();
+        Map<String, Object> ended = jdbc.queryForMap("SELECT last_seen, ended_at FROM worker_process"
+                + " WHERE worker_id = 'r-late'");
+        assertThat(ended.get("ended_at")).isNotNull();
+
+        jdbc.update(WorkerReporter.REPORT, reporter.incarnation(), "r-late", null, new String[] {"echo"}, 3, 100, 0L,
+                false);
+        assertThat(jdbc.queryForMap("SELECT last_seen, ended_at FROM worker_process WHERE worker_id = 'r-late'"))
+                .isEqualTo(ended);
+    }
+
+    @Test
     void theRowComesBackWholeAfterTheTableWasEmptied() throws Exception {
         reporter("r-refill", FAST).start();
         await("the first report", () -> rows("worker_id = 'r-refill'") == 1);
