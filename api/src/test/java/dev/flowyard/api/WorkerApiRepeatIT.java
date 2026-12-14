@@ -145,12 +145,14 @@ class WorkerApiRepeatIT extends WorkerApiITBase {
     @Test
     void aNumberedBatchIsWrittenOnceOnAnyReplica() {
         WorkerClient client = registered("seq", 1);
+        // Started before the claim: the lease must not run out meanwhile.
+        WorkerClient other = onAnotherReplica(client);
         JsonNode task = claimTaskOf(client, startOneTask("echo", "1", null));
 
         Response first = client.logs(task, 1, List.of("a", "b"));
         assertThat(first.body().path("written").asInt()).isEqualTo(2);
         assertThat(first.body().has("replayed")).isFalse();
-        for (WorkerClient again : List.of(client, onAnotherReplica(client))) {
+        for (WorkerClient again : List.of(client, other)) {
             Response repeat = again.logs(task, 1, List.of("a", "b"));
             assertThat(repeat.result()).isEqualTo("written");
             assertThat(replayed(repeat)).isTrue();
@@ -262,11 +264,41 @@ class WorkerApiRepeatIT extends WorkerApiITBase {
         assertThat(lines(task)).containsExactly("before", "meanwhile");
     }
 
+    /** The same with a real failure that schedules a retry: both calls are answered, and the late lines are refused. */
+    @Test
+    void aBatchThatMeetsAScheduledRetryIsRefusedAndHoldsNothingUp() throws Exception {
+        WorkerClient client = registered("meets", 1);
+        JsonNode task = claimTaskOf(client, startOneTask("echo", "1", "\"maxAttempts\":2,\"backoffMillis\":60000"));
+        assertThat(client.logs(task, 1, List.of("before")).result()).isEqualTo("written");
+        Future<Response> failure;
+        Future<Response> batch;
+        try (Connection holder = connection()) {
+            holder.setAutoCommit(false);
+            try (PreparedStatement lock = holder.prepareStatement(
+                    "SELECT 1 FROM worker_lease_receipt WHERE lease_token = ?::uuid FOR UPDATE")) {
+                lock.setString(1, task.path("leaseToken").asText());
+                lock.execute();
+            }
+            // Stops the failure at its last statement, with the task locked and its retry written.
+            failure = threads.submit(() -> client.fail(task, "handler_error", "boom"));
+            awaitLockWaiters(1);
+            batch = threads.submit(() -> client.logs(task, 2, List.of("late")));
+            awaitLockWaiters(2);
+            holder.commit();
+        }
+        Response failed = failure.get(30, TimeUnit.SECONDS);
+        assertThat(failed.result()).isEqualTo("retry_scheduled");
+        assertThat(replayed(failed)).isFalse();
+        assertThat(batch.get(30, TimeUnit.SECONDS).result()).isEqualTo("lease_lost");
+        assertThat(lines(task)).hasSize(2).first().isEqualTo("before");
+    }
+
     // ---- Failed attempts ----
 
     @Test
     void aRepeatedFailureGetsTheFirstAnswerOnAnyReplica() {
         WorkerClient client = registered("retry", 1);
+        WorkerClient other = onAnotherReplica(client);
         JsonNode task = claimTaskOf(client, startOneTask("echo", "1", "\"maxAttempts\":3"));
         Response first = client.fail(task, "handler_error", "boom", List.of("why"));
         assertThat(first.result()).isEqualTo("retry_scheduled");
@@ -275,7 +307,7 @@ class WorkerApiRepeatIT extends WorkerApiITBase {
                 + "WHERE lease_token = ?::uuid", task.path("leaseToken").asText());
 
         // The first call decides: the kind and the error of a repeat change nothing.
-        Response second = onAnotherReplica(client).fail(task, "timeout", "another text", List.of("why"));
+        Response second = other.fail(task, "timeout", "another text", List.of("why"));
         sleep(50);
         Response third = client.complete(task, "1", List.of("why"));
         for (Response repeat : List.of(second, third)) {
