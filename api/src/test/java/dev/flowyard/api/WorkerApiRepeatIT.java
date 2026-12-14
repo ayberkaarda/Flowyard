@@ -470,6 +470,21 @@ class WorkerApiRepeatIT extends WorkerApiITBase {
         assertThat(lines(task)).hasSize(2).first().isEqualTo("carried");
     }
 
+    /**
+     * The database failed a first completion and also the release after it, which had stored the lines already: the
+     * task still runs, and the repeat records the success without them.
+     */
+    @Test
+    void aSuccessWhoseLinesAreAlreadyStoredIsRecordedWithoutThem() {
+        WorkerClient client = registered("stored", 1);
+        JsonNode task = claimTaskOf(client, startOneTask("echo", "1", null));
+        assertThat(client.logs(task, 1, List.of("carried")).result()).isEqualTo("written");
+        jdbc.update("UPDATE worker_lease_receipt SET log_seq = 2147483647 WHERE lease_token = ?::uuid",
+                task.path("leaseToken").asText());
+        assertThat(client.complete(task, "1", List.of("carried")).result()).isEqualTo("succeeded");
+        assertThat(lines(task)).containsExactly("carried", "attempt 1 succeeded");
+    }
+
     /** More lines than a success takes into its transaction, or a fan-out: written first, and still only once. */
     @Test
     void manyLinesAndTheLinesOfAFanOutSourceAreWrittenOnceToo() throws Exception {

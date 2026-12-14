@@ -4,6 +4,7 @@ import dev.flowyard.api.workerapi.WorkerApiService.LogLine;
 import dev.flowyard.common.execution.AttemptFailures.Outcome;
 import dev.flowyard.common.execution.AttemptFailures.Result;
 import dev.flowyard.worker.exec.ClaimedTask;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
@@ -14,10 +15,11 @@ import org.springframework.jdbc.core.simple.JdbcClient;
  * 27). {@code worker_lease_receipt} holds one row per lease that needed one: the number of its last log batch, which
  * commits with the batch's lines, and the retry policy's answer, which commits with the failed attempt.
  *
- * <p>Lock order: the task row before the receipt, as in the transaction of a failed attempt, which locks the task
- * {@code FOR UPDATE} and writes the receipt last. A numbered batch therefore takes the key share lock that the foreign
- * key of {@code task_log} needs anyway before it touches the receipt; the other way round the two could wait for each
- * other.
+ * <p>Lock order: the task row before the receipt, as in the transaction of a failed attempt, which writes the receipt
+ * last. One that schedules a retry locks the task {@code FOR UPDATE}, so a numbered batch takes the key share lock that
+ * the foreign key of {@code task_log} needs anyway before it touches the receipt; the other way round the two could
+ * wait for each other. A last attempt locks the task {@code FOR NO KEY UPDATE}, which lets the batch through to the
+ * receipt: it waits there and can store its lines right after the failure.
  */
 final class LeaseReceipts {
 
@@ -82,12 +84,17 @@ final class LeaseReceipts {
             SELECT (SELECT count(*) FROM task) AS fenced, (SELECT count(*) FROM written) AS written"""
             .formatted(WITHOUT_FLUSH_WAIT, RUNNING_LEASE, LINES);
 
-    /** Inside the completion transaction, whose fenced update has just locked the task's row. */
+    /**
+     * Inside the completion transaction, whose fenced update has just locked the task's row. All but the last line are
+     * left out when an earlier call of the lease stored them as the outcome batch: it could not record its outcome.
+     */
     private static final String INSERT_WITH_OUTCOME = """
             INSERT INTO task_log (task_instance_id, attempt, level, message)
             SELECT CAST(:id AS uuid), CAST(:attempt AS int), l.level, l.message
             FROM %s
-            ORDER BY l.n""".formatted(LINES);
+            WHERE l.n = :last OR NOT EXISTS (SELECT 1 FROM worker_lease_receipt r
+                                             WHERE r.lease_token = :token AND r.log_seq = %d)
+            ORDER BY l.n""".formatted(LINES, OUTCOME_BATCH);
 
     private static final String RECORD_FAILURE = """
             INSERT INTO worker_lease_receipt (lease_token, task_id, worker_id, attempt, outcome, max_attempts, retry_at)
@@ -129,11 +136,17 @@ final class LeaseReceipts {
                 .single();
     }
 
-    /** Inserts lines as part of the completion transaction under way on this thread. */
-    void insertWithOutcome(ClaimedTask task, List<LogLine> lines) {
-        jdbc.sql(INSERT_WITH_OUTCOME)
-                .param("id", task.id()).param("attempt", task.attempt())
-                .param("levels", levels(lines)).param("messages", messages(lines)).update();
+    /**
+     * Inserts the carried lines and the line about the outcome as part of the completion transaction under way on this
+     * thread. {@code false}: an earlier call had stored the carried lines already, only the last one was inserted.
+     */
+    boolean insertWithOutcome(ClaimedTask task, List<LogLine> carried, LogLine outcome) {
+        List<LogLine> lines = new ArrayList<>(carried);
+        lines.add(outcome);
+        return jdbc.sql(INSERT_WITH_OUTCOME)
+                .param("id", task.id()).param("token", task.leaseToken()).param("attempt", task.attempt())
+                .param("last", lines.size())
+                .param("levels", levels(lines)).param("messages", messages(lines)).update() == lines.size();
     }
 
     /** Records a failed attempt as part of its transaction. */
