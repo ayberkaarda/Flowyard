@@ -1,0 +1,113 @@
+import { useQuery } from '@tanstack/react-query';
+import { workerConnection, type WorkerConnection } from '../domain/worker';
+import { ApiError, apiGet } from './client';
+import { arr, obj } from './normalize';
+
+export type WorkerState = 'live' | 'lost' | 'ended' | 'unregistered';
+
+/** One worker process as GET /workers lists it. Fields the registry does not know are null. */
+export interface WorkerEntry {
+  workerId: string;
+  /** From the table, never from the worker. Derived from the id when an older answer lacks it. */
+  connection: WorkerConnection;
+  /** An untrusted label for remote workers. */
+  kind: string | null;
+  version: string | null;
+  credential: string | null;
+  state: WorkerState;
+  duplicateId: boolean;
+  concurrency: number | null;
+  /** Null when the count was given up (a stall) or the worker is not registered. */
+  runningTasks: number | null;
+  handlers: string[];
+  startedAt: string | null;
+  lastSeenAt: string | null;
+  /** How old the last report was when the API answered. */
+  lastSeenAgoMillis: number | null;
+  expiresAfterMillis: number | null;
+  endedAt: string | null;
+}
+
+export interface WorkersSnapshot {
+  sampledAt: string | null;
+  /** The API cut the list at its cap; live workers come first, so the missing ones are the oldest. */
+  truncated: boolean;
+  workers: WorkerEntry[];
+  /** Client clock (ms) when the answer arrived: ages are counted from here. */
+  receivedAt: number;
+}
+
+export const workerKeys = {
+  snapshot: ['workers'] as const,
+};
+
+/** The Workers view looks every 5 s; the run detail reads once and lets the answer go stale after 30 s. */
+export const WORKERS_POLL_MS = 5000;
+export const WORKERS_STALE_MS = 30_000;
+
+const STATES: readonly WorkerState[] = ['live', 'lost', 'ended', 'unregistered'];
+
+const str = (v: unknown): string | null => (typeof v === 'string' && v !== '' ? v : null);
+const count = (v: unknown): number | null => (typeof v === 'number' && Number.isInteger(v) && v >= 0 ? v : null);
+const millis = (v: unknown): number | null => (typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : null);
+
+function toWorkerEntry(raw: unknown): WorkerEntry | null {
+  const o = obj(raw);
+  const workerId = str(o.workerId);
+  if (!workerId) return null;
+  // A state this build does not know is not shown as live.
+  const state = STATES.find((s) => s === o.state) ?? 'lost';
+  const connection: WorkerConnection = o.connection === 'database' || o.connection === 'worker-api' ? o.connection : workerConnection(workerId);
+  const concurrency = count(o.concurrency);
+  return {
+    workerId,
+    connection,
+    kind: str(o.kind),
+    version: str(o.version),
+    credential: str(o.credential),
+    state,
+    duplicateId: o.duplicateId === true,
+    concurrency: concurrency !== null && concurrency > 0 ? concurrency : null,
+    runningTasks: count(o.runningTasks),
+    handlers: arr(o.handlers).filter((h): h is string => typeof h === 'string' && h !== ''),
+    startedAt: str(o.startedAt),
+    lastSeenAt: str(o.lastSeenAt),
+    lastSeenAgoMillis: millis(o.lastSeenAgoMillis),
+    expiresAfterMillis: millis(o.expiresAfterMillis),
+    endedAt: str(o.endedAt),
+  };
+}
+
+export function toWorkersSnapshot(raw: unknown, receivedAt: number = Date.now()): WorkersSnapshot {
+  const o = obj(raw);
+  return {
+    sampledAt: str(o.sampledAt),
+    truncated: o.truncated === true,
+    workers: arr(o.workers)
+      .map(toWorkerEntry)
+      .filter((w): w is WorkerEntry => w !== null),
+    receivedAt,
+  };
+}
+
+/** One read of /workers. `null` means this API has no such endpoint (an older build). */
+export async function fetchWorkers(signal?: AbortSignal): Promise<WorkersSnapshot | null> {
+  try {
+    const raw = await apiGet('/workers', signal);
+    return toWorkersSnapshot(raw, Date.now());
+  } catch (error) {
+    if (error instanceof ApiError && error.status === 404) return null;
+    throw error;
+  }
+}
+
+/** `poll` is on for the Workers view only; elsewhere the answer is read once and goes stale after 30 s. */
+export function useWorkers(options: { poll?: boolean } = {}) {
+  return useQuery({
+    queryKey: workerKeys.snapshot,
+    queryFn: ({ signal }) => fetchWorkers(signal),
+    refetchInterval: (query) => (options.poll && !(query.state.status === 'success' && query.state.data === null) ? WORKERS_POLL_MS : false),
+    staleTime: options.poll ? 0 : WORKERS_STALE_MS,
+    retry: false,
+  });
+}
