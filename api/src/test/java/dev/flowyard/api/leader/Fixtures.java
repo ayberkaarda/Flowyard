@@ -4,9 +4,15 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
 import java.util.UUID;
+import java.util.function.Supplier;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.datasource.DataSourceTransactionManager;
+import org.springframework.transaction.support.TransactionTemplate;
 
-/** Rows for the leader-only job tests, written directly (no API): expired leases and runs the sweep repairs. */
+/**
+ * Rows for the leader-only job tests, written directly (no API): expired leases and runs the sweep repairs. A run commits
+ * together with its tasks and edges: a sweep that saw a part of it would finish the run, one repair too many.
+ */
 public final class Fixtures {
 
     private Fixtures() {
@@ -26,8 +32,17 @@ public final class Fixtures {
                 + "RETURNING id", UUID.class, "fixture-" + UUID.randomUUID());
     }
 
+    private static <T> T inOneTransaction(JdbcTemplate jdbc, Supplier<T> rows) {
+        return new TransactionTemplate(new DataSourceTransactionManager(jdbc.getDataSource()))
+                .execute(status -> rows.get());
+    }
+
     /** One RUNNING run with {@code n} RUNNING tasks whose leases expired, held by worker {@code gone}. */
     public static UUID expiredLeases(JdbcTemplate jdbc, int n, int maxAttempts) {
+        return inOneTransaction(jdbc, () -> insertExpiredLeases(jdbc, n, maxAttempts));
+    }
+
+    private static UUID insertExpiredLeases(JdbcTemplate jdbc, int n, int maxAttempts) {
         UUID run = jdbc.queryForObject("INSERT INTO run (workflow_def_id, state) VALUES (?, 'RUNNING') RETURNING id",
                 UUID.class, workflow(jdbc));
         jdbc.update("""
@@ -44,6 +59,10 @@ public final class Fixtures {
      * finish), the other half a SUCCEEDED parent and a PENDING child (the child must be promoted).
      */
     public static List<UUID> repairableRuns(JdbcTemplate jdbc, int n) {
+        return inOneTransaction(jdbc, () -> insertRepairableRuns(jdbc, n));
+    }
+
+    private static List<UUID> insertRepairableRuns(JdbcTemplate jdbc, int n) {
         UUID workflow = workflow(jdbc);
         List<UUID> runs = new java.util.ArrayList<>();
         for (int i = 0; i < n; i++) {

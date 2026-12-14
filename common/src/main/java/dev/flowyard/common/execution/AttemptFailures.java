@@ -201,7 +201,6 @@ public final class AttemptFailures {
         jdbc.sql(ExecutionSql.LOCK_RUN).param("runId", attempt.runId()).query().listOfRows();
         jdbc.sql(ExecutionSql.LOCK_TASK_AND_DESCENDANTS)
                 .param("runId", attempt.runId())
-                .param("id", attempt.taskId())
                 .param("taskKey", taskKey)
                 .query().listOfRows();
         Optional<Map<String, Object>> row = jdbc.sql(ExecutionSql.CHECK_FAILED_ATTEMPT)

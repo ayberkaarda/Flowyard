@@ -401,6 +401,73 @@ class CompletionLockingIT extends ExecutionIT {
         }
     }
 
+    /**
+     * Many last attempts of one run end at once, over a graph whose failures share most of their descendants, while
+     * siblings succeed, leases expire, dead tasks are requeued, the sweep runs and, in some rounds, the run is
+     * cancelled.
+     */
+    @Test
+    void manyLastAttemptFailuresOfOneRunRaceEveryOtherWriter() throws Exception {
+        long deadlocksBefore = deadlocks();
+        List<UUID> runs = new ArrayList<>();
+        for (int round = 0; round < 10; round++) {
+            int width = 24;
+            List<Spec> specs = new ArrayList<>();
+            for (int layer = 0; layer < 5; layer++) {
+                for (int i = 0; i < width; i++) {
+                    specs.add(layer == 0 ? Spec.of("l0-" + i, "echo", "{}") : Spec.of("l" + layer + "-" + i, "echo", "{}",
+                            "l" + (layer - 1) + "-" + i, "l" + (layer - 1) + "-" + (i + 1) % width));
+                }
+            }
+            UUID runId = createRun(specs);
+            runs.add(runId);
+            List<ClaimedTask> roots = new ArrayList<>(claimOwn(runId, width));
+            java.util.Collections.shuffle(roots);
+            List<ClaimedTask> abandoned = roots.subList(16, width);
+            for (ClaimedTask task : abandoned) {
+                jdbc.update("UPDATE task_instance SET lease_until = now() - interval '1 second' WHERE id = ?", task.id());
+            }
+            boolean cancel = round % 3 == 2;
+            CountDownLatch start = new CountDownLatch(1);
+            List<Future<?>> writers = new ArrayList<>();
+            for (int i = 0; i < 16; i++) {
+                ClaimedTask task = roots.get(i);
+                boolean fails = i % 2 == 0;
+                writers.add(async(() -> {
+                    start.await();
+                    if (fails) {
+                        store.fail(task, FailureKind.HANDLER_ERROR, "boom");
+                        return plainTx.execute(s -> task.hashCode() % 2 == 0 ? deadLetters.requeue(task.id()) : null);
+                    }
+                    return store.succeed(task, null);
+                }));
+            }
+            for (int i = 0; i < 2; i++) {
+                writers.add(async(() -> {
+                    start.await();
+                    return reaper().reap();
+                }));
+                writers.add(async(() -> {
+                    start.await();
+                    return plainTx.execute(s -> runSweep.sweep(runId));
+                }));
+            }
+            if (cancel) {
+                writers.add(async(() -> {
+                    start.await();
+                    return plainTx.execute(s -> cancellation.cancel(runId));
+                }));
+            }
+            start.countDown();
+            for (Future<?> writer : writers) {
+                writer.get(WAIT.toSeconds(), TimeUnit.SECONDS);
+            }
+            assertThat(runState(runId)).as("round %d", round).isIn("FAILED", "CANCELLED", "RUNNING");
+            assertInvariants(List.of(runId), round);
+        }
+        assertThat(deadlocks() - deadlocksBefore).as("deadlocks detected by PostgreSQL").isZero();
+    }
+
     // ---- 8. Stale completion vs reaper on the last attempt. ----
 
     @Test

@@ -3,13 +3,8 @@ package dev.flowyard.worker.exec;
 import static org.assertj.core.api.Assertions.assertThat;
 
 import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
-import com.zaxxer.hikari.HikariConfig;
-import com.zaxxer.hikari.HikariDataSource;
 import dev.flowyard.common.execution.ExecutionSql;
 import java.sql.Connection;
-import java.sql.ResultSet;
-import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -24,21 +19,15 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
-import org.flywaydb.core.Flyway;
-import org.junit.jupiter.api.AfterAll;
-import org.junit.jupiter.api.BeforeAll;
-import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
-import org.springframework.jdbc.core.JdbcTemplate;
 
 /**
  * The statements of the success path (ADR 0004, "Amendment: statement forms") against the forms they replaced: the same rows,
  * locked in the same order, at a cost that does not follow the size of the run, whatever the table statistics say.
- * Uses a database of its own, because the statistics are part of each case.
  */
 @Timeout(value = 5, unit = TimeUnit.MINUTES)
-class CompletionPlanIT {
+class CompletionPlanIT extends StatementPlans {
 
     /** LOCK_COMPLETION before the rewrite. */
     private static final String OLD_LOCK = """
@@ -62,128 +51,6 @@ class CompletionPlanIT {
 
     /** More than any completion with few neighbours needs, far less than the edges or tasks of a large run. */
     private static final int BUFFER_LIMIT = 120;
-
-    private static HikariDataSource dataSource;
-    private static JdbcTemplate jdbc;
-    private static final UUID DEFINITION = UUID.randomUUID();
-
-    private final ObjectMapper mapper = new ObjectMapper();
-
-    @BeforeAll
-    static void createDatabase() {
-        new JdbcTemplate(ExecutionIT.DATA_SOURCE).execute("CREATE DATABASE completion_plan");
-        HikariConfig config = new HikariConfig();
-        config.setJdbcUrl(ExecutionIT.POSTGRES.getJdbcUrl().replaceFirst("/[^/?]+(\\?|$)", "/completion_plan$1"));
-        config.setUsername(ExecutionIT.POSTGRES.getUsername());
-        config.setPassword(ExecutionIT.POSTGRES.getPassword());
-        config.setMaximumPoolSize(6);
-        // A bad plan must fail the test, not hang it.
-        config.setConnectionInitSql("SET statement_timeout = '60s'");
-        dataSource = new HikariDataSource(config);
-        Flyway.configure().dataSource(dataSource)
-                .locations("filesystem:" + System.getProperty("flowyard.migrations")).load().migrate();
-        jdbc = new JdbcTemplate(dataSource);
-        // Statistics change only where a test says so.
-        jdbc.execute("ALTER TABLE task_instance SET (autovacuum_enabled = false)");
-        jdbc.execute("ALTER TABLE task_edge SET (autovacuum_enabled = false)");
-    }
-
-    @AfterAll
-    static void dropDatabase() {
-        dataSource.close();
-        new JdbcTemplate(ExecutionIT.DATA_SOURCE).execute("DROP DATABASE completion_plan");
-    }
-
-    @BeforeEach
-    void emptyTables() {
-        jdbc.execute("TRUNCATE run, workflow_def CASCADE");
-        jdbc.update("INSERT INTO workflow_def (id, name, version, definition) VALUES (?, 'plans', 1, '{}')",
-                DEFINITION);
-    }
-
-    // ---- fixtures ----
-
-    /** {@code count} finished runs of two tasks and one edge each: what most tables consist of. */
-    private void smallRuns(int count) {
-        jdbc.update("""
-                WITH r AS (INSERT INTO run (id, workflow_def_id, state, tenant, priority)
-                           SELECT gen_random_uuid(), ?, 'SUCCEEDED', 't', 5 FROM generate_series(1, ?) RETURNING id),
-                     t AS (INSERT INTO task_instance (run_id, task_key, handler, state, tenant, priority)
-                           SELECT r.id, k, 'echo', 'SUCCEEDED', 't', 5 FROM r, (VALUES ('t0'), ('t1')) v (k)
-                           RETURNING run_id)
-                INSERT INTO task_edge (run_id, parent_key, child_key) SELECT DISTINCT run_id, 't0', 't1' FROM t""",
-                DEFINITION, count);
-    }
-
-    /**
-     * A run of tasks {@code t0..} in the given state with the edges a query of {@code (parent, child)} numbers
-     * yields.
-     */
-    private UUID run(int tasks, String state, String edges) {
-        UUID id = UUID.randomUUID();
-        jdbc.update("INSERT INTO run (id, workflow_def_id, state, tenant, priority) VALUES (?, ?, 'RUNNING', 't', 5)",
-                id, DEFINITION);
-        jdbc.update("""
-                INSERT INTO task_instance (run_id, task_key, handler, state, tenant, priority)
-                SELECT ?, 't' || g, 'echo', ?, 't', 5 FROM generate_series(0, ?) g""", id, state, tasks - 1);
-        if (edges != null) {
-            jdbc.update("INSERT INTO task_edge (run_id, parent_key, child_key) SELECT ?, 't' || p, 't' || c FROM ("
-                    + edges + ") e (p, c)", id);
-        }
-        return id;
-    }
-
-    private UUID id(UUID runId, String key) {
-        return jdbc.queryForObject("SELECT id FROM task_instance WHERE run_id = ? AND task_key = ?", UUID.class,
-                runId, key);
-    }
-
-    private static void analyze() {
-        jdbc.execute("ANALYZE task_instance");
-        jdbc.execute("ANALYZE task_edge");
-    }
-
-    private static String literal(String sql, UUID runId, UUID id, String key) {
-        return sql.replace(":runId", "'" + runId + "'::uuid").replace(":id", "'" + id + "'::uuid")
-                .replace(":taskKey", "'" + key + "'::text");
-    }
-
-    private static String prepared(String sql) {
-        return "PREPARE p(uuid, uuid, text) AS " + sql.replace(":runId", "$1").replace(":id", "$2")
-                .replace(":taskKey", "$3");
-    }
-
-    /** The plan of one execution, rolled back; {@code mode}: {@code custom} or {@code generic}. */
-    private JsonNode explain(String sql, String mode, UUID runId, String key) throws Exception {
-        UUID id = id(runId, key);
-        try (Connection c = dataSource.getConnection(); Statement s = c.createStatement()) {
-            c.setAutoCommit(false);
-            try {
-                s.execute("SET LOCAL plan_cache_mode = force_" + mode + "_plan");
-                s.execute("SET LOCAL session_replication_role = replica");
-                // Every statement takes the same three parameters, used or not.
-                s.execute(prepared(sql.contains(":id") ? sql : sql + " AND CAST(:id AS uuid) IS NOT NULL"));
-                try (ResultSet rs = s.executeQuery("EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) EXECUTE p('" + runId + "', '"
-                        + id + "', '" + key + "')")) {
-                    rs.next();
-                    return mapper.readTree(rs.getString(1)).path(0).path("Plan");
-                }
-            } finally {
-                c.rollback();
-                s.execute("DEALLOCATE ALL");
-                c.commit();
-            }
-        }
-    }
-
-    private static long buffers(JsonNode plan) {
-        return plan.path("Shared Hit Blocks").asLong() + plan.path("Shared Read Blocks").asLong();
-    }
-
-    private static void collect(JsonNode node, List<JsonNode> into) {
-        into.add(node);
-        node.path("Plans").forEach(child -> collect(child, into));
-    }
 
     // ---- cost ----
 
@@ -278,38 +145,6 @@ class CompletionPlanIT {
 
     // ---- the same rows in the same order ----
 
-    /** A random DAG: an edge from a lower to a higher number with probability {@code p}. */
-    private UUID randomGraph(Random random, int tasks, double p) {
-        UUID runId = run(tasks, "PENDING", null);
-        List<Object[]> edges = new ArrayList<>();
-        for (int a = 0; a < tasks; a++) {
-            for (int b = a + 1; b < tasks; b++) {
-                if (random.nextDouble() < p) {
-                    edges.add(new Object[] {runId, "t" + a, "t" + b});
-                }
-            }
-        }
-        jdbc.batchUpdate("INSERT INTO task_edge (run_id, parent_key, child_key) VALUES (?, ?, ?)", edges);
-        String[] states = {"PENDING", "PENDING", "READY", "SUCCEEDED", "SUCCEEDED", "SUCCEEDED", "SUCCEEDED", "DEAD",
-            "UPSTREAM_FAILED", "CANCELLED"};
-        List<Object[]> updates = new ArrayList<>();
-        for (int i = 0; i < tasks; i++) {
-            updates.add(new Object[] {states[random.nextInt(states.length)], runId, "t" + i});
-        }
-        jdbc.batchUpdate("UPDATE task_instance SET state = ? WHERE run_id = ? AND task_key = ?", updates);
-        return runId;
-    }
-
-    private static List<UUID> ids(Statement s, String sql) throws SQLException {
-        List<UUID> out = new ArrayList<>();
-        try (ResultSet rs = s.executeQuery(sql)) {
-            while (rs.next()) {
-                out.add(rs.getObject(1, UUID.class));
-            }
-        }
-        return out;
-    }
-
     @Test
     void locksTheSameRowsInTheSameOrderAndPromotesTheSameTasksOnRandomGraphs() throws Exception {
         long seed = new Random().nextLong();
@@ -394,15 +229,6 @@ class CompletionPlanIT {
             }
         } finally {
             threads.shutdownNow();
-        }
-    }
-
-    private static void awaitLockWait(int pid) throws InterruptedException {
-        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(20);
-        while (!Boolean.TRUE.equals(jdbc.queryForObject("SELECT coalesce(bool_or(wait_event_type = 'Lock'), false) "
-                + "FROM pg_stat_activity WHERE pid = ?", Boolean.class, pid))) {
-            assertThat(System.nanoTime()).as("backend %d waits for a row lock", pid).isLessThan(deadline);
-            Thread.sleep(5);
         }
     }
 
