@@ -178,7 +178,11 @@ public class WorkerAuthFilter extends OncePerRequestFilter {
         }
 
         synchronized void giveBack() {
-            tokens = Math.min(burst, tokens + 1);
+            giveBack(1);
+        }
+
+        synchronized void giveBack(int n) {
+            tokens = Math.min(burst, tokens + n);
         }
 
         /** Takes {@code n} tokens if available (0), else the millis until they would be. */
