@@ -9,6 +9,7 @@ import dev.flowyard.worker.FlowyardWorkerApplication;
 import dev.flowyard.worker.handler.HandlerRegistry;
 import java.sql.Array;
 import java.sql.Connection;
+import java.sql.DriverManager;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.time.Duration;
@@ -272,13 +273,27 @@ class WorkerReporterIT {
     }
 
     @Test
-    void theReportSurvivesLostConnections() throws Exception {
-        try (ConfigurableApplicationContext worker = application("r-cut")) {
-            await("the first report", () -> rows("worker_id = 'r-cut'") == 1);
-            jdbc.queryForList("SELECT pg_terminate_backend(pid) FROM pg_stat_activity"
-                    + " WHERE application_name = 'flowyard-worker'");
-            Object cut = jdbc.queryForObject("SELECT now()", Object.class);
-            await("a report after the cut", () -> rows("worker_id = 'r-cut' AND last_seen > ?", cut) == 1);
+    void theReportsComeBackAfterADatabaseOutage() throws Exception {
+        String database = POSTGRES.getDatabaseName();
+        try (ConfigurableApplicationContext worker = application("r-outage",
+                "--spring.datasource.hikari.connection-timeout=300");
+                Connection outside = DriverManager.getConnection(
+                        POSTGRES.getJdbcUrl().replace("/" + database, "/postgres"), POSTGRES.getUsername(),
+                        POSTGRES.getPassword());
+                Statement s = outside.createStatement()) {
+            await("the first report", () -> rows("worker_id = 'r-outage'") == 1);
+            s.execute("ALTER DATABASE " + database + " ALLOW_CONNECTIONS false");
+            try {
+                s.execute("SELECT pg_terminate_backend(pid) FROM pg_stat_activity"
+                        + " WHERE application_name = 'flowyard-worker'");
+                // Several reports in a row get no connection.
+                Thread.sleep(1_500);
+                assertThat(rows("worker_id = 'r-outage' AND last_seen > now() - interval '1 second'")).isZero();
+            } finally {
+                s.execute("ALTER DATABASE " + database + " ALLOW_CONNECTIONS true");
+            }
+            await("a report after the outage", () -> rows("worker_id = 'r-outage' AND ended_at IS NULL"
+                    + " AND last_seen > now() - interval '1 second'") == 1);
             assertThat(worker.isActive()).isTrue();
         }
     }
