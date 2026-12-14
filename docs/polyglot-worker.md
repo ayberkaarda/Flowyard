@@ -68,7 +68,8 @@ lines". When the handler has ended, its last lines hold up the outcome for at mo
 to be sent, later ones are dropped. Against an API without `log-seq` a batch is sent once.
 
 A worker with free slots and nothing to claim polls with a growing delay (`pollMillis` to `maxPollMillis`). When one of
-its own successes made tasks claimable it claims at once, so the steps of a chain follow each other without that delay.
+its own successes made tasks claimable it claims at once, so the steps of a chain normally follow each other without
+that delay.
 
 ## Credentials
 

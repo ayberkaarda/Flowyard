@@ -248,7 +248,9 @@ func (r *Runner) claimLoop(ctx context.Context, stop <-chan struct{}, halt <-cha
 			}
 			break
 		}
-		// This claim finds whatever was made claimable up to now; a later signal is for the next one.
+		// The tasks behind the signals so far are committed, so this claim can find them, and one is enough for all of
+		// them; a later signal is for the next claim. It may still miss them: the server can be asking only one lane
+		// for a moment, or have given up on its claim locks. Then the next poll finds them.
 		select {
 		case <-r.wake:
 		default:
