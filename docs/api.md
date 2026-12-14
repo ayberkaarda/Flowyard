@@ -280,7 +280,7 @@ answers `404`.
 | `live` | Seen within `expiresAfterMillis`. |
 | `lost` | Not seen for longer, without having said goodbye (killed, paused or cut off). It turns `live` again when it is heard from, and is listed for 15 minutes otherwise. |
 | `ended` | Ended its registration itself, at `endedAt`. Listed for 15 minutes. |
-| `unregistered` | Holds `RUNNING` tasks, but the registry has no row to show for it. Everything the registry would supply is `null`. |
+| `unregistered` | Holds `RUNNING` tasks, but the registry has no row to show for it: a Java worker, or a busy remote worker after a database crash or failover, until its next claim. Everything the registry would supply is `null`. |
 
 - **Who is registered.** Remote workers are, through their session. Java workers do not report themselves yet: one is
   listed as `unregistered` while it holds tasks and is absent while it is idle, so a missing Java worker does not mean
@@ -288,11 +288,12 @@ answers `404`.
 - `connection`: `worker-api` for remote workers, `database` for workers that use PostgreSQL directly. It follows from
   where the worker is known, never from what it says. For remote workers `kind` and `version` are labels they chose.
 - `handlers`: the first 50 names in sorted order; `handlerCount` is how many the worker registered.
-- `expiresAfterMillis`: the silence after which the worker counts as lost; three heartbeat intervals for a session.
+- `expiresAfterMillis`: the silence after which the worker counts as lost; three heartbeat intervals for a session, by the
+  `flowyard.worker-api.heartbeat-interval` of the replica that answers, so all replicas need the same one.
   Compare it with `lastSeenAgoMillis`: both are measured on the database's clock, so a client needs no synchronised one.
 - `runningTasks`: the `RUNNING` tasks stored under the worker id, those of a lost worker included until the reaper takes
-  them back. It is `null` when the task table could not be read within 500 ms (for example during a
-  [database stall](#chaos)); unregistered workers are missing from that answer.
+  them back. It is `null` when they could not be counted, for example during a [database stall](#chaos): the count waits
+  at most 500 ms for the table's lock and runs at most 1 s. Unregistered workers are missing from that answer.
 - `duplicateId`: `true` when more than one live process reports this id. Each has its own entry, and `runningTasks` is the
   same in all of them, because a task stores the id only.
 - A lost or ended process is left out once a process with the same id that started later is live (a restart), and so is
@@ -300,7 +301,10 @@ answers `404`.
 - Order: live, unregistered, lost, ended; in each of them workers of the database first, then by `workerId`. At most 100
   registered entries per credential (its live ones first), so one credential with many instances does not push the other
   workers out, and at most 500 in all. `truncated` says that there were more.
-- `503` `unavailable` when the registry cannot be read within a second. A rolled-back or older API answers `404`.
+- `503` `unavailable` when the registry cannot be read. Its query may run for 1 s; the count follows with the times above,
+  and an answer that had to be cut can need one more query of up to 1 s. Each of them first needs a connection of the API's
+  pool, for which it waits up to the pool's `connection-timeout` (30 s by default), so with the pool used up the answer
+  can take that much longer. A rolled-back or older API answers `404`.
 
 ### Worker credentials
 
