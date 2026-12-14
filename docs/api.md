@@ -270,9 +270,14 @@ answers `404`.
    "credential": "compose", "state": "live", "duplicateId": false, "concurrency": 8, "runningTasks": 3,
    "handlers": ["collect", "echo", "fail.randomly", "sleep"], "handlerCount": 4, "startedAt": "...",
    "lastSeenAt": "...", "lastSeenAgoMillis": 4200, "expiresAfterMillis": 30000, "endedAt": null},
-  {"workerId": "worker-1", "connection": "database", "kind": null, "version": null, "credential": null,
+  {"workerId": "worker-1", "connection": "database", "kind": "java", "version": "0.1.0-SNAPSHOT", "credential": null,
+   "state": "live", "duplicateId": false, "concurrency": 8, "runningTasks": 2,
+   "handlers": ["collect", "echo", "fail.randomly", "http.call", "sleep"], "handlerCount": 5, "startedAt": "...",
+   "lastSeenAt": "...", "lastSeenAgoMillis": 6100, "expiresAfterMillis": 30000, "endedAt": null},
+  {"workerId": "worker-old", "connection": "database", "kind": null, "version": null, "credential": null,
    "state": "unregistered", "duplicateId": false, "concurrency": null, "runningTasks": 2, "handlers": null,
-   "handlerCount": null, "startedAt": null, "lastSeenAt": null, "lastSeenAgoMillis": null, "expiresAfterMillis": null, "endedAt": null}]}
+   "handlerCount": null, "startedAt": null, "lastSeenAt": null, "lastSeenAgoMillis": null,
+   "expiresAfterMillis": null, "endedAt": null}]}
 ```
 
 | `state` | Meaning |
@@ -280,16 +285,18 @@ answers `404`.
 | `live` | Seen within `expiresAfterMillis`. |
 | `lost` | Not seen for longer, without having said goodbye (killed, paused or cut off). It turns `live` again when it is heard from, and is listed for 15 minutes otherwise. |
 | `ended` | Ended its registration itself, at `endedAt`. Listed for 15 minutes. |
-| `unregistered` | Holds `RUNNING` tasks, but the registry has no row to show for it: a Java worker, or a busy remote worker after a database crash or failover, until its next claim. Everything the registry would supply is `null`. |
+| `unregistered` | Holds `RUNNING` tasks, but the registry has no row to show for it: a Java worker older than this feature, or a busy remote worker after a database crash or failover, until its next claim. Everything the registry would supply is `null`. |
 
-- **Who is registered.** Remote workers are, through their session. Java workers do not report themselves yet: one is
-  listed as `unregistered` while it holds tasks and is absent while it is idle, so a missing Java worker does not mean
-  that it is down.
+- **Who is registered.** Remote workers are, through their session. Java workers report themselves at start and every
+  `FLOWYARD_WORKER_REPORT_INTERVAL` (default `10s`), and say goodbye once they have drained, so a worker that is
+  shutting down stays `live` until its last task is done. A Java worker older than this feature does not report: it is
+  listed as `unregistered` while it holds tasks and is absent while it is idle.
 - `connection`: `worker-api` for remote workers, `database` for workers that use PostgreSQL directly. It follows from
   where the worker is known, never from what it says. For remote workers `kind` and `version` are labels they chose.
 - `handlers`: the first 50 names in sorted order; `handlerCount` is how many the worker registered.
-- `expiresAfterMillis`: the silence after which the worker counts as lost; three heartbeat intervals for a session, by the
-  `flowyard.worker-api.heartbeat-interval` of the replica that answers, so all replicas need the same one.
+- `expiresAfterMillis`: the silence after which the worker counts as lost: three report intervals for a Java worker, three
+  heartbeat intervals for a session, by the `flowyard.worker-api.heartbeat-interval` of the replica that answers, so all
+  replicas need the same one.
   Compare it with `lastSeenAgoMillis`: both are measured on the database's clock, so a client needs no synchronised one.
 - `runningTasks`: the `RUNNING` tasks stored under the worker id, those of a lost worker included until the reaper takes
   them back. It is `null` when they could not be counted, for example during a [database stall](#chaos): the count waits

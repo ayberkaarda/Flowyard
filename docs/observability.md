@@ -65,7 +65,7 @@ meters. All histograms publish buckets (`_bucket`, `_count`, `_sum`), so quantil
 | `flowyard_tasks{state}` | gauge | Task instances per state (`PENDING`, `READY`, `RUNNING`, `SUCCEEDED`, `DEAD`, `CANCELLED`, `UPSTREAM_FAILED`, `FAILED_RETRYABLE`). Every state has a series. Leader only. |
 | `flowyard_runs{state}` | gauge | Runs per state. Leader only. |
 | `flowyard_dead_letters` | gauge | Rows in the dead-letter queue. Leader only. |
-| `flowyard_workers{worker_kind}` | gauge | Live worker processes ([`GET /workers`](api.md#workers)): `go` and `other` for sessions of the worker API by the kind they registered with, `java` for processes registered by a direct database connection. No other label value exists, whatever a worker calls itself. Java workers do not register yet, so `java` is 0. Leader only. |
+| `flowyard_workers{worker_kind}` | gauge | Live worker processes ([`GET /workers`](api.md#workers)): `go` and `other` for sessions of the worker API by the kind they registered with, `java` for processes registered by a direct database connection. No other label value exists, whatever a worker calls itself. Java workers older than the registry do not register and are not counted. Leader only. |
 | `flowyard_reaper_reclaimed_total` | counter | Expired leases the lease reaper reclaimed (retried or dead-lettered). |
 | `flowyard_sweep_repairs_total` | counter | Repairs made by this replica's safety sweep (promotions, upstream failures, finished runs); grows on the leader only. |
 | `flowyard_retries_scheduled_total{kind}` | counter | Retries scheduled by the shared retry policy, by failure kind. The API counts `LEASE_EXPIRED` (reaper); workers count `HANDLER_ERROR` and `ATTEMPT_TIMEOUT`. Sum over jobs for the total. |
@@ -98,10 +98,11 @@ throughput, prefer `rate(flowyard_claimed_tasks_total[...])` over differences of
 steps of the slower interval. Both schedules run once when a term begins. A failed refresh keeps the last values.
 
 The registry tables are `UNLOGGED`: they are empty after a crash of the database server and after a failover to a
-standby. A remote worker registers again only when a claim tells it that its session is gone, and it claims only with a
-free slot; its heartbeats go on meanwhile and do not bring it back. `flowyard_workers` therefore misses a worker whose
-slots are all busy until its next claim, which takes as long as its shortest running task. An idle worker is back within
-seconds. An alert on this gauge needs a `for` longer than the usual tasks, or a second look at
+standby. A Java worker is back with its next report, within `FLOWYARD_WORKER_REPORT_INTERVAL` (10 s), however busy it is.
+A remote worker registers again only when a claim tells it that its session is gone, and it claims only with a
+free slot; its heartbeats go on meanwhile and do not bring it back. `flowyard_workers` therefore misses a remote
+worker whose slots are all busy until its next claim, which takes as long as its shortest running task. An idle one is
+back within seconds. An alert on this gauge needs a `for` longer than the usual tasks, or a second look at
 `flowyard_worker_slots_busy`, which the workers export themselves.
 
 The gauge and `GET /workers` judge a session by the `flowyard.worker-api.heartbeat-interval` of the replica that reads it,

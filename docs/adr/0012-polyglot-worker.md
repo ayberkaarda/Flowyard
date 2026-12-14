@@ -833,8 +833,8 @@ credential or a lease token.
 ## Dashboard behaviour
 
 No dashboard change in M8. A remote worker's id contains `:`, so the run detail already shows which tasks ran on a
-remote worker. The Workers view, a worker-kind label, the registry of Java workers and the chaos integration of
-remote workers are deferred; they will be designed as a visual artboard first.
+remote worker. The Workers view, a worker-kind label and the chaos integration of remote workers
+are deferred; they will be designed as a visual artboard first.
 
 ## Worker registry: `GET /workers`
 
@@ -842,10 +842,22 @@ Added after M8: the server side of a registry that holds both kinds of workers. 
 [api.md](../api.md#workers), the gauge `flowyard_workers` in [observability.md](../observability.md#api).
 
 **Two tables, merged when read.** `worker_session` stays what it is. `worker_process` (migration
-`V19__worker_process.sql`) has room for the processes that use the database directly: one row per process
+`V19__worker_process.sql`) holds the processes that use the database directly: one row per process
 (`incarnation` is the key, so two processes with one worker id both show), with its kind, version, handlers, slots,
-report interval and the time it was last seen. It is `UNLOGGED`, because a report replaces the whole row. Nothing writes
-to it yet: until the Java worker reports itself, it shows as `unregistered` while it holds tasks.
+report interval and the time it was last seen. It is `UNLOGGED`, because a report carries the whole row.
+
+**The Java worker reports itself.** `WorkerReporter` runs on one daemon thread and upserts the row at start and every
+`FLOWYARD_WORKER_REPORT_INTERVAL` (10 s). It sends how long ago it started, so every stored time is the database's. Its
+version is the `Implementation-Version` of the boot jar's manifest. Its lifecycle phase is one below the claim loop's:
+it stops after the last task is done, so a draining worker stays `live`, and then sets `ended_at`.
+
+The registry must never cost a task. A report uses the worker's pool for one statement, so `requiredPoolSize` stays
+as it is. While the server answers, the statement is cancelled after 2 s, which is less than the pool's default connection
+timeout (5 s); when the network is gone, the connection is held until the socket timeout (10 s), like every other one in
+use then. A missing table (a worker newer than the
+schema), a lost database or a full pool is logged once a minute and the next report tries again. Shutdown waits 2 s for
+the goodbye at most; without it the worker shows as `lost`. A worker older than the registry shows as `unregistered`
+while it holds tasks.
 
 **The kind is not stored on tasks.** A `:` in a worker id means "through the worker API": the Java worker refuses
 such ids and the API always builds them. That is enough to tell the two connections apart for a worker the registry
@@ -941,6 +953,7 @@ Numbers are kept stable with the first version of this ADR; C5, C11, C13 and C14
 | C9 | Attempt timeout (`timeoutMillis` 500, `sleep` 5,000, `maxAttempts` 2); also with the raw client that claims and keeps heartbeating without reporting | `ATTEMPT_TIMEOUT` twice, then `DEAD`; for the raw client the server recorded the timeout at a heartbeat. |
 | C10 | `SIGTERM` during a long `sleep`, grace 1 s | Task back to `READY`, attempt taken back, then completed; for the Go worker `release_count` 1 and an `available_at` delayed by 500 ms; four consecutive releases by the raw client end in a counted failure. |
 | C12 | Lost claim reply (the proxy drops a claim response) | No task stays `RUNNING` after the worker's next claim; attempts taken back; run `SUCCEEDED`. |
+| C16 | `GET /workers` over the mixed fleet (own stack, normal timings, Java report interval 1 s) | Both kinds `live` with their kind, version and slots; `SIGKILL` gives `lost`, and a restart replaces the lost entries; `SIGTERM` keeps both `live` past their expiry while they drain, then gives `ended`. |
 
 ## CI
 
@@ -1214,7 +1227,7 @@ Cut after review to keep M8 a module of size M. Each can be added later without 
 | Remote chaos (kill directives) and scenario C13 | The Java chaos path is unchanged; remote halt needs a worker opt-in (`FLOWYARD_CHAOS_ENABLED` on the worker, reported at registration) when it comes. |
 | Database-stall scenario C11 | Shared server code; the Java chaos demo covers it. |
 | Fairness scenario C14 in CI | Claim parity (test 4) proves the remote claim is the same claim; fairness can be measured in the bench. |
-| Java workers reporting themselves, the Workers view, a Grafana row, a worker-kind label on the run detail | Behaviour without a design; the artboard comes first. M8 keeps a remote-only session table. The server side came later: [Worker registry](#worker-registry-get-workers). |
+| The Workers view, a Grafana row, a worker-kind label on the run detail | Behaviour without a design; the artboard comes first. M8 keeps a remote-only session table. The server side and the reports of Java workers came later: [Worker registry](#worker-registry-get-workers). |
 | Tracing in Go and trace continuation through the API | The Go worker forwards `traceparent` only. |
 | A golden test of metric names and buckets against the Java exposition | Buckets are copied; the names are listed in the docs. |
 | Gate B4 (recovery time) | Recovery is lease plus reaper interval on both kinds by construction; C2 checks it. |
