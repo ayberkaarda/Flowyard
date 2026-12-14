@@ -233,11 +233,31 @@ describe('under a constant stream of events', () => {
     expect(count.sent).toBe(atRest);
   });
 
-  it('does not read the runs list again for a run it does not show', async () => {
-    const count = watchSlow(keys.runs(null, 0), 50, () => listOf('another', { READY: 1 }));
-    dispatcher.dispatch(changed('k', 'READY', 'RUNNING', 1, 1));
+  it('reads once more after a first load, which may miss a run created during it', async () => {
+    let ids = ['r'];
+    const count = watchSlow(keys.runs(null, 0), 50, () => ({ items: ids.flatMap((id) => listOf(id, {}).items), page: 0, size: 50, total: ids.length }));
+    dispatcher.dispatch({ type: 'run.state_changed', runId: 'new', state: 'SUCCEEDED', previousState: 'RUNNING', ts: at(1) });
+    await vi.advanceTimersByTimeAsync(60);
+    ids = ['new', 'r'];
     await vi.advanceTimersByTimeAsync(60_000);
+    expect(client.getQueryData<Page<RunSummary>>(keys.runs(null, 0))?.items.map((r) => r.id)).toEqual(['new', 'r']);
+    expect(count.sent).toBe(2);
+  });
+
+  it('does not read for a list that left the screen, but marks it out of date', async () => {
+    const hidden = keys.runs('other', 0);
+    client.setQueryData(hidden, listOf('z', { READY: 1 }));
+    const count = watchSlow(keys.runs(null, 0), 50, () => listOf('r', { READY: 5000 }));
+    await vi.advanceTimersByTimeAsync(60);
+    for (let i = 0; i < 100; i++) {
+      dispatcher.dispatch(changed(`k${String(i)}`, 'READY', 'RUNNING', 1, 1));
+      await vi.advanceTimersByTimeAsync(10);
+    }
     expect(count.sent).toBe(1);
+    // An event of a run the hidden list does hold must not make it look current again.
+    dispatcher.dispatch({ type: 'run.state_changed', runId: 'z', state: 'SUCCEEDED', previousState: 'RUNNING', ts: at(2) });
+    expect(client.getQueryData<Page<RunSummary>>(hidden)?.items[0]?.state).toBe('SUCCEEDED');
+    expect(client.getQueryState(hidden)?.isInvalidated).toBe(true);
   });
 
   it('lets the first load of the dead letters arrive', async () => {

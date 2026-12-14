@@ -1,4 +1,4 @@
-import { hashKey, type QueryClient, type QueryKey } from '@tanstack/react-query';
+import { hashKey, type Query, type QueryClient, type QueryKey } from '@tanstack/react-query';
 import { chaosKeys } from '../api/chaos';
 import { clusterKeys } from '../api/cluster';
 import { keys } from '../api/queries';
@@ -46,15 +46,20 @@ const nextFrame = (fn: () => void): void => {
  * a run the list has never seen triggers a (debounced) refetch of the list instead.
  */
 export function createDispatcher(client: QueryClient) {
+  const cachedLists = (type: 'active' | 'all') =>
+    client.getQueryCache().findAll({ queryKey: keys.runsAll, type }) as unknown as Query<Page<RunSummary>>[];
   const isReadingLists = () => client.isFetching({ queryKey: keys.runsAll }) > 0;
 
   // Runs that changed while a list was being read: that answer may be older than the change and undo
-  // it. If a list shows one of them, the lists are read once more. The next read is overtaken as well
-  // when the stream is busy, so these reads keep their distance.
+  // it. If a list on screen shows one of them, the lists are read once more. The next read is overtaken
+  // as well when the stream is busy, so these reads keep their distance.
   const overtaken = new Set<string>();
+  // A first load may also miss a run created during it, and nothing on screen tells: always read again.
+  let firstLoadOvertaken = false;
   let catchUp: ReturnType<typeof setTimeout> | null = null;
   const stopCatchUp = () => {
     overtaken.clear();
+    firstLoadOvertaken = false;
     if (catchUp) clearTimeout(catchUp);
     catchUp = null;
   };
@@ -69,8 +74,8 @@ export function createDispatcher(client: QueryClient) {
         catchUpLists();
         return;
       }
-      const shown = client.getQueriesData<Page<RunSummary>>({ queryKey: keys.runsAll }).some(([, page]) => page?.items.some((r) => overtaken.has(r.id)));
-      if (shown) readLists();
+      const shown = cachedLists('active').some((query) => query.state.data?.items.some((r) => overtaken.has(r.id)));
+      if (shown || firstLoadOvertaken) readLists();
       else overtaken.clear();
     }, LIST_CATCH_UP_MS);
   };
@@ -87,16 +92,22 @@ export function createDispatcher(client: QueryClient) {
   };
 
   const updateLists = (runId: string, fn: (page: Page<RunSummary>) => { page: Page<RunSummary>; known: boolean }) => {
-    const seen = { unknown: false };
-    client.setQueriesData<Page<RunSummary>>({ queryKey: keys.runsAll }, (page) => {
-      if (!page) return page;
+    for (const query of cachedLists('all')) {
+      const page = query.state.data;
+      if (!page) continue;
       const result = fn(page);
-      if (!result.known) seen.unknown = true;
-      return result.page;
-    });
-    if (seen.unknown) refetchLists();
+      const outdated = !result.known || query.state.isInvalidated;
+      if (result.page !== page) client.setQueryData(query.queryKey, result.page);
+      if (query.isActive()) {
+        if (!result.known) refetchLists();
+      } else if (outdated && !query.state.isInvalidated) {
+        // Not on screen: no read now, but one when it is shown again.
+        query.invalidate();
+      }
+    }
     if (isReadingLists()) {
       overtaken.add(runId);
+      if (cachedLists('active').some((query) => query.state.data === undefined)) firstLoadOvertaken = true;
       catchUpLists();
     }
   };
