@@ -1,4 +1,4 @@
-import { QueryClient } from '@tanstack/react-query';
+import { QueryClient, QueryObserver } from '@tanstack/react-query';
 import { describe, expect, it, vi } from 'vitest';
 import { ApiError } from '../../api/client';
 import { triggerKeys } from '../../api/triggerQueries';
@@ -158,6 +158,28 @@ describe('trigger caches follow the stream', () => {
     expect(detail?.upcoming).toHaveLength(4);
     expect(invalidate).toHaveBeenCalledWith({ queryKey: triggerKeys.detail(ID) });
     dispatcher.dispose();
+  });
+
+  it('reads the detail once for a firing that uses up a slot', async () => {
+    vi.useFakeTimers();
+    const { client, dispatcher } = setup();
+    let reads = 0;
+    const stop = new QueryObserver(client, {
+      queryKey: triggerKeys.detail(ID),
+      queryFn: () => {
+        reads++;
+        return new Promise<Trigger>((resolve) => setTimeout(() => {
+          resolve(cronTrigger());
+        }, 20));
+      },
+    }).subscribe(() => undefined);
+    expect(reads).toBe(0);
+    dispatcher.dispatch(fired());
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(reads).toBe(1);
+    stop();
+    dispatcher.dispose();
+    vi.useRealTimers();
   });
 
   it('refetches the list for a firing of a trigger it does not hold', () => {

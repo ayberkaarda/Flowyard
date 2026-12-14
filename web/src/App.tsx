@@ -12,6 +12,7 @@ import { SignInPage } from './pages/SignInPage';
 import { TriggerDetailPage } from './pages/TriggerDetailPage';
 import { TriggerFormPage } from './pages/TriggerFormPage';
 import { TriggersPage } from './pages/TriggersPage';
+import { WorkersPage } from './pages/WorkersPage';
 import { WorkflowsPage } from './pages/WorkflowsPage';
 
 // The graph (React Flow and dagre) is the heaviest part; load it with the run page only.
@@ -46,6 +47,7 @@ export function App() {
         <Route path="triggers/:triggerId" element={<TriggerDetailPage />} />
         <Route path="triggers/:triggerId/edit" element={<TriggerFormPage />} />
         <Route path="scheduling" element={<SchedulingPage />} />
+        <Route path="workers" element={<WorkersPage />} />
         <Route path="dead-letters" element={<DeadLettersPage />} />
         <Route path="internals" element={<InternalsPage />} />
         <Route path="*" element={<NotFoundPage />} />

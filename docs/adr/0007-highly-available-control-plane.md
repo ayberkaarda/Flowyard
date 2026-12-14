@@ -209,8 +209,8 @@ and before every unit, so a term that ends in the middle of a pass costs at most
 | Outbox cleaner | one delete statement | thread and interval unchanged on every replica; the snapshot and the deletes run only while leader; a new term discards the kept snapshot, so its first pass only takes one; `flowyard_events_outbox_oldest_seconds` is still refreshed by every replica |
 | Database gauges | one refresh | refreshed only while leader; `flowyard_tasks`, `flowyard_runs` and `flowyard_dead_letters` are registered when a term begins and removed when it ends, so a standby exports no such series |
 
-`flowyard.scheduler.enabled=false` still removes reaper and sweep. Reaper and sweep keep sharing the scheduler; the
-cleaner keeps its own thread (ADR 0005).
+`flowyard.scheduler.enabled=false` still removes reaper and sweep. Reaper and sweep originally shared a scheduler
+(see the amendment below). The cleaner keeps its own thread (ADR 0005).
 
 ### Correctness when two leaders overlap
 
@@ -479,7 +479,7 @@ with `demote-after` above `session-timeout` test 4.
   `StaticLeadership`, `ClusterService`/`ClusterController`, `InstanceHeaderFilter`, `AdvisoryLocks`), migration
   `V12__control_plane.sql` as specified, `LeaseReaper.reap(BooleanSupplier)` in `common`,
   `ExecutionSweeper.sweep(BooleanSupplier)`; `LeaseReaperJob`, `ExecutionSweeper` and `StateGauges` are leader tasks
-  instead of `@Scheduled` methods (they keep sharing Spring's scheduler); `OutboxCleaner` keeps its thread and asks
+  instead of `@Scheduled` methods (originally on Spring's scheduler); `OutboxCleaner` keeps its thread and asks
   the leadership before the snapshot and every delete; `EventTickets` and the chaos gate and stall slot as specified.
 - The advisory lock class `1179408708` is used nowhere else; the only other advisory lock is the one-key
   `pg_advisory_xact_lock(hashtext(name))` of workflow registration, and Flyway's own lock is one-key as well.
@@ -547,3 +547,14 @@ Measured handover times (database clock at the failure against `acquired_at` of 
 - `idle_session_timeout` during the acquisition statement and under a chaos stall (probes do not touch
   `task_instance`, so a stall must not cost the leadership): covered by a stall in test 15 if cheap.
 - No other component uses the two-key advisory lock class `1179408708`.
+
+## Amendment: one thread per leader loop
+
+Each `LeaderTask` runs on its own `leader-<loopName>` thread. It keeps that thread across terms, so a pass and
+its cleanup finish before the next pass starts. The delay is measured from the end of each pass.
+
+- *Connections.* Each loop can hold one connection of the API's pool while it works, so most of the pool's 10 can be in use for a
+  moment when all loops run at once. Only the history sequencer has a connection of its own. No loop takes a second one inside
+  a transaction, so the loops cannot block one another through the pool. The pool was not enlarged: with eight workers the
+  connections already come near PostgreSQL's default of 100.
+- *Shutdown.* The API waits up to 5 s for passes that are still running before the pool closes.

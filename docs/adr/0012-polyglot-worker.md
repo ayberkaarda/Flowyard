@@ -383,7 +383,7 @@ needs; then:
 |---|---|
 | `succeeded` | Recorded now, or already recorded by an earlier identical call (`replayed: true`). |
 | `retry_scheduled`, `dead` | The output was refused (U+0000, an invalid fan-out list, a value the database rejects) or the deadline had passed, and a failed attempt was recorded with the Java worker's message; `retryInMillis`, `error`. |
-| `released` | The database failed while recording; the task was handed back without spending the attempt (`RELEASE_UNRECORDED`, the Java worker's limit of 3 and its delays). |
+| `released` | The database failed while recording, or no connection of the worker API's pool was free for the transaction; the task was handed back without spending the attempt (`RELEASE_UNRECORDED`, the Java worker's limit of 3 and its delays). |
 | `cancelled`, `lease_lost` | Nothing written. |
 
 `recordMillis` (the completion transaction's duration) feeds the worker's `flowyard_task_completion_seconds`.
@@ -682,7 +682,8 @@ CREATE UNIQUE INDEX ux_worker_session_current ON worker_session (worker_id)
 
 No change to `task_instance`, its indexes, the claim functions or any trigger. `last_seen` is written by heartbeats
 at most once per `heartbeatMillis / 2` per session and replica. Rows whose `last_seen` is older than one hour are
-deleted by the registration of any session of the same credential (no new leader loop).
+deleted by the registration of any session of the same credential (no new leader loop; one was added later, see
+[Worker registry](#worker-registry-get-workers)).
 
 `V20__worker_lease_receipt.sql` adds `worker_lease_receipt` (deviation 27): one row for a lease that sent a numbered log
 batch, whose attempt failed, or whose success had its lines written first (more than 10, or a fan-out source), deleted by
@@ -844,8 +845,59 @@ credential or a lease token.
 ## Dashboard behaviour
 
 No dashboard change in M8. A remote worker's id contains `:`, so the run detail already shows which tasks ran on a
-remote worker. The Workers view, a worker-kind label, the registry of Java workers and the chaos integration of
-remote workers are deferred; they will be designed as a visual artboard first.
+remote worker. The Workers view, a worker-kind label and the chaos integration of remote workers
+are deferred; they will be designed as a visual artboard first.
+
+## Worker registry: `GET /workers`
+
+Added after M8: the server side of a registry that holds both kinds of workers. The answer is described in
+[api.md](../api.md#workers), the gauge `flowyard_workers` in [observability.md](../observability.md#api).
+
+**Two tables, merged when read.** `worker_session` stays what it is. `worker_process` (migration
+`V19__worker_process.sql`) holds the processes that use the database directly: one row per process
+(`incarnation` is the key, so two processes with one worker id both show), with its kind, version, handlers, slots,
+report interval and the time it was last seen. It is `UNLOGGED`, because a report carries the whole row.
+
+**The Java worker reports itself.** `WorkerReporter` runs on one daemon thread and upserts the row at start and every
+`FLOWYARD_WORKER_REPORT_INTERVAL` (10 s). It sends how long ago it started, so every stored time is the database's. Its
+version is the `Implementation-Version` of the boot jar's manifest. Its lifecycle phase is one below the claim loop's:
+it stops after the last task is done, so a draining worker stays `live`, and then sets `ended_at`.
+
+The registry must never cost a task. A report uses the worker's pool for one statement, so `requiredPoolSize` stays
+as it is. While the server answers, the statement is cancelled after 2 s, which is less than the pool's default connection
+timeout (5 s); when the network is gone, the connection is held until the socket timeout (10 s), like every other one in
+use then. A missing table (a worker newer than the
+schema), a lost database or a full pool is logged once a minute and the next report tries again. Shutdown waits 2 s for
+the goodbye at most; without it the worker shows as `lost`. A worker older than the registry shows as `unregistered`
+while it holds tasks.
+
+**The kind is not stored on tasks.** A `:` in a worker id means "through the worker API": the Java worker refuses
+such ids and the API always builds them. That is enough to tell the two connections apart for a worker the registry
+does not know, however old the task is. `connection` is taken from the table a row is in, `kind` and `version` are
+what the worker said. The gauge therefore has three fixed label values (`java`, `go`, `other`); a kind chosen by a worker
+never becomes a label value, or a credential could create series without limit.
+
+**Two reads.** The registry is read with a statement timeout of 1 s (`503` beyond it). The running tasks per worker are
+counted in a second transaction with a lock timeout of 500 ms, so a locked `task_instance` costs the counts and not the
+list. The count reads the `RUNNING` rows through a partial index.
+
+**Bounded by us, not by the worker.** A credential can register any number of instances, each with up to 1,000 handler
+names. The list therefore shows at most 100 rows per credential and 500 in all, and 50 handler names per row with their
+full number; all three limits are applied in the query, so the API never
+holds more of the registry than that.
+
+**Cleaning.** The leader loop `worker-registry` deletes, every 60 s, processes one hour after they were lost and sessions
+one hour after their last heartbeat. Registration already applied the second rule to its own credential; sessions of a
+credential that nobody registers with any more used to stay. The loop skips locked rows, so it cannot deadlock with a
+registration that deletes the same sessions.
+
+Rejected:
+
+- *Java workers as rows of `worker_session`*: they have no credential, and claims count sessions for `maxLeases`.
+- *`chaos_worker`*: exists only with chaos on and decides who may be killed.
+- *`pg_stat_activity`*, as `GET /cluster` uses it: it cannot carry handlers, slots or a version.
+- *A kind column on `task_instance`*: changes the fair claim functions and the hot path for a label.
+- *An event on the stream for every change*: a client that polls every few seconds is served well enough.
 
 ## Protocol conformance suite
 
@@ -913,6 +965,7 @@ Numbers are kept stable with the first version of this ADR; C5, C11, C13 and C14
 | C9 | Attempt timeout (`timeoutMillis` 500, `sleep` 5,000, `maxAttempts` 2); also with the raw client that claims and keeps heartbeating without reporting | `ATTEMPT_TIMEOUT` twice, then `DEAD`; for the raw client the server recorded the timeout at a heartbeat. |
 | C10 | `SIGTERM` during a long `sleep`, grace 1 s | Task back to `READY`, attempt taken back, then completed; for the Go worker `release_count` 1 and an `available_at` delayed by 500 ms; four consecutive releases by the raw client end in a counted failure. |
 | C12 | Lost claim reply (the proxy drops a claim response) | No task stays `RUNNING` after the worker's next claim; attempts taken back; run `SUCCEEDED`. |
+| C16 | `GET /workers` over the mixed fleet (own stack, normal timings, Java report interval 1 s) | Both kinds `live` with their kind, version and slots; `SIGKILL` gives `lost`, and a restart replaces the lost entries; `SIGTERM` keeps both `live` past their expiry while they drain, then gives `ended`. |
 
 ## CI
 
@@ -1187,7 +1240,7 @@ Cut after review to keep M8 a module of size M. Each can be added later without 
 | Remote chaos (kill directives) and scenario C13 | The Java chaos path is unchanged; remote halt needs a worker opt-in (`FLOWYARD_CHAOS_ENABLED` on the worker, reported at registration) when it comes. |
 | Database-stall scenario C11 | Shared server code; the Java chaos demo covers it. |
 | Fairness scenario C14 in CI | Claim parity (test 4) proves the remote claim is the same claim; fairness can be measured in the bench. |
-| A registry of Java workers, the Workers view, `GET /workers`, a `flowyard_workers` gauge, a Grafana row, a worker-kind label on the run detail | Behaviour without a design; the artboard comes first. M8 keeps a remote-only session table. |
+| The Workers view, a Grafana row, a worker-kind label on the run detail | Behaviour without a design; the artboard comes first. M8 keeps a remote-only session table. The server side and the reports of Java workers came later: [Worker registry](#worker-registry-get-workers). |
 | Tracing in Go and trace continuation through the API | The Go worker forwards `traceparent` only. |
 | A golden test of metric names and buckets against the Java exposition | Buckets are copied; the names are listed in the docs. |
 | Gate B4 (recovery time) | Recovery is lease plus reaper interval on both kinds by construction; C2 checks it. |

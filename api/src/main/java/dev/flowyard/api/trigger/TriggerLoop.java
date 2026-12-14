@@ -9,6 +9,7 @@ import java.time.Instant;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.Executor;
 import java.util.function.BooleanSupplier;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -71,7 +72,7 @@ public class TriggerLoop implements LeaderTask {
     }
 
     @Override
-    public void termEnded(Term term) {
+    public void termEnded(Term term, Executor worker) {
         metrics.removeLoopGauges();
     }
 
@@ -89,8 +90,7 @@ public class TriggerLoop implements LeaderTask {
     /**
      * One pass with the given epoch; returns the number of rows written. The pass pages through the due set by
      * {@code (next_fire_at, id)}, so every due trigger gets its units even when the oldest ones keep failing, and it
-     * ends after {@code passBudget}: the rest is the next pass's work, and the scheduler can run the other leader
-     * loops in between.
+     * ends after {@code passBudget}: the rest is the next pass's work.
      */
     public int runPass(BooleanSupplier proceed, long epoch) {
         long deadline = System.nanoTime() + passBudget.toNanos();

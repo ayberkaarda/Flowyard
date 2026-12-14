@@ -26,8 +26,8 @@ import org.springframework.stereotype.Component;
  * ({@link OutboxEventReader}). A transaction that commits long after it wrote its event is covered by the snapshot
  * condition, not by the age. The first pass after start only takes the snapshot.
  *
- * <p>The cleaner runs on its own thread ({@value #THREAD_NAME}), not on the scheduler shared by the lease reaper
- * and the sweep, and one pass deletes at most {@code outbox-cleanup-batch} x {@code outbox-cleanup-max-batches}
+ * <p>The cleaner runs on its own thread ({@value #THREAD_NAME}), apart from the leader's loops
+ * (lease reaper, sweep and others), and one pass deletes at most {@code outbox-cleanup-batch} x {@code outbox-cleanup-max-batches}
  * rows (100,000 by default); a larger backlog is finished by the following passes. A backlog therefore never
  * delays lease reaping.
  *

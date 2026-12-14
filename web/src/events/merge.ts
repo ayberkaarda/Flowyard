@@ -19,27 +19,11 @@ function findTask(run: RunDetail, taskId: string, taskKey: string): number {
   return byId >= 0 ? byId : run.tasks.findIndex((t) => t.key === taskKey);
 }
 
-function replaceTask(run: RunDetail, index: number, task: RunTask): RunDetail {
-  const tasks = run.tasks.slice();
-  tasks[index] = task;
-  return { ...run, tasks, taskCounts: countTasks(tasks) };
-}
-
-/** True when the run holds the task an event names (by id, or by key when the event has no id). */
-export function hasTask(run: RunDetail, taskId: string, taskKey: string): boolean {
-  return findTask(run, taskId, taskKey) >= 0;
-}
-
-/** Applies task.state_changed. Events older than what the snapshot already shows are ignored. */
-export function applyTaskStateChanged(run: RunDetail, event: TaskStateChanged): RunDetail {
-  if (run.id !== event.runId) return run;
-  const index = findTask(run, event.taskId, event.taskKey);
-  const current = run.tasks[index];
-  if (!current) return run;
-  if (time(event.ts) < time(current.updatedAt)) return run;
-
+/** The task after task.state_changed. Events older than what it already shows are ignored. */
+function afterStateChanged(current: RunTask, event: TaskStateChanged): RunTask {
+  if (time(event.ts) < time(current.updatedAt)) return current;
   const startsAttempt = event.state === 'RUNNING' && (current.state !== 'RUNNING' || event.attempt !== current.attempt);
-  const next: RunTask = {
+  return {
     ...current,
     state: event.state,
     attempt: event.attempt,
@@ -52,23 +36,50 @@ export function applyTaskStateChanged(run: RunDetail, event: TaskStateChanged): 
     finishedAt: event.state === 'SUCCEEDED' || event.state === 'DEAD' ? event.ts : current.finishedAt,
     leaseRenewedAt: startsAttempt ? event.ts : event.state === 'RUNNING' ? current.leaseRenewedAt : null,
   };
-  return replaceTask(run, index, next);
 }
 
-/** Applies task.lease_renewed: the lease only ever moves forward while the task is running. */
-export function applyLeaseRenewed(run: RunDetail, event: TaskLeaseRenewed): RunDetail {
-  if (run.id !== event.runId) return run;
-  const index = findTask(run, event.taskId, event.taskKey);
-  const current = run.tasks[index];
-  if (current?.state !== 'RUNNING') return run;
-  if (time(event.leaseUntil) <= time(current.leaseUntil)) return run;
-  return replaceTask(run, index, {
+/** The task after task.lease_renewed: the lease only ever moves forward while the task is running. */
+function afterLeaseRenewed(current: RunTask, event: TaskLeaseRenewed): RunTask {
+  if (current.state !== 'RUNNING') return current;
+  if (time(event.leaseUntil) <= time(current.leaseUntil)) return current;
+  return {
     ...current,
     leaseUntil: event.leaseUntil,
     workerId: event.workerId ?? current.workerId,
     leaseRenewedAt: event.ts || current.leaseRenewedAt,
-  });
+  };
 }
+
+export type TaskEvent = TaskStateChanged | TaskLeaseRenewed;
+
+/**
+ * Applies a batch of task events in order, copying and counting the tasks once however long the batch
+ * is. State changes of tasks the run does not hold go to `onMissing`.
+ */
+export function applyTaskEvents(run: RunDetail, events: readonly TaskEvent[], onMissing?: (event: TaskStateChanged) => void): RunDetail {
+  // One event scans the tasks; a batch looks them up.
+  const ids = events.length > 1 ? new Map(run.tasks.map((t, i) => [t.id, i])) : null;
+  const byKey = events.length > 1 ? new Map(run.tasks.map((t, i) => [t.key, i])) : null;
+  let tasks: RunTask[] | null = null;
+  for (const event of events) {
+    if (run.id !== event.runId) continue;
+    const index = ids && byKey ? (ids.get(event.taskId) ?? byKey.get(event.taskKey) ?? -1) : findTask(run, event.taskId, event.taskKey);
+    const current = (tasks ?? run.tasks)[index];
+    if (!current) {
+      if (event.type === 'task.state_changed') onMissing?.(event);
+      continue;
+    }
+    const next = event.type === 'task.state_changed' ? afterStateChanged(current, event) : afterLeaseRenewed(current, event);
+    if (next === current) continue;
+    tasks ??= run.tasks.slice();
+    tasks[index] = next;
+  }
+  return tasks ? { ...run, tasks, taskCounts: countTasks(tasks) } : run;
+}
+
+export const applyTaskStateChanged = (run: RunDetail, event: TaskStateChanged): RunDetail => applyTaskEvents(run, [event]);
+
+export const applyLeaseRenewed = (run: RunDetail, event: TaskLeaseRenewed): RunDetail => applyTaskEvents(run, [event]);
 
 export function applyRunStateChanged(run: RunDetail, event: RunStateChanged): RunDetail {
   if (run.id !== event.runId || run.state === event.state) return run;

@@ -9,7 +9,7 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { StrictMode } from 'react';
 import { createRoot } from 'react-dom/client';
 import { RouterProvider, createBrowserRouter } from 'react-router';
-import { ApiError } from './api/client';
+import { retryRead } from './api/retry';
 import { App } from './App';
 import { Toaster } from './components/Toaster';
 
@@ -19,7 +19,7 @@ const queryClient = new QueryClient({
       // Live events keep cached data current; a reconnect invalidates and refetches.
       staleTime: 30_000,
       refetchOnWindowFocus: false,
-      retry: (failures, error) => !(error instanceof ApiError && error.status < 500) && failures < 2,
+      retry: retryRead,
     },
   },
 });

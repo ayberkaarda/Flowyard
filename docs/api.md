@@ -81,6 +81,7 @@ unexpired tickets exist (`429` beyond); when the database cannot be reached, iss
 | `POST /chaos/database/stall?seconds=5` | `202` `{id, kind, target, seconds, ts}`; `404` when chaos is off |
 | `GET /internals/claim-plan` | Plan of the claim query, see [Internals](#internals-get-internalsclaim-plan) |
 | `GET /cluster` | Control-plane replicas, leader and term, see [Cluster](#cluster) |
+| `GET /workers` | `{sampledAt, truncated, workers}`: worker processes, their state and what they hold, see [Workers](#workers) |
 | `/triggers...`, `POST /hooks/{triggerId}` | Cron and webhook triggers, see [Triggers](#triggers) |
 
 ### Dry run
@@ -257,6 +258,60 @@ streamed as `chaos.injected`.
 
 A dashboard reads `/cluster` when a stream opens, on `leader.changed` and every 5 s. An API without the endpoint
 answers `404`.
+
+### Workers
+
+`GET /workers` (operator token, operator port) lists the worker processes the database knows
+([ADR 0012](adr/0012-polyglot-worker.md#worker-registry-get-workers)):
+
+```json
+{"sampledAt": "2026-12-14T10:15:30.123Z", "truncated": false, "workers": [
+  {"workerId": "compose:go-1", "connection": "worker-api", "kind": "go", "version": "0.12.0",
+   "credential": "compose", "state": "live", "duplicateId": false, "concurrency": 8, "runningTasks": 3,
+   "handlers": ["collect", "echo", "fail.randomly", "sleep"], "handlerCount": 4, "startedAt": "...",
+   "lastSeenAt": "...", "lastSeenAgoMillis": 4200, "expiresAfterMillis": 30000, "endedAt": null},
+  {"workerId": "worker-1", "connection": "database", "kind": "java", "version": "0.1.0-SNAPSHOT", "credential": null,
+   "state": "live", "duplicateId": false, "concurrency": 8, "runningTasks": 2,
+   "handlers": ["collect", "echo", "fail.randomly", "http.call", "sleep"], "handlerCount": 5, "startedAt": "...",
+   "lastSeenAt": "...", "lastSeenAgoMillis": 6100, "expiresAfterMillis": 30000, "endedAt": null},
+  {"workerId": "worker-old", "connection": "database", "kind": null, "version": null, "credential": null,
+   "state": "unregistered", "duplicateId": false, "concurrency": null, "runningTasks": 2, "handlers": null,
+   "handlerCount": null, "startedAt": null, "lastSeenAt": null, "lastSeenAgoMillis": null,
+   "expiresAfterMillis": null, "endedAt": null}]}
+```
+
+| `state` | Meaning |
+|---|---|
+| `live` | Seen within `expiresAfterMillis`. |
+| `lost` | Not seen for longer, without having said goodbye (killed, paused or cut off). It turns `live` again when it is heard from, and is listed for 15 minutes otherwise. |
+| `ended` | Ended its registration itself, at `endedAt`. Listed for 15 minutes. |
+| `unregistered` | Holds `RUNNING` tasks, but the registry has no row to show for it: a Java worker older than this feature, or a busy remote worker after a database crash or failover, until its next claim. Everything the registry would supply is `null`. |
+
+- **Who is registered.** Remote workers are, through their session. Java workers report themselves at start and every
+  `FLOWYARD_WORKER_REPORT_INTERVAL` (default `10s`), and say goodbye once they have drained, so a worker that is
+  shutting down stays `live` until its last task is done. A Java worker older than this feature does not report: it is
+  listed as `unregistered` while it holds tasks and is absent while it is idle.
+- `connection`: `worker-api` for remote workers, `database` for workers that use PostgreSQL directly. It follows from
+  where the worker is known, never from what it says. For remote workers `kind` and `version` are labels they chose.
+- `handlers`: the first 50 names in sorted order; `handlerCount` is how many the worker registered.
+- `expiresAfterMillis`: the silence after which the worker counts as lost: three report intervals for a Java worker, three
+  heartbeat intervals for a session, by the `flowyard.worker-api.heartbeat-interval` of the replica that answers, so all
+  replicas need the same one.
+  Compare it with `lastSeenAgoMillis`: both are measured on the database's clock, so a client needs no synchronised one.
+- `runningTasks`: the `RUNNING` tasks stored under the worker id, those of a lost worker included until the reaper takes
+  them back. It is `null` when they could not be counted, for example during a [database stall](#chaos): the count waits
+  at most 500 ms for the table's lock and runs at most 1 s. Unregistered workers are missing from that answer.
+- `duplicateId`: `true` when more than one live process reports this id. Each has its own entry, and `runningTasks` is the
+  same in all of them, because a task stores the id only.
+- A lost or ended process is left out once a process with the same id that started later is live (a restart), and so is
+  a session that another one replaced.
+- Order: live, unregistered, lost, ended; in each of them workers of the database first, then by `workerId`. At most 100
+  registered entries per credential (its live ones first), so one credential with many instances does not push the other
+  workers out, and at most 500 in all. `truncated` says that there were more.
+- `503` `unavailable` when the registry cannot be read. Its query may run for 1 s; the count follows with the times above,
+  and an answer that had to be cut can need one more query of up to 1 s. Each of them first needs a connection of the API's
+  pool, for which it waits up to the pool's `connection-timeout` (30 s by default), so with the pool used up the answer
+  can take that much longer. A rolled-back or older API answers `404`.
 
 ### Worker credentials
 
@@ -570,7 +625,7 @@ connection open and a dead client is noticed.
 | `run.state_changed` | `{runId, state, previousState, ts}`; also on run creation, with `previousState: null` |
 | `run.finished` | `{runId, state, ts}`: sent right after a `run.state_changed` to `SUCCEEDED`, `FAILED` or `CANCELLED` |
 | `run.graph_extended` | `{runId, fanOut, source, joins, count, handler, maxAttempts, tasks: [{id, key, index, idempotencyKey}], ts}`: a fan-out was materialised, see below |
-| `stream.resync` | `{ts}`: the server's event reader reconnected or fell behind and events may have been lost; reload |
+| `stream.resync` | `{ts}`: the server's event reader connected late, reconnected or fell behind and events may have been lost; reload |
 | `chaos.injected` | `{id, kind, target, seconds, ts}`: a chaos action was accepted ([chaos.md](chaos.md)); no `runId`, so every stream receives it |
 | `leader.changed` | `{epoch, instanceId, ts}`: a control-plane term began on replica `instanceId` ([Cluster](#cluster)); no `runId`, so every stream receives it |
 | `trigger.fired` | `{triggerId, triggerName, kind, firingId, source, scheduledFor, outcome, reason, runId, missedCount, missedCountCapped, leaderEpoch, nextFireAt, ts}`: a firing row was written (every field of the Firing object, `ts` = `firedAt`); sent after its run's `run.state_changed` |
@@ -615,7 +670,9 @@ data: {"runId":"6f0c...","fanOut":"resize","source":"list","joins":["collect"],"
   and their creation itself has no task event.
 
 There is no replay: `Last-Event-ID` is ignored. A client that reconnects (EventSource does so by itself) should
-reload the run, as it should after `stream.resync`.
+reload the run, as it should after `stream.resync`. Events that arrive before that answer should wait for it and be
+applied on top: the state shown until then misses the events between the two streams, and an answer may be older than
+an event that overtook it. A read sent before the stream opened does not count as the reload.
 
 ### How it works
 
@@ -640,7 +697,8 @@ it polls every 20 ms; without streams it only moves its read position every 500 
 position is the snapshot of the previous poll, not a row id: a poll returns the rows whose transaction has completed
 since then, in id order, so a transaction that wrote early and committed late is delivered when it commits instead
 of being skipped, and each event is delivered exactly once. When the connection breaks it is re-opened with a
-doubling backoff (200 ms up to 5 s), and every stream gets `stream.resync`; the same happens when two polls were
+doubling backoff (200 ms up to 5 s), and every stream gets `stream.resync`; the same happens to streams
+already open at the reader's first connection, when two polls were
 more than half the cleanup interval apart, or after a database restart (the outbox is `UNLOGGED`, events are not
 kept across a crash). Several API replicas each read every event and number them on their own. A stream that was
 connected to a replica that died receives `leader.changed` only if it reconnected before the new term's event was

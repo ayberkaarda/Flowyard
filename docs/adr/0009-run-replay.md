@@ -395,7 +395,8 @@ checked before every run), on one dedicated connection. One pass:
 1. If the inbox is empty (`SELECT 1 FROM run_history_inbox LIMIT 1`): nothing. Otherwise take a mark and keep it
    in memory with the earlier unripe ones (at most 64; when full, no new mark is taken until one ripens).
 2. `SELECT pg_snapshot_xmin(pg_current_snapshot())`. The newest ripe mark becomes the current mark `(V, N)`;
-   it and the older ones leave the list.
+   it and the older ones leave the list. If the mark of step 1 is not ripe yet and no older one is waiting either, the
+   pass looks again after 5, 10, 20 and 40 ms (see the amendment "A pass uses its own mark" below).
 3. Find up to `sequencer-batch-runs` runs with inbox rows or pending rows: loose index scans over the two
    primary keys (one probe per run), continuing after the last run of the previous pass so that no run starves.
 4. For each run, repeat the **unit** below until it has nothing left to do for the current mark, at most
@@ -1282,3 +1283,26 @@ Backend:
     `flowyard_history_entry_data`, so `run_history` and the API are unchanged. This removes the per-row jsonb and
     timestamp formatting from the writing transactions.
 
+## Amendment: a pass uses its own mark
+
+Under load a mark is rarely ripe when it is taken: some writer is nearly always in flight. Until now a pass therefore
+mostly worked with the mark of the pass before it, and an entry waited for up to two whole cycles. With a pause of 250 ms after each pass
+and `W` of work per pass, the lag of an entry lay between `0.25 + 2 W` and `0.5 + 3 W` seconds, so its p99 was about
+`0.5 + 3 W` whatever the length of the run. `W` grows with the entries per pass, and that is how faster completions reach the
+gate's limit of 1 s (ADR 0004, "Amendment: statement forms").
+
+A pass now looks again until its own mark is ripe, with pauses of at most 75 ms in all (the snapshot queries between them
+come on top). The expected upper end is `0.25 + 2 (r + W)`, with `r` the time the mark needs. Both formulas are estimates for
+a load of short transactions, not bounds: one long transaction still delays every entry that may sort after it. A pass whose
+term ends, or whose thread is interrupted, during the wait stops there.
+
+- *The order is untouched.* The wait only decides when a mark is looked at again. Whether it is ripe is decided as before: a
+  later snapshot on the same connection with `xmin > N`. Staging, settling and moving are unchanged, so L1, L2, the gapless
+  numbering and the pinned target that lets another replica take over hold as before.
+- *A long transaction* costs the wait once. While an older mark is still unripe, passes do not wait.
+- *Why so short.* Only the sequencer waits. The 75 ms limit keeps it working through ready runs even when a writer is slow.
+- *Not chosen.* A shorter interval lowers the same constant, but costs passes and commits all the time; larger batches do not
+  help, since a pass moves about 500 to 1,100 entries of the 5,000 one unit may take.
+
+`HistoryKeepsUpIT` covers a transaction that ends during the pass, one that stays open, a term that ends and an interrupt
+during the wait, and the order with writers that overlap.

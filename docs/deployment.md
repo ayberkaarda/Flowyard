@@ -159,10 +159,11 @@ exit. Tasks of a worker that died are reclaimed by the lease reaper ([execution-
 3. interrupts the tasks still running and hands them back as `READY` with a fenced release, without spending an
    attempt (about 1 s per handler to stop, 10 s at most in total), so another worker picks them up at once instead
    of waiting for the lease to expire;
-4. exits.
+4. marks itself as ended in the worker registry ([`GET /workers`](api.md#workers)), which it waits for at most 2 s;
+5. exits.
 
-The worker's `stop_grace_period` is 35 s, longer than steps 2 and 3 together, so Docker never has to SIGKILL it. Keep
-it above `FLOWYARD_WORKER_SHUTDOWN_GRACE` + 11 s when changing either. Should a worker be killed anyway (SIGKILL, a
+The worker's `stop_grace_period` is 35 s, longer than steps 2 to 4 together, so Docker never has to SIGKILL it. Keep
+it above `FLOWYARD_WORKER_SHUTDOWN_GRACE` + 13 s when changing either. Should a worker be killed anyway (SIGKILL, a
 crash, a lost host), its tasks come back through the lease reaper after their lease expires. The container test
 `StopWorkerContainerIT` checks this path against a real worker process: `docker stop` with the 35 s period, the task
 back in `READY` with its attempt not counted, and the process gone well before the period ends.
