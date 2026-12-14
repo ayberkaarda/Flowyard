@@ -267,7 +267,8 @@ and read all edges of the run (1,655 buffers in a chain of 8,000); the results a
 (Fresh, stale and missing statistics, custom and generic plans.)
 
 **V18** sets the expected number of distinct values of `task_edge`'s columns and analyzes the table. It was measured on every
-other statement that reads the table, with and without it. It also removes the slow plans of the sweep's `PROMOTE_RUN`
+other statement that reads the table, with and without it. In the cases measured then (see below for others) it also
+removes the slow plans of the sweep's `PROMOTE_RUN`
 (3.3 s and over 10 s, then 2 to 3 ms) and `UPSTREAM_FAILED_RUN` (over 10 s, then 2 to 4 ms), and of the descendant
 recursion in a chain of 8,000 (5.3 s, then 20 ms). It costs the run view and the re-run up to 0.5 ms while the table has
 about 10,000 edges, because the planner then prefers to read all of it. On a table of 5 million edges (749 MB) with 16
@@ -313,17 +314,21 @@ run is seconds old when its first task fails), the worst of custom and generic p
 
 | Statement | Run | Before | After |
 |---|---|---:|---:|
-| `LOCK_TASK_AND_DESCENDANTS` | chain of 4,000, its first task | 9,658 ms | 23 ms |
-| | 8,000 tasks without edges | 1.5 ms, 1,658 buffers | 0.5 ms, 16 buffers |
-| | 1,000 tasks in 20 layers | 6.3 ms | 7.1 ms |
-| `MARK_DESCENDANTS_UPSTREAM_FAILED` | chain of 4,000 | 9,483 ms | 139 ms |
-| | one parent with 2,000 children | 1,557 ms | 84 ms |
-| `RESET_UPSTREAM_FAILED_DESCENDANTS` | chain of 4,000 | 9,064 ms | 166 ms |
-| | one parent with 2,000 children | 1,671 ms | 87 ms |
-| `UPSTREAM_FAILED_RUN` | 8,000 tasks without edges | 4,725 ms | 2.2 ms |
-| | chain of 4,000 | 1,174 ms per level, 4,000 levels | 146 ms for all levels |
-| `PROMOTE_RUN` | 8,000 tasks | over 20 s, stopped | 6.6 ms |
-| | chain of 4,000 | 9,577 ms, 24 million buffers | 22 ms |
+| `LOCK_TASK_AND_DESCENDANTS` | chain of 4,000, its first task | 10,703 ms | 25 ms |
+| | 8,000 tasks without edges | 1.4 ms, 1,724 buffers | 0.3 ms, 16 buffers |
+| | 1,000 tasks in 20 layers | 5.3 ms | 5.5 ms |
+| `MARK_DESCENDANTS_UPSTREAM_FAILED` | chain of 4,000 | 10,113 ms | 139 ms |
+| | one parent with 2,000 children | 1,807 ms | 123 ms |
+| `RESET_UPSTREAM_FAILED_DESCENDANTS` | chain of 4,000 | 9,984 ms | 223 ms |
+| | one parent with 2,000 children | 2,104 ms | 157 ms |
+| `UPSTREAM_FAILED_RUN` | 8,000 tasks without edges | 4,901 ms | 2.7 ms |
+| | chain of 4,000 | 1,230 ms per level, 4,000 levels | 143 ms for all levels |
+| `PROMOTE_RUN` | 8,000 tasks without edges | over 20 s, stopped | 19 ms |
+| | chain of 4,000 | 16,814 ms, 24 million buffers | 33 ms |
+
+Once the statistics know a large run, the old forms of the sweep are fast too. Through the gate's transactions (five repetitions
+each, two interleaved rounds against the old forms, 10,000 tasks) the requeue takes 110 and 101 % of the old time and the
+cancel, which did not change, 101 %; the limit is 125 %.
 
 All of them run while the transaction holds the run row, so nothing else could cancel, requeue or sweep that run meanwhile.
 
@@ -340,7 +345,8 @@ The two bounds mean equality, and `WITH TIES` returns every edge of that one par
 `task_edge` delivers the order without a sort. That alone does not decide it: when the index on the child is one level lower
 than the primary key and a run is expected to have one edge, the sort can still look cheaper. V18 makes the planner expect
 many edges per run, and then it does not. Tried and rejected: a row comparison `(run_id, parent_key) <= (...)` ends the scan
-only at the end of the run in PostgreSQL 16, so a chain still cost 551 ms instead of 18.
+only at the end of the run in PostgreSQL 16, so locking the chain still cost 551 ms
+instead of 18 in a direct comparison.
 
 *The same rows and effects.* The set is collected on the statement's snapshot, as the old subquery did, and the rows are locked
 in one step above the sort by `id`. Edges are only added in a transaction that holds the run row, which every caller of these
@@ -349,8 +355,19 @@ statements holds first.
 *One execution for all levels.* `UPSTREAM_FAILED_RUN` marked one level at a time and was repeated until it changed nothing. It
 now starts at every `DEAD` and `UPSTREAM_FAILED` task and continues only through tasks it marks, which is the fixpoint of the
 old loop: the caller holds the run row and all open tasks, so nothing changes in between. It visits each blocked task once,
-also when it has nothing to mark.
+also when it has nothing to mark. The history entries are the same, but one statement now writes them in the order of the
+task ids instead of level by level, within the same transaction.
 
-*Guards.* `FailurePlanIT` compares rows, lock order, states, events and history entries of old and new forms on random graphs and
-bounds the cost under fresh, stale and missing statistics. Old and new versions can run together: they lock the same rows in
+*Estimates and JIT.* A first version read the failed tasks in the recursion itself. The planner then expected 50,000 rows at
+every step and put the cost at 4.7 million, so PostgreSQL compiled the query before it ran: 130 ms for 7 ms of work, and a
+requeue in a run of 10,000 tasks took 145 % of the old time. Both sweep statements now collect their tasks in an array first,
+which the planner takes for a few rows whatever the statistics say. `FailurePlanIT` keeps every estimate below
+`jit_above_cost`.
+
+*The promotion.* `PROMOTE_RUN` reads the open tasks of the run once, through the partial index on them, and checks the parents
+of each `PENDING` one in a subquery of its own. `OFFSET 0` keeps the planner from turning the check into a join of the `PENDING`
+tasks with one another, and `(state = 'PENDING') IS TRUE` keeps it from the index over the active tasks of all runs.
+
+*Guards.* `FailurePlanIT` compares the rows, states, events and history entries of old and new forms on random graphs, checks the
+order in which the locks are taken on one graph of diamonds, and bounds the cost under fresh, stale and missing statistics. Old and new versions can run together: they lock the same rows in
 the same order.
