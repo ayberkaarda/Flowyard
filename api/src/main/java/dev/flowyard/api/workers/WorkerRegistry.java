@@ -34,6 +34,8 @@ public class WorkerRegistry {
 
     /** Rows one answer holds at most: a single credential can register any number of instances. */
     static final int MAX_WORKERS = 500;
+    /** Handler names one row lists: a remote worker may register 1,000 long ones. */
+    static final int MAX_HANDLERS = 50;
     /** How long a worker that is lost or ended is still listed. */
     static final Duration SHOW_GONE = Duration.ofMinutes(15);
 
@@ -80,14 +82,18 @@ public class WorkerRegistry {
             )
             """;
 
+    /** The handlers are read, sorted and cut for the listed rows only. */
     static final String REGISTERED = SHOWN + """
             SELECT worker_id, connection, kind, version, credential, state,
-                   state = 'live' AND live_count > 1 AS duplicate, concurrency, handlers, started_at, last_seen,
+                   state = 'live' AND live_count > 1 AS duplicate, concurrency,
+                   ARRAY(SELECT h FROM unnest(handlers) h ORDER BY h COLLATE "C" LIMIT :maxHandlers) AS handlers,
+                   cardinality(handlers) AS handler_count, started_at, last_seen,
                    greatest(0, floor(extract(epoch FROM now() - last_seen) * 1000))::bigint AS ago_millis,
                    expiry_millis, ended_at
-            FROM shown
-            ORDER BY array_position(ARRAY['live', 'lost', 'ended'], state), worker_id, started_at DESC
-            LIMIT :limit""";
+            FROM (SELECT * FROM shown
+                  ORDER BY array_position(ARRAY['live', 'lost', 'ended'], state), worker_id, started_at DESC
+                  LIMIT :limit) listed
+            ORDER BY array_position(ARRAY['live', 'lost', 'ended'], state), worker_id, started_at DESC""";
 
     static final String SHOWN_IDS = SHOWN + "SELECT DISTINCT worker_id FROM shown WHERE worker_id IN (:ids)";
 
@@ -105,18 +111,18 @@ public class WorkerRegistry {
     /** One worker process; everything the registry supplies is {@code null} for an unregistered one. */
     public record Worker(String workerId, String connection, String kind, String version, String credential,
             String state, boolean duplicateId, Integer concurrency, Integer runningTasks, List<String> handlers,
-            OffsetDateTime startedAt, OffsetDateTime lastSeenAt, Long lastSeenAgoMillis, Long expiresAfterMillis,
+            Integer handlerCount, OffsetDateTime startedAt, OffsetDateTime lastSeenAt, Long lastSeenAgoMillis, Long expiresAfterMillis,
             OffsetDateTime endedAt) {
 
         private static Worker unregistered(String workerId, int running) {
             // Java workers refuse ids with ':' at startup; the worker API always builds <credential>:<instance>.
             return new Worker(workerId, workerId.indexOf(':') >= 0 ? WORKER_API : DATABASE, null, null, null,
-                    "unregistered", false, null, running, null, null, null, null, null, null);
+                    "unregistered", false, null, running, null, null, null, null, null, null, null);
         }
 
         private Worker running(Integer tasks) {
             return new Worker(workerId, connection, kind, version, credential, state, duplicateId, concurrency, tasks,
-                    handlers, startedAt, lastSeenAt, lastSeenAgoMillis, expiresAfterMillis, endedAt);
+                    handlers, handlerCount, startedAt, lastSeenAt, lastSeenAgoMillis, expiresAfterMillis, endedAt);
         }
     }
 
@@ -185,6 +191,7 @@ public class WorkerRegistry {
         return new Registered(sampledAt, jdbc.sql(REGISTERED)
                 .param("sessionExpiryMillis", sessionExpiryMillis)
                 .param("goneMillis", SHOW_GONE.toMillis())
+                .param("maxHandlers", MAX_HANDLERS)
                 .param("limit", MAX_WORKERS + 1)
                 .query(WorkerRegistry::worker).list());
     }
@@ -223,7 +230,7 @@ public class WorkerRegistry {
         return new Worker(rs.getString("worker_id"), rs.getString("connection"), rs.getString("kind"),
                 rs.getString("version"), rs.getString("credential"), rs.getString("state"),
                 rs.getBoolean("duplicate"), rs.getInt("concurrency"), null,
-                Arrays.asList((String[]) rs.getArray("handlers").getArray()),
+                Arrays.asList((String[]) rs.getArray("handlers").getArray()), rs.getInt("handler_count"),
                 rs.getObject("started_at", OffsetDateTime.class), rs.getObject("last_seen", OffsetDateTime.class),
                 rs.getLong("ago_millis"), rs.getLong("expiry_millis"), rs.getObject("ended_at", OffsetDateTime.class));
     }

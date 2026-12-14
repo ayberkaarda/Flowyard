@@ -116,6 +116,7 @@ class WorkerRegistryIT {
         assertThat(java.version()).isEqualTo("1.2.3");
         assertThat(java.credential()).isNull();
         assertThat(java.handlers()).containsExactly("echo", "sleep");
+        assertThat(java.handlerCount()).isEqualTo(2);
         assertThat(java.concurrency()).isEqualTo(4);
         assertThat(java.runningTasks()).isEqualTo(3);
         assertThat(java.duplicateId()).isFalse();
@@ -131,7 +132,7 @@ class WorkerRegistryIT {
         assertThat(remote.runningTasks()).isEqualTo(2);
         assertThat(remote.expiresAfterMillis()).isEqualTo(30_000);
         assertThat(read.workers().get(2)).isEqualTo(new Worker("old-java", "database", null, null, null,
-                "unregistered", false, null, 1, null, null, null, null, null, null));
+                "unregistered", false, null, 1, null, null, null, null, null, null, null));
         assertThat(read.workers().get(3).connection()).isEqualTo("worker-api");
         assertThat(read.workers().get(4).runningTasks()).as("registered, holds nothing").isZero();
         assertThat(read.workers().get(7).endedAt()).isNotNull();
@@ -165,6 +166,21 @@ class WorkerRegistryIT {
         assertThat(workers).extracting(Worker::duplicateId).containsExactly(false, true, true);
         // A task stores the id, not the process: each shows the tasks of the id.
         assertThat(workers).extracting(Worker::runningTasks).containsExactly(0, 2, 2);
+    }
+
+    @Test
+    void aLongListOfHandlersIsSortedCutAndCounted() {
+        session("pool:many", "go", 100, 1, null, false);
+        db.jdbc().update("""
+                UPDATE worker_session SET handlers = ARRAY(
+                    SELECT rpad('h' || lpad(g::text, 4, '0'), 100, 'x') FROM generate_series(1000, 1, -1) g)""");
+
+        Worker worker = registry.read().workers().get(0);
+
+        assertThat(worker.handlerCount()).isEqualTo(1000);
+        assertThat(worker.handlers()).hasSize(50).isSorted();
+        assertThat(worker.handlers().get(0)).startsWith("h0001x");
+        assertThat(worker.handlers().get(49)).startsWith("h0050x");
     }
 
     @Test

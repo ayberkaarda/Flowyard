@@ -49,7 +49,7 @@ class WorkersApiIT extends WorkerApiITBase {
         assertThat(answer.path("truncated").isBoolean()).isTrue();
         assertThat(workers(client.workerId)).singleElement().satisfies(worker -> {
             assertThat(fields(worker)).containsExactly("workerId", "connection", "kind", "version", "credential",
-                    "state", "duplicateId", "concurrency", "runningTasks", "handlers", "startedAt", "lastSeenAt",
+                    "state", "duplicateId", "concurrency", "runningTasks", "handlers", "handlerCount", "startedAt", "lastSeenAt",
                     "lastSeenAgoMillis", "expiresAfterMillis", "endedAt");
             assertThat(worker.path("connection").asText()).isEqualTo("worker-api");
             assertThat(worker.path("kind").asText()).isEqualTo("test");

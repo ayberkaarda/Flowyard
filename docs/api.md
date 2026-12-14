@@ -268,11 +268,11 @@ answers `404`.
 {"sampledAt": "2026-12-14T10:15:30.123Z", "truncated": false, "workers": [
   {"workerId": "compose:go-1", "connection": "worker-api", "kind": "go", "version": "0.12.0",
    "credential": "compose", "state": "live", "duplicateId": false, "concurrency": 8, "runningTasks": 3,
-   "handlers": ["collect", "echo", "fail.randomly", "sleep"], "startedAt": "...", "lastSeenAt": "...",
-   "lastSeenAgoMillis": 4200, "expiresAfterMillis": 30000, "endedAt": null},
+   "handlers": ["collect", "echo", "fail.randomly", "sleep"], "handlerCount": 4, "startedAt": "...",
+   "lastSeenAt": "...", "lastSeenAgoMillis": 4200, "expiresAfterMillis": 30000, "endedAt": null},
   {"workerId": "worker-1", "connection": "database", "kind": null, "version": null, "credential": null,
    "state": "unregistered", "duplicateId": false, "concurrency": null, "runningTasks": 2, "handlers": null,
-   "startedAt": null, "lastSeenAt": null, "lastSeenAgoMillis": null, "expiresAfterMillis": null, "endedAt": null}]}
+   "handlerCount": null, "startedAt": null, "lastSeenAt": null, "lastSeenAgoMillis": null, "expiresAfterMillis": null, "endedAt": null}]}
 ```
 
 | `state` | Meaning |
@@ -287,6 +287,7 @@ answers `404`.
   that it is down.
 - `connection`: `worker-api` for remote workers, `database` for workers that use PostgreSQL directly. It follows from
   where the worker is known, never from what it says. For remote workers `kind` and `version` are labels they chose.
+- `handlers`: the first 50 names in sorted order; `handlerCount` is how many the worker registered.
 - `expiresAfterMillis`: the silence after which the worker counts as lost; three heartbeat intervals for a session.
   Compare it with `lastSeenAgoMillis`: both are measured on the database's clock, so a client needs no synchronised one.
 - `runningTasks`: the `RUNNING` tasks stored under the worker id, those of a lost worker included until the reaper takes
