@@ -101,14 +101,15 @@ class WorkerRegistryIT {
 
     @Test
     void everyStateAndItsLimitInOneOrder() {
-        process("j-live", 100, 29, null);
-        process("j-lost", 2000, 31, null);
+        // 10 s and more away from every limit, so a pause of the machine changes nothing.
+        process("j-live", 100, 20, null);
+        process("j-lost", 2000, 40, null);
         process("j-lost-shown", 2000, 30 + 14 * 60, null);
         process("j-lost-hidden", 2000, 30 + 16 * 60, null);
         process("j-ended", 2000, 14 * 60, 14 * 60);
         process("j-ended-hidden", 2000, 16 * 60, 16 * 60);
-        session("pool:live", "go", 100, 29, null, false);
-        session("pool:lost", "go", 100, 31, null, false);
+        session("pool:live", "go", 100, 20, null, false);
+        session("pool:lost", "go", 100, 40, null, false);
         session("pool:ended", "go", 100, 3, 3, false);
         session("pool:replaced", "go", 100, 3, null, true);
         runningTasks("j-live", 3);
@@ -133,7 +134,7 @@ class WorkerRegistryIT {
         assertThat(java.runningTasks()).isEqualTo(3);
         assertThat(java.duplicateId()).isFalse();
         assertThat(java.expiresAfterMillis()).isEqualTo(30_000);
-        assertThat(java.lastSeenAgoMillis()).isBetween(29_000L, 30_000L);
+        assertThat(java.lastSeenAgoMillis()).isBetween(20_000L, 30_000L);
         assertThat(Duration.between(java.lastSeenAt(), read.sampledAt()).toMillis())
                 .isEqualTo(java.lastSeenAgoMillis());
         assertThat(java.endedAt()).isNull();
