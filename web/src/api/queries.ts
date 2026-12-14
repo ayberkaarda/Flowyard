@@ -3,7 +3,7 @@ import { mergeLogLines, mergeRunSnapshot } from '../events/merge';
 import { apiGet, apiGetText, apiPost, apiPostRaw, apiPostRawText } from './client';
 import { rawMember } from './rawJson';
 import { arr, obj, toLogPage, toRunDetail, toRunSummary, toTaskDetail } from './normalize';
-import { withTimeLimit } from './timeLimit';
+import { RUN_READ_TIMEOUT_MS, withTimeLimit } from './timeLimit';
 import type {
   DeadLetter,
   LogLine,
@@ -62,7 +62,7 @@ export function useRuns(workflow: string | null, pageNo = 0, tenant: string | nu
 }
 
 export async function fetchRun(client: QueryClient, id: string, signal?: AbortSignal): Promise<RunDetail> {
-  const fresh = toRunDetail(await withTimeLimit(signal, (s) => apiGet(`/runs/${encodeURIComponent(id)}`, s)));
+  const fresh = toRunDetail(await withTimeLimit(signal, (s) => apiGet(`/runs/${encodeURIComponent(id)}`, s), RUN_READ_TIMEOUT_MS));
   return mergeRunSnapshot(client.getQueryData<RunDetail>(keys.run(id)), fresh);
 }
 

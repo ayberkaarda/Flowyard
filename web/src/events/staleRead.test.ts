@@ -3,7 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { toRunDetail, toRunSummary } from '../api/normalize';
 import { fetchAllLogs, fetchRun, keys } from '../api/queries';
 import { retryRead } from '../api/retry';
-import { READ_TIMEOUT_MS } from '../api/timeLimit';
+import { READ_TIMEOUT_MS, RUN_READ_TIMEOUT_MS, withTimeLimit } from '../api/timeLimit';
 import { triggerKeys } from '../api/triggerQueries';
 import type { LogLine, Page, RunDetail, RunSummary } from '../api/types';
 import { createDispatcher, FAILED_RUN_RETRY_MS, LIST_CATCH_UP_MS } from './dispatch';
@@ -286,12 +286,29 @@ describe('a run read that fails, with the retries of the app', () => {
     start([task('warm-up', 'RUNNING', 1, 1)]);
     dispatcher.resync('r');
     dispatcher.dispatch(changed('warm-up', 'RUNNING', 'SUCCEEDED', 1, 2));
-    await vi.advanceTimersByTimeAsync(READ_TIMEOUT_MS - 1);
+    await vi.advanceTimersByTimeAsync(RUN_READ_TIMEOUT_MS - 1);
     expect(states()).toEqual(['warm-up RUNNING']);
     await vi.advanceTimersByTimeAsync(1);
     expect(states()).toEqual(['warm-up SUCCEEDED']);
     await vi.advanceTimersByTimeAsync(FAILED_RUN_RETRY_MS);
     expect(reads).toHaveLength(2);
+  });
+});
+
+describe('time limits', () => {
+  it('lets the read of a large run take longer than a small read may', async () => {
+    watchRun();
+    await vi.advanceTimersByTimeAsync(RUN_READ_TIMEOUT_MS / 2);
+    reads[0]?.answer(runBody([task('warm-up', 'RUNNING', 1, 1)]));
+    await settle();
+    expect(states()).toEqual(['warm-up RUNNING']);
+  });
+
+  it('gives up a small read after 10 s', async () => {
+    const read = withTimeLimit(undefined, (signal) => fetch('/runs', { signal }));
+    const failure = expect(read).rejects.toThrow('The API did not answer within 10 s.');
+    await vi.advanceTimersByTimeAsync(READ_TIMEOUT_MS);
+    await failure;
   });
 });
 
