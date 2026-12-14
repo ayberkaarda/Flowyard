@@ -137,8 +137,9 @@ public class HistorySequencer implements LeaderTask {
 
     /**
      * One pass: take a mark when the inbox has rows, give it a moment to ripen ({@link #RIPEN_PAUSES_MILLIS}), promote
-     * the newest ripe mark, then work through up to {@code sequencer-batch-runs} runs, at most {@code sequencer-max-units} units each. A pass that stopped at a
-     * limit continues at once, within a time budget, so a backlog does not wait for the interval.
+     * the newest ripe mark, then work through up to {@code sequencer-batch-runs} runs, at most
+     * {@code sequencer-max-units} units each. A pass that stopped at a limit continues at once, within a time budget, so a
+     * backlog does not wait for the interval.
      */
     @Override
     public synchronized void pass(BooleanSupplier proceed) {
@@ -152,8 +153,8 @@ public class HistorySequencer implements LeaderTask {
                 takeMark();
             }
             ripen();
-            if (marked) {
-                awaitOwnMark(proceed);
+            if (marked && !awaitOwnMark(proceed)) {
+                return;
             }
             gauges();
             long budget = System.nanoTime() + Math.max(Duration.ofSeconds(5).toNanos(),
@@ -184,21 +185,23 @@ public class HistorySequencer implements LeaderTask {
      * Waits briefly until the mark this pass took is ripe. Only when it is the one mark left: an older unripe mark
      * means that a transaction has been open for a whole cycle, and waiting would only hold up the other loops. The
      * wait decides when a mark is looked at again, never whether it counts as ripe, and no transaction is open meanwhile.
+     * False when the term ended or the thread was interrupted: the pass ends without touching the database again.
      */
-    private void awaitOwnMark(BooleanSupplier proceed) throws SQLException {
+    private boolean awaitOwnMark(BooleanSupplier proceed) throws SQLException {
         for (int attempt = 0; attempt < RIPEN_PAUSES_MILLIS.length && marks.size() == 1; attempt++) {
-            if (!proceed.getAsBoolean()) {
-                return;
-            }
             hooks.beforeRipenPause(attempt);
             try {
                 Thread.sleep(RIPEN_PAUSES_MILLIS[attempt]);
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
-                return;
+                return false;
+            }
+            if (!proceed.getAsBoolean()) {
+                return false;
             }
             ripen();
         }
+        return true;
     }
 
     /** Runs up to {@code maxUnits} units on one run; true when it stopped at the limit with work left. */

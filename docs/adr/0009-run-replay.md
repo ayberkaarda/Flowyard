@@ -1285,14 +1285,16 @@ Backend:
 
 ## Amendment: a pass uses its own mark
 
-Under load a mark is never ripe when it is taken: some writer is always in flight. Until now a pass therefore worked with
-the mark of the pass before it, and an entry waited for up to two whole cycles. With a pause of 250 ms after each pass
+Under load a mark is rarely ripe when it is taken: some writer is nearly always in flight. Until now a pass therefore
+mostly worked with the mark of the pass before it, and an entry waited for up to two whole cycles. With a pause of 250 ms after each pass
 and `W` of work per pass, the lag of an entry lay between `0.25 + 2 W` and `0.5 + 3 W` seconds, so its p99 was about
 `0.5 + 3 W` whatever the length of the run. `W` grows with the entries per pass, and that is how faster completions reach the
 gate's limit of 1 s (ADR 0004, "Amendment: statement forms").
 
-A pass now looks again, for at most 75 ms, until its own mark is ripe. The expected upper end is `0.25 + 2 (r + W)`, with `r`
-the time the mark needs.
+A pass now looks again until its own mark is ripe, with pauses of at most 75 ms in all (the snapshot queries between them
+come on top). The expected upper end is `0.25 + 2 (r + W)`, with `r` the time the mark needs. Both formulas are estimates for
+a load of short transactions, not bounds: one long transaction still delays every entry that may sort after it. A pass whose
+term ends, or whose thread is interrupted, during the wait stops there.
 
 - *The order is untouched.* The wait only decides when a mark is looked at again. Whether it is ripe is decided as before: a
   later snapshot on the same connection with `xmin > N`. Staging, settling and moving are unchanged, so L1, L2, the gapless
@@ -1303,4 +1305,5 @@ the time the mark needs.
 - *Not chosen.* A shorter interval lowers the same constant, but costs passes and commits all the time; larger batches do not
   help, since a pass moves about 500 to 1,100 entries of the 5,000 one unit may take.
 
-`HistoryKeepsUpIT` covers a transaction that ends during the pass, one that stays open, and writers that always overlap.
+`HistoryKeepsUpIT` covers a transaction that ends during the pass, one that stays open, a term that ends and an interrupt
+during the wait, and the order with writers that overlap.
