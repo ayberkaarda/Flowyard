@@ -75,8 +75,10 @@ class WorkerApiPoolIT extends WorkerApiITBase {
                     "{\"leaseToken\":\"" + task.path("leaseToken").asText() + "\",\"attempt\":1,\"output\":1,\"logs\":["
                             + String.join(",", Collections.nCopies(20, "{\"level\":\"INFO\",\"message\":\"x\"}"))
                             + "]}"));
+            // The leader's loops may wait for the same row, so only the statement that writes the lines counts.
             await("the lines wait for the row", () -> jdbc.queryForObject("SELECT count(*) FROM pg_stat_activity "
-                    + "WHERE wait_event_type = 'Lock' AND datname = current_database()", Integer.class) > 0);
+                    + "WHERE wait_event_type = 'Lock' AND datname = current_database() "
+                    + "AND query LIKE '%INSERT INTO task_log%'", Integer.class) > 0);
             first = takeConnection();
             first.get(5, TimeUnit.SECONDS);
             // Waits for the connection of the lines and gets it before the call can ask for another one.
