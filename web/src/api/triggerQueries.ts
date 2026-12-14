@@ -3,6 +3,7 @@ import { liveFiringsFor, mergeLive, rememberLiveFiring } from '../features/trigg
 import { prependFiring, removeFromList, replaceInList, type FiringPages } from '../features/triggers/triggerView';
 import { apiGet } from './client';
 import { arr, obj, toRunSummary } from './normalize';
+import { withTimeLimit } from './timeLimit';
 import { fetchRun, keys } from './queries';
 import type { Page, RunSummary } from './types';
 import { triggersApi, type SecretResult, type Trigger, type TriggerInput, type TriggerList } from './triggers';
@@ -52,7 +53,7 @@ const MAX_SINGLE_RUN_READS = 20;
 
 async function triggerRunsPage(id: string, page: number, signal?: AbortSignal): Promise<Page<RunSummary>> {
   const q = new URLSearchParams({ trigger: id, page: String(page), size: String(TRIGGER_RUNS_PAGE_SIZE) });
-  const o = obj(await apiGet(`/runs?${q.toString()}`, signal));
+  const o = obj(await withTimeLimit(signal, (s) => apiGet(`/runs?${q.toString()}`, s)));
   const items = arr(o.items).map(toRunSummary);
   return { items, page, size: items.length, total: typeof o.total === 'number' ? o.total : items.length };
 }

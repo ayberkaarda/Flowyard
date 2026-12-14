@@ -7,6 +7,7 @@ import {
   applyLeaseRenewed,
   applyRunStateChanged,
   applyRunStateToList,
+  applyTaskEvents,
   applyTaskStateChanged,
   applyTaskStateToList,
   mergeLogLines,
@@ -213,5 +214,31 @@ describe('parseEvent', () => {
     expect(parseEvent('task.state_changed', '{bad')).toBeNull();
     expect(parseEvent('task.state_changed', JSON.stringify({ runId: RUN, state: 'NOPE' }))).toBeNull();
     expect(parseEvent('run.finished', JSON.stringify({ runId: RUN, state: 'FAILED', ts: t(4) }))).toMatchObject({ type: 'run.state_changed', state: 'FAILED' });
+  });
+});
+
+describe('applyTaskEvents', () => {
+  const events = [
+    changed({ ts: t(0) }),
+    { type: 'task.lease_renewed', runId: RUN, taskId: 'a', taskKey: 'extract', workerId: 'worker-1', leaseUntil: t(41), ts: t(4) } satisfies TaskLeaseRenewed,
+    changed({}),
+    changed({ taskId: 'b', taskKey: 'load', state: 'READY', previousState: 'PENDING', attempt: 0, ts: t(5) }),
+    changed({ taskId: '', taskKey: 'load', state: 'RUNNING', previousState: 'READY', ts: t(6) }),
+    changed({ taskId: 'x', taskKey: 'unknown', ts: t(7) }),
+  ];
+
+  it('ends where the events one by one end, and hands back those of unknown tasks', () => {
+    const missing: TaskStateChanged[] = [];
+    const base = run();
+    const batch = applyTaskEvents(base, events, (e) => missing.push(e));
+    expect(batch).toEqual(events.reduce((r, e) => applyTaskEvents(r, [e]), base));
+    expect(batch.taskCounts).toEqual({ SUCCEEDED: 1, RUNNING: 1 });
+    expect(missing.map((e) => e.taskKey)).toEqual(['unknown']);
+    expect(base).toEqual(run());
+  });
+
+  it('returns the same run when no event applies', () => {
+    const base = run();
+    expect(applyTaskEvents(base, [changed({ ts: t(0) }), changed({ taskId: 'x', taskKey: 'unknown' })])).toBe(base);
   });
 });

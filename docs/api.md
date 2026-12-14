@@ -670,7 +670,9 @@ data: {"runId":"6f0c...","fanOut":"resize","source":"list","joins":["collect"],"
   and their creation itself has no task event.
 
 There is no replay: `Last-Event-ID` is ignored. A client that reconnects (EventSource does so by itself) should
-reload the run, as it should after `stream.resync`.
+reload the run, as it should after `stream.resync`. Events that arrive before that answer should wait for it and be
+applied on top: the state shown until then misses the events between the two streams, and an answer may be older than
+an event that overtook it. A read sent before the stream opened does not count as the reload.
 
 ### How it works
 
