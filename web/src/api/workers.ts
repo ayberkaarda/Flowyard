@@ -19,7 +19,10 @@ export interface WorkerEntry {
   concurrency: number | null;
   /** Null when the count was given up (a stall) or the worker is not registered. */
   runningTasks: number | null;
+  /** At most the first 50 names in sorted order. */
   handlers: string[];
+  /** How many handlers the worker has, the ones left out of `handlers` included. */
+  handlerCount: number;
   startedAt: string | null;
   lastSeenAt: string | null;
   /** How old the last report was when the API answered. */
@@ -30,7 +33,7 @@ export interface WorkerEntry {
 
 export interface WorkersSnapshot {
   sampledAt: string | null;
-  /** The API cut the list at its cap; live workers come first, so the missing ones are the oldest. */
+  /** The API cut the list at one of its caps; live workers come first. */
   truncated: boolean;
   workers: WorkerEntry[];
   /** Client clock (ms) when the answer arrived: ages are counted from here. */
@@ -59,6 +62,7 @@ function toWorkerEntry(raw: unknown): WorkerEntry | null {
   const state = STATES.find((s) => s === o.state) ?? 'lost';
   const connection: WorkerConnection = o.connection === 'database' || o.connection === 'worker-api' ? o.connection : workerConnection(workerId);
   const concurrency = count(o.concurrency);
+  const handlers = arr(o.handlers).filter((h): h is string => typeof h === 'string' && h !== '');
   return {
     workerId,
     connection,
@@ -69,7 +73,8 @@ function toWorkerEntry(raw: unknown): WorkerEntry | null {
     duplicateId: o.duplicateId === true,
     concurrency: concurrency !== null && concurrency > 0 ? concurrency : null,
     runningTasks: count(o.runningTasks),
-    handlers: arr(o.handlers).filter((h): h is string => typeof h === 'string' && h !== ''),
+    handlers,
+    handlerCount: Math.max(handlers.length, count(o.handlerCount) ?? 0),
     startedAt: str(o.startedAt),
     lastSeenAt: str(o.lastSeenAt),
     lastSeenAgoMillis: millis(o.lastSeenAgoMillis),
@@ -102,12 +107,13 @@ export async function fetchWorkers(signal?: AbortSignal): Promise<WorkersSnapsho
 }
 
 /** `poll` is on for the Workers view only; elsewhere the answer is read once and goes stale after 30 s. */
-export function useWorkers(options: { poll?: boolean } = {}) {
+export function useWorkers(options: { poll?: boolean; enabled?: boolean } = {}) {
   return useQuery({
     queryKey: workerKeys.snapshot,
     queryFn: ({ signal }) => fetchWorkers(signal),
     refetchInterval: (query) => (options.poll && !(query.state.status === 'success' && query.state.data === null) ? WORKERS_POLL_MS : false),
     staleTime: options.poll ? 0 : WORKERS_STALE_MS,
     retry: false,
+    enabled: options.enabled ?? true,
   });
 }

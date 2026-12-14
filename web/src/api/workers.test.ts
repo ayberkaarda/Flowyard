@@ -34,6 +34,7 @@ describe('the /workers answer', () => {
       concurrency: 8,
       runningTasks: 3,
       handlers: ['echo'],
+      handlerCount: 1,
       startedAt: '2026-12-14T10:00:00Z',
       lastSeenAt: '2026-12-14T10:01:00Z',
       lastSeenAgoMillis: 4200,
@@ -51,6 +52,15 @@ describe('the /workers answer', () => {
     expect(s.workers).toHaveLength(1);
     expect(s.workers[0]).toMatchObject({ state: 'lost', connection: 'database', runningTasks: null, concurrency: null, lastSeenAgoMillis: null, handlers: [] });
     expect(toWorkersSnapshot(undefined, 1)).toEqual({ sampledAt: null, truncated: false, workers: [], receivedAt: 1 });
+  });
+
+  it('reads how many handlers there are beyond the ones it lists', () => {
+    const counts = (over: Record<string, unknown>) => toWorkersSnapshot({ workers: [{ ...row, handlers: ['a', 'b'], ...over }] }, 1).workers[0]?.handlerCount;
+    expect(counts({ handlerCount: 62 })).toBe(62);
+    // An older API sends no count, an unregistered worker null.
+    expect(counts({})).toBe(2);
+    expect(counts({ handlers: null, handlerCount: null })).toBe(0);
+    expect(counts({ handlerCount: 1 })).toBe(2);
   });
 
   it('keeps an unregistered worker with null registry fields, and both rows of a duplicate id', () => {
