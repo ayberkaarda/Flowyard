@@ -332,16 +332,29 @@ public final class ExecutionSql {
 
     /**
      * Locks a task and all of its transitive descendants in ascending id, in one statement (last-attempt failure,
-     * after {@link #LOCK_RUN}). Parameters: {@code runId}, {@code id}, {@code taskKey}.
+     * after {@link #LOCK_RUN}). Parameters: {@code runId}, {@code taskKey}.
+     *
+     * <p>The form makes the cost follow the descendants, not the run, and must not be "simplified" ({@code FailurePlanIT},
+     * ADR 0004). The walk probes the edges once per task reached. The two bounds on {@code parent_key} mean equality;
+     * written as a range with an order and {@code WITH TIES} (all edges of that one parent) they make every index but the
+     * primary key of {@code task_edge} need a sort, and they end its scan at the last edge of the parent. Together with the
+     * distinct values set by V18 this keeps the planner from the index on the child, which would read all edges of the
+     * run per task. A row comparison {@code (run_id, parent_key) <= (..)} would not end the scan before the end of the run;
+     * a plain join may read all edges once per level. The rows are then locked by primary key, as in
+     * {@link #LOCK_COMPLETION}.
      */
     public static final String LOCK_TASK_AND_DESCENDANTS = """
-            WITH RECURSIVE descendants(task_key) AS (
-                SELECT e.child_key FROM task_edge e WHERE e.run_id = :runId AND e.parent_key = :taskKey
+            WITH RECURSIVE reached(run_id, task_key) AS (
+                SELECT CAST(:runId AS uuid), CAST(:taskKey AS text)
                 UNION
-                SELECT e.child_key FROM task_edge e JOIN descendants d ON e.parent_key = d.task_key
-                WHERE e.run_id = :runId)
+                SELECT r.run_id, e.child_key FROM reached r CROSS JOIN LATERAL (
+                    SELECT x.child_key FROM task_edge x
+                    WHERE x.run_id = r.run_id AND x.parent_key >= r.task_key AND x.parent_key <= r.task_key
+                    ORDER BY x.parent_key FETCH FIRST ROW WITH TIES) e)
             SELECT id FROM task_instance
-            WHERE run_id = :runId AND (id = :id OR task_key IN (SELECT task_key FROM descendants))
+            WHERE id = ANY (ARRAY(
+                SELECT (SELECT t.id FROM task_instance t WHERE t.run_id = r.run_id AND t.task_key = r.task_key)
+                FROM reached r))
             ORDER BY id
             FOR NO KEY UPDATE""";
 
@@ -551,19 +564,25 @@ public final class ExecutionSql {
                               OFFSET 0)""";
 
     /**
-     * Marks every transitive descendant of a failed task that has not started UPSTREAM_FAILED. Parameters:
-     * {@code runId}, {@code taskKey} (the failed task).
+     * Marks every transitive descendant of a failed task that has not started UPSTREAM_FAILED. The form is that of
+     * {@link #LOCK_TASK_AND_DESCENDANTS}; the failed task itself is DEAD by now and does not match, and
+     * {@code IS TRUE} hides the state from the partial indexes. Parameters: {@code runId}, {@code taskKey} (the
+     * failed task).
      */
     public static final String MARK_DESCENDANTS_UPSTREAM_FAILED = """
-            WITH RECURSIVE descendants(task_key) AS (
-                SELECT e.child_key FROM task_edge e WHERE e.run_id = :runId AND e.parent_key = :taskKey
+            WITH RECURSIVE reached(run_id, task_key) AS (
+                SELECT CAST(:runId AS uuid), CAST(:taskKey AS text)
                 UNION
-                SELECT e.child_key FROM task_edge e JOIN descendants d ON e.parent_key = d.task_key
-                WHERE e.run_id = :runId)
+                SELECT r.run_id, e.child_key FROM reached r CROSS JOIN LATERAL (
+                    SELECT x.child_key FROM task_edge x
+                    WHERE x.run_id = r.run_id AND x.parent_key >= r.task_key AND x.parent_key <= r.task_key
+                    ORDER BY x.parent_key FETCH FIRST ROW WITH TIES) e)
             UPDATE task_instance t
             SET state = 'UPSTREAM_FAILED', updated_at = now()
-            WHERE t.run_id = :runId AND t.state IN ('PENDING', 'READY')
-              AND t.task_key IN (SELECT task_key FROM descendants)""";
+            WHERE t.id = ANY (ARRAY(
+                SELECT (SELECT t.id FROM task_instance t WHERE t.run_id = r.run_id AND t.task_key = r.task_key)
+                FROM reached r))
+              AND (t.state IN ('PENDING', 'READY')) IS TRUE""";
 
     /**
      * Marks a RUNNING run SUCCEEDED once every task has SUCCEEDED. Issued by the worker in its own autocommit
@@ -758,19 +777,24 @@ public final class ExecutionSql {
 
     /**
      * Turns the UPSTREAM_FAILED descendants of a requeued task back into PENDING. Descendants that also depend on
-     * another failed task are marked UPSTREAM_FAILED again by {@link #UPSTREAM_FAILED_RUN} afterwards.
+     * another failed task are marked UPSTREAM_FAILED again by {@link #UPSTREAM_FAILED_RUN} afterwards. The form is
+     * that of {@link #MARK_DESCENDANTS_UPSTREAM_FAILED}; the requeued task itself is READY by now and does not match.
      * Parameters: {@code runId}, {@code taskKey}.
      */
     public static final String RESET_UPSTREAM_FAILED_DESCENDANTS = """
-            WITH RECURSIVE descendants(task_key) AS (
-                SELECT e.child_key FROM task_edge e WHERE e.run_id = :runId AND e.parent_key = :taskKey
+            WITH RECURSIVE reached(run_id, task_key) AS (
+                SELECT CAST(:runId AS uuid), CAST(:taskKey AS text)
                 UNION
-                SELECT e.child_key FROM task_edge e JOIN descendants d ON e.parent_key = d.task_key
-                WHERE e.run_id = :runId)
+                SELECT r.run_id, e.child_key FROM reached r CROSS JOIN LATERAL (
+                    SELECT x.child_key FROM task_edge x
+                    WHERE x.run_id = r.run_id AND x.parent_key >= r.task_key AND x.parent_key <= r.task_key
+                    ORDER BY x.parent_key FETCH FIRST ROW WITH TIES) e)
             UPDATE task_instance t
             SET state = 'PENDING', updated_at = now()
-            WHERE t.run_id = :runId AND t.state = 'UPSTREAM_FAILED'
-              AND t.task_key IN (SELECT task_key FROM descendants)""";
+            WHERE t.id = ANY (ARRAY(
+                SELECT (SELECT t.id FROM task_instance t WHERE t.run_id = r.run_id AND t.task_key = r.task_key)
+                FROM reached r))
+              AND (t.state = 'UPSTREAM_FAILED') IS TRUE""";
 
     /**
      * Re-opens a FAILED run once no task of it is DEAD any more. Parameter: {@code runId}.
@@ -811,30 +835,47 @@ public final class ExecutionSql {
 
     /**
      * Promotes every PENDING task of a run whose parents have all SUCCEEDED (tasks without parents start READY
-     * and are left alone). Parameter: {@code runId}.
+     * and are left alone). Reads the PENDING tasks of the run once and the parents of each by index: {@code OFFSET 0} keeps
+     * the checks subqueries per task instead of joins of the PENDING tasks with one another, and the range with an order
+     * binds them to the index on the child, as in {@link #LOCK_TASK_AND_DESCENDANTS}. {@code IS TRUE} hides the state from
+     * the index over the active tasks of all runs; the index on a run's open tasks remains. Parameter: {@code runId}.
      */
     public static final String PROMOTE_RUN = """
             UPDATE task_instance c
             SET state = 'READY', available_at = now(), updated_at = now()
-            WHERE c.run_id = :runId AND c.state = 'PENDING'
-              AND EXISTS (SELECT 1 FROM task_edge e WHERE e.run_id = c.run_id AND e.child_key = c.task_key)
+            WHERE c.run_id = :runId AND c.state <> 'SUCCEEDED' AND (c.state = 'PENDING') IS TRUE
+              AND EXISTS (SELECT 1 FROM task_edge e
+                          WHERE e.run_id = c.run_id AND e.child_key >= c.task_key AND e.child_key <= c.task_key
+                          ORDER BY e.child_key OFFSET 0)
               AND NOT EXISTS (SELECT 1 FROM task_edge e
-                              JOIN task_instance p ON p.run_id = e.run_id AND p.task_key = e.parent_key
-                              WHERE e.run_id = c.run_id AND e.child_key = c.task_key
-                                AND p.state <> 'SUCCEEDED')""";
+                              WHERE e.run_id = c.run_id AND e.child_key >= c.task_key AND e.child_key <= c.task_key
+                                AND (SELECT p.state FROM task_instance p
+                                     WHERE p.run_id = e.run_id AND p.task_key = e.parent_key) <> 'SUCCEEDED'
+                              ORDER BY e.child_key OFFSET 0)""";
 
     /**
-     * Marks not-started tasks of a run with a DEAD or UPSTREAM_FAILED parent UPSTREAM_FAILED. Covers one DAG level
-     * per execution; repeat until it updates nothing. Parameter: {@code runId}.
+     * Marks the not-started tasks of a run below a DEAD or UPSTREAM_FAILED task UPSTREAM_FAILED, through all levels of
+     * the graph in one execution. The walk of {@link #LOCK_TASK_AND_DESCENDANTS}, started at every failed task and
+     * continued only through tasks it marks: a task that has started or finished keeps its state and what hangs below
+     * it. The caller holds the run row and {@link #LOCK_OPEN_TASKS}. Parameter: {@code runId}.
      */
     public static final String UPSTREAM_FAILED_RUN = """
-            UPDATE task_instance c
+            WITH RECURSIVE blocked(run_id, id, task_key) AS (
+                SELECT t.run_id, t.id, t.task_key FROM task_instance t
+                WHERE t.run_id = :runId AND t.state IN ('DEAD', 'UPSTREAM_FAILED')
+                UNION
+                SELECT b.run_id, c.id, c.task_key FROM blocked b CROSS JOIN LATERAL (
+                    SELECT x.child_key FROM task_edge x
+                    WHERE x.run_id = b.run_id AND x.parent_key >= b.task_key AND x.parent_key <= b.task_key
+                    ORDER BY x.parent_key FETCH FIRST ROW WITH TIES) e CROSS JOIN LATERAL (
+                    SELECT t.id, t.task_key FROM task_instance t
+                    WHERE t.run_id = b.run_id AND t.task_key = e.child_key
+                      AND (t.state IN ('PENDING', 'READY')) IS TRUE
+                    OFFSET 0) c)
+            UPDATE task_instance t
             SET state = 'UPSTREAM_FAILED', updated_at = now()
-            WHERE c.run_id = :runId AND c.state IN ('PENDING', 'READY')
-              AND EXISTS (SELECT 1 FROM task_edge e
-                          JOIN task_instance p ON p.run_id = e.run_id AND p.task_key = e.parent_key
-                          WHERE e.run_id = c.run_id AND e.child_key = c.task_key
-                            AND p.state IN ('DEAD', 'UPSTREAM_FAILED'))""";
+            WHERE t.id = ANY (ARRAY(SELECT b.id FROM blocked b))
+              AND (t.state IN ('PENDING', 'READY')) IS TRUE""";
 
     /** Marks a RUNNING run that contains a DEAD task FAILED. Parameter: {@code runId}. */
     public static final String FAIL_RUN_IF_DEAD = """

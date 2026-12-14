@@ -69,10 +69,7 @@ public final class DeadLetters {
                 .param("taskKey", taskKey)
                 .update();
         // Descendants that also hang below another failed task stay blocked.
-        int level;
-        do {
-            level = jdbc.sql(ExecutionSql.UPSTREAM_FAILED_RUN).param("runId", runId).update();
-        } while (level > 0);
+        jdbc.sql(ExecutionSql.UPSTREAM_FAILED_RUN).param("runId", runId).update();
         jdbc.sql(ExecutionSql.REOPEN_RUN).param("runId", runId).update();
         jdbc.sql(ExecutionSql.INSERT_LOG_LOCKED)
                 .param("taskId", taskId)

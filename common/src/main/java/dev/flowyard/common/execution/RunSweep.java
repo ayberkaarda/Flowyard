@@ -35,12 +35,7 @@ public final class RunSweep {
         jdbc.sql(ExecutionSql.SET_HISTORY_CAUSE).param("cause", "SWEEP").query().listOfRows();
         jdbc.sql(ExecutionSql.LOCK_RUN).param("runId", runId).query().listOfRows();
         jdbc.sql(ExecutionSql.LOCK_OPEN_TASKS).param("runId", runId).query().listOfRows();
-        int upstreamFailed = 0;
-        int level;
-        do {
-            level = jdbc.sql(ExecutionSql.UPSTREAM_FAILED_RUN).param("runId", runId).update();
-            upstreamFailed += level;
-        } while (level > 0);
+        int upstreamFailed = jdbc.sql(ExecutionSql.UPSTREAM_FAILED_RUN).param("runId", runId).update();
         int promoted = jdbc.sql(ExecutionSql.PROMOTE_RUN).param("runId", runId).update();
         int finished = jdbc.sql(ExecutionSql.FAIL_RUN_IF_DEAD).param("runId", runId).update()
                 + jdbc.sql(ExecutionSql.FINISH_RUN_IF_SUCCEEDED).param("runId", runId).update();
