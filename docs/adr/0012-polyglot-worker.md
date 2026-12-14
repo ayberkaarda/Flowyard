@@ -1240,7 +1240,7 @@ Cut after review to keep M8 a module of size M. Each can be added later without 
 
 | Item | Why it can wait |
 |---|---|
-| Claims that wait on the server (long poll) | Decided against for now. Most of the gain was the wait between two steps of a chain, and `readied` in the answer of `complete` removes that without a waiting request. What remains is the first claim of an idle fleet: up to `max-poll-interval` for one worker, a small part of it for many. Build a wait that claims nothing, so that no lease can be orphaned, once a small fleet is measured to need new runs started in under 250 ms. |
+| Claims that wait on the server (long poll) | Decided against for now. Most of the gain was the wait between two steps of a chain, and `readied` in the answer of `complete` removes that without a waiting request. What still waits for a poll: the first claim of an idle fleet (up to `max-poll-interval` for one worker, a small part of it for many), due retries, tasks that other idle workers could take, and the rare claim that misses a task just made ready (deviation 30). Build a wait that claims nothing, so that no lease can be orphaned, once a small fleet is measured to need new runs started in under 250 ms. |
 | `http.call` in Go and shared destination-policy vectors | A security port with known divergences (see [Handlers](#handlers)); the profile narrows the handler set instead. |
 | Routing by worker pool (custom handlers in other languages) | Changes the fair claim and its index; sketched under [Mixed fleets](#mixed-fleets). |
 | Tenant- or handler-scoped credentials | Needs the claim to filter (routing). |
