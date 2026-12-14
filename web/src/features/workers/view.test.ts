@@ -1,142 +1,263 @@
 import { describe, expect, it } from 'vitest';
 import { toWorkersSnapshot, type WorkersSnapshot } from '../../api/workers';
-import { ageMillisOf, countWorkers, groupByState, sortWorkers, toRow, workerRows, workersScreen } from './view';
+import { announcement, countWorkers, filterOptions, filterRows, handlerCoverage, workersScreen, workersView, type WorkersView } from './view';
 
-const T0 = 1_000_000;
+const T0 = Date.parse('2026-12-14T10:00:00Z');
 
 const w = (workerId: string, state: string, extra: Record<string, unknown> = {}) => ({
   workerId,
   state,
-  kind: workerId.includes(':') ? 'go' : null,
+  kind: workerId.includes(':') ? 'go' : 'java',
   concurrency: 4,
   runningTasks: 1,
+  handlers: ['echo', 'sleep'],
+  startedAt: '2026-12-14T09:00:00Z',
   lastSeenAgoMillis: 2000,
   ...extra,
 });
 
-const first = (s: WorkersSnapshot) => {
-  const e = s.workers[0];
-  if (!e) throw new Error('no worker');
-  return e;
+const snap = (workers: unknown[], extra: Record<string, unknown> = {}): WorkersSnapshot =>
+  toWorkersSnapshot({ sampledAt: '2026-12-14T10:00:00Z', workers, ...extra }, T0);
+
+const view = (workers: unknown[], extra?: Record<string, unknown>): WorkersView => workersView(snap(workers, extra));
+
+const order = (v: WorkersView) => v.rows.map((r) => `${r.state} ${r.workerId}`);
+
+const rowOf = (v: WorkersView, workerId: string) => {
+  const row = v.rows.find((r) => r.workerId === workerId);
+  if (!row) throw new Error(`no row of ${workerId}`);
+  return row;
 };
 
-const snap = (workers: unknown[], extra: Record<string, unknown> = {}): WorkersSnapshot => toWorkersSnapshot({ workers, ...extra }, T0);
-
-describe('ages', () => {
-  it('add the time since the read to the age the API gave', () => {
-    const e = first(snap([w('a', 'live', { lastSeenAgoMillis: 4200 })]));
-    expect(ageMillisOf(e, T0, T0)).toBe(4200);
-    expect(ageMillisOf(e, T0, T0 + 3000)).toBe(7200);
-    // A clock that went back never makes a worker younger than it was.
-    expect(ageMillisOf(e, T0, T0 - 500)).toBe(4200);
+describe('the order of the list', () => {
+  it('is lost, unregistered, live with a warning, live, ended', () => {
+    const v = view([
+      w('a', 'live'),
+      w('b', 'ended'),
+      w('c', 'live', { handlers: ['echo'] }),
+      w('d', 'unregistered'),
+      w('z', 'live', { duplicateId: true }),
+      w('z', 'live', { duplicateId: true, startedAt: '2026-12-14T08:00:00Z' }),
+      w('e', 'lost'),
+    ]);
+    expect(order(v)).toEqual(['lost e', 'unregistered d', 'live z', 'live z', 'live c', 'live a', 'ended b']);
+    // Two processes with one id: the older one first, each with a key of its own.
+    expect(v.rows[2]?.startedAt).toBe('2026-12-14T08:00:00Z');
+    expect(new Set(v.rows.map((r) => r.key)).size).toBe(7);
   });
 
-  it('are null when the API gave none', () => {
-    const e = first(snap([w('a', 'live', { lastSeenAgoMillis: null })]));
-    expect(toRow(e, T0, T0 + 10).ageMillis).toBeNull();
+  it('puts the latest heard lost worker and the latest ended one first', () => {
+    const v = view([
+      w('a', 'lost', { lastSeenAgoMillis: 90_000 }),
+      w('b', 'lost', { lastSeenAgoMillis: 60_000 }),
+      w('c', 'lost', { lastSeenAgoMillis: null }),
+      w('d', 'ended', { endedAt: '2026-12-14T09:50:00Z' }),
+      w('e', 'ended', { endedAt: '2026-12-14T09:55:00Z' }),
+    ]);
+    expect(order(v)).toEqual(['lost b', 'lost a', 'lost c', 'ended e', 'ended d']);
+  });
+
+  it('reads numbers in an id as numbers, and never sorts by load', () => {
+    const v = view([w('go-10', 'live', { runningTasks: 4 }), w('go-2', 'live', { runningTasks: 0 }), w('go-1', 'live', { runningTasks: 2 })]);
+    expect(order(v)).toEqual(['live go-1', 'live go-2', 'live go-10']);
+  });
+});
+
+describe('times', () => {
+  it('are measured on the clock of the server', () => {
+    const v = workersView(toWorkersSnapshot({ sampledAt: '2026-12-14T10:00:00Z', workers: [w('a', 'live'), w('b', 'ended', { endedAt: '2026-12-14T09:58:00Z' })] }, T0 + 3_600_000));
+    expect(rowOf(v, 'a').upMillis).toBe(3_600_000);
+    expect(rowOf(v, 'b').endedAgoMillis).toBe(120_000);
+  });
+
+  it('are null when the API gave none, and never negative', () => {
+    expect(rowOf(view([w('a', 'live', { startedAt: null })]), 'a').upMillis).toBeNull();
+    expect(rowOf(view([w('a', 'live', { startedAt: 'yesterday' })]), 'a').upMillis).toBeNull();
+    expect(rowOf(view([w('a', 'live', { startedAt: '2026-12-14T11:00:00Z' })]), 'a').upMillis).toBe(0);
   });
 });
 
 describe('row flags', () => {
-  it('marks all slots busy only for a live worker at its limit', () => {
-    const rows = snap([
-      w('a', 'live', { concurrency: 2, runningTasks: 2 }),
-      w('b', 'live', { concurrency: 2, runningTasks: 1 }),
-      w('c', 'lost', { concurrency: 2, runningTasks: 2 }),
-    ]).workers.map((e) => toRow(e, T0, T0));
-    expect(rows.map((r) => r.allSlotsBusy)).toEqual([true, false, false]);
-  });
-
-  it('marks an unknown running count, except on an ended worker', () => {
-    const rows = snap([w('a', 'live', { runningTasks: null }), w('b', 'ended', { runningTasks: null }), w('c', 'live')]).workers.map((e) => toRow(e, T0, T0));
-    expect(rows.map((r) => r.runningUnknown)).toEqual([true, false, false]);
-  });
-});
-
-describe('sorting and grouping', () => {
-  const s = snap([w('z', 'ended'), w('b', 'lost'), w('m', 'live'), w('a', 'live'), w('q', 'unregistered'), w('a', 'live', { startedAt: '2026-01-01T00:00:00Z' })]);
-
-  it('puts live first, then unregistered, lost, ended, by id inside a state, without touching the input', () => {
-    const before = s.workers.map((x) => x.workerId);
-    expect(sortWorkers(s.workers).map((x) => [x.state, x.workerId])).toEqual([
-      ['live', 'a'],
-      ['live', 'a'],
-      ['live', 'm'],
-      ['unregistered', 'q'],
-      ['lost', 'b'],
-      ['ended', 'z'],
+  it('a live worker is full at its limit and above it', () => {
+    const v = view([
+      w('a', 'live', { runningTasks: 4 }),
+      w('b', 'live', { runningTasks: 5 }),
+      w('c', 'live', { runningTasks: 3 }),
+      w('d', 'live', { runningTasks: null }),
+      w('e', 'lost', { runningTasks: 4 }),
     ]);
-    expect(s.workers.map((x) => x.workerId)).toEqual(before);
+    expect(v.rows.filter((r) => r.full).map((r) => r.workerId)).toEqual(['a', 'b']);
   });
 
-  it('groups the non-empty states in order', () => {
-    expect(groupByState(workerRows(snap([w('a', 'ended'), w('b', 'live')]), T0)).map((g) => [g.state, g.rows.length])).toEqual([
-      ['live', 1],
-      ['ended', 1],
+  it('processes that share an id are full together only', () => {
+    const twins = (runningTasks: number) => view([w('a', 'live', { runningTasks, duplicateId: true }), w('a', 'live', { runningTasks, duplicateId: true, startedAt: null })]);
+    expect(twins(4).rows.map((r) => [r.processes, r.full])).toEqual([
+      [2, false],
+      [2, false],
     ]);
+    expect(twins(8).counts.full).toBe(2);
+    // The other process is in the part of the list that was cut.
+    expect(rowOf(view([w('a', 'live', { duplicateId: true })], { truncated: true }), 'a').processes).toBe(2);
+  });
+
+  it('a lost process shares the tasks with a live one that has its id', () => {
+    const v = view([w('a', 'live'), w('a', 'lost', { startedAt: '2026-12-14T09:30:00Z' }), w('b', 'lost')]);
+    expect(v.rows.filter((r) => r.sharesTasks).map((r) => [r.workerId, r.state])).toEqual([['a', 'lost']]);
   });
 });
 
 describe('counts', () => {
-  it('count states, live kinds, slots, unknown counts and duplicates', () => {
+  it('count the running tasks once per worker id, and no more than there are slots', () => {
     const c = countWorkers(
       snap([
         w('compose:go-1', 'live', { concurrency: 8, runningTasks: 3 }),
-        w('compose:go-2', 'live', { concurrency: 8, runningTasks: null }),
-        w('j-1', 'live', { concurrency: 4, runningTasks: 4, duplicateId: true }),
-        w('j-1', 'live', { concurrency: 4, runningTasks: 0, duplicateId: true }),
-        w('x:y', 'live', { kind: null }),
-        w('j-2', 'lost'),
+        w('compose:go-2', 'live', { concurrency: 8, runningTasks: 9 }),
+        w('j-1', 'live', { concurrency: 4, runningTasks: 6, duplicateId: true }),
+        w('j-1', 'live', { concurrency: 4, runningTasks: 6, duplicateId: true }),
+        w('j-2', 'lost', { concurrency: 5, runningTasks: 2 }),
         w('j-3', 'ended'),
+        w('j-4', 'unregistered', { concurrency: null, runningTasks: 2 }),
       ]).workers,
     );
-    expect(c.total).toBe(7);
-    expect(c.byState).toEqual({ live: 5, lost: 1, ended: 1, unregistered: 0 });
-    expect(c.liveByKind).toEqual({ go: 2, java: 2, other: 1 });
-    expect(c.slots).toBe(8 + 8 + 4 + 4 + 4);
-    expect(c.busySlots).toBe(3 + 4 + 0 + 1);
-    expect(c.unknownRunning).toBe(1);
-    expect(c.duplicates).toBe(2);
+    expect(c).toEqual({
+      total: 7,
+      byState: { live: 4, lost: 1, ended: 1, unregistered: 1 },
+      slots: 24,
+      busySlots: 3 + 8 + 6,
+      loadUnknown: false,
+      lostSlots: 5,
+      unregisteredTasks: 2,
+      full: 1,
+    });
+  });
+
+  it('say when the load of a live worker is unknown', () => {
+    expect(countWorkers(snap([w('a', 'live', { runningTasks: null })]).workers).loadUnknown).toBe(true);
+    expect(countWorkers(snap([w('a', 'lost', { runningTasks: null })]).workers).loadUnknown).toBe(false);
+  });
+});
+
+describe('handlers', () => {
+  const coverage = (workers: unknown[]) => handlerCoverage(snap(workers).workers);
+
+  it('are covered only when every live worker has them; gaps come first', () => {
+    const h = coverage([
+      w('a', 'live', { handlers: ['sleep', 'echo', 'report'] }),
+      w('b', 'live', { handlers: ['sleep', 'echo'] }),
+      w('c', 'lost', { handlers: ['invoice', 'echo'] }),
+    ]);
+    expect(h.items.map((i) => [i.name, i.status, i.have, i.missingOn])).toEqual([
+      ['invoice', 'none', 0, ['a', 'b']],
+      ['report', 'some', 1, ['b']],
+      ['echo', 'all', 2, []],
+      ['sleep', 'all', 2, []],
+    ]);
+    expect(h).toMatchObject({ live: 2, covered: 2, gaps: 2, lacking: 2, cut: 0 });
+  });
+
+  it('have no count when nobody is live', () => {
+    const h = coverage([w('c', 'lost'), w('d', 'ended', { handlers: ['old'] })]);
+    expect(h.items.map((i) => [i.name, i.status])).toEqual([
+      ['echo', 'idle'],
+      ['old', 'idle'],
+      ['sleep', 'idle'],
+    ]);
+    expect(h).toMatchObject({ live: 0, covered: 0, gaps: 0 });
+  });
+
+  it('are not missing on a worker whose list the API cut', () => {
+    const cut = w('b', 'live', { handlers: ['echo'], handlerCount: 63 });
+    const h = coverage([w('a', 'live'), cut]);
+    expect(h.items.map((i) => [i.name, i.status, i.missingOn, i.unsure])).toEqual([
+      ['sleep', 'unsure', [], 1],
+      ['echo', 'all', [], 0],
+    ]);
+    expect(h).toMatchObject({ gaps: 0, lacking: 0, cut: 62 });
+    // A third worker that lists all it has does lack it.
+    expect(coverage([w('a', 'live'), cut, w('c', 'live', { handlers: ['echo'] })]).items[0]).toMatchObject({ name: 'sleep', status: 'some', missingOn: ['c'] });
+    // Nobody lists it: no single worker is the odd one out.
+    const nobody = view([w('a', 'live'), cut, w('c', 'lost', { handlers: ['invoice'] })]);
+    expect(nobody.handlers.items[0]).toMatchObject({ name: 'invoice', status: 'none', have: 0, missingOn: ['a'], unsure: 1 });
+    expect(rowOf(nobody, 'a').lacks).toEqual([]);
+  });
+
+  it('a row lacks what another live worker has, not what no live worker has', () => {
+    const v = view([w('a', 'live', { handlers: ['echo', 'report'] }), w('b', 'live', { handlers: ['echo'] }), w('c', 'lost', { handlers: ['invoice'] })]);
+    expect(rowOf(v, 'b').lacks).toEqual(['report']);
+    expect(rowOf(v, 'a').lacks).toEqual([]);
+    expect(rowOf(v, 'c').lacks).toEqual([]);
+  });
+});
+
+describe('filters', () => {
+  const v = view([w('go-1', 'live', { runningTasks: 4 }), w('GO-2', 'live', { handlers: ['echo'] }), w('x', 'lost')]);
+
+  it('offer All and Live always, the others when they match something or are selected', () => {
+    expect(filterOptions(v.counts, 'all').map((f) => [f.id, f.count])).toEqual([
+      ['all', 3],
+      ['live', 2],
+      ['full', 1],
+      ['lost', 1],
+    ]);
+    const nobody = view([w('x', 'lost')]).counts;
+    expect(filterOptions(nobody, 'ended').map((f) => [f.id, f.count])).toEqual([
+      ['all', 1],
+      ['live', 0],
+      ['lost', 1],
+      ['ended', 0],
+    ]);
+  });
+
+  it('combine the state, a part of the id in any case, and a missing handler', () => {
+    const ids = (query: Partial<Parameters<typeof filterRows>[1]>) => filterRows(v.rows, { filter: 'all', search: '', without: null, ...query }).map((r) => r.workerId);
+    expect(ids({})).toHaveLength(3);
+    expect(ids({ filter: 'full' })).toEqual(['go-1']);
+    expect(ids({ filter: 'lost' })).toEqual(['x']);
+    expect(ids({ search: ' go ' })).toEqual(['GO-2', 'go-1']);
+    expect(ids({ without: 'sleep' })).toEqual(['GO-2']);
+    expect(ids({ without: 'sleep', search: 'x' })).toEqual([]);
   });
 });
 
 describe('the screen', () => {
   it('is loading before the first read and failed when that read failed', () => {
-    expect(workersScreen({ data: undefined, failed: false }, T0)).toEqual({ kind: 'loading' });
-    expect(workersScreen({ data: undefined, failed: true }, T0)).toEqual({ kind: 'failed' });
+    expect(workersScreen({ data: undefined, failed: false })).toEqual({ kind: 'loading' });
+    expect(workersScreen({ data: undefined, failed: true })).toEqual({ kind: 'failed' });
   });
 
   it('is unsupported when the API has no /workers, even after a later failure', () => {
-    expect(workersScreen({ data: null, failed: false }, T0)).toEqual({ kind: 'unsupported' });
-    expect(workersScreen({ data: null, failed: true }, T0)).toEqual({ kind: 'unsupported' });
+    expect(workersScreen({ data: null, failed: false })).toEqual({ kind: 'unsupported' });
+    expect(workersScreen({ data: null, failed: true })).toEqual({ kind: 'unsupported' });
   });
 
-  it('is empty with no workers', () => {
-    expect(workersScreen({ data: snap([]), failed: false }, T0)).toEqual({ kind: 'empty', truncated: false, stale: null });
+  it('keeps the last data when a read fails', () => {
+    expect(workersScreen({ data: snap([]), failed: false })).toMatchObject({ kind: 'empty', stale: false });
+    expect(workersScreen({ data: snap([]), failed: true })).toMatchObject({ kind: 'empty', stale: true });
+    expect(workersScreen({ data: snap([w('a', 'lost')], { truncated: true }), failed: true })).toMatchObject({ kind: 'list', stale: true, view: { truncated: true } });
+  });
+});
+
+describe('what a screen reader hears', () => {
+  it('is nothing on an ordinary read', () => {
+    expect(announcement(view([w('a', 'live'), w('b', 'lost')]), view([w('a', 'live', { runningTasks: 4 }), w('b', 'lost')]))).toBeNull();
+    expect(announcement(view([w('a', 'live')]), view([w('a', 'live'), w('b', 'live')]))).toBeNull();
   });
 
-  it('is lost-only when nothing live or unregistered is there, and a list otherwise', () => {
-    const lost = workersScreen({ data: snap([w('a', 'lost'), w('b', 'ended')]), failed: false }, T0);
-    expect(lost.kind).toBe('lost-only');
-    expect(workersScreen({ data: snap([w('a', 'lost'), w('b', 'live')]), failed: false }, T0).kind).toBe('list');
-    expect(workersScreen({ data: snap([w('a', 'lost'), w('b', 'unregistered')]), failed: false }, T0).kind).toBe('list');
-    expect(workersScreen({ data: snap([w('b', 'ended')]), failed: false }, T0).kind).toBe('list');
+  it('is a worker that went silent, or several', () => {
+    const before = view([w('a', 'live'), w('b', 'live'), w('c', 'live')]);
+    expect(announcement(before, view([w('a', 'live'), w('b', 'live'), w('c', 'lost')]))).toBe('c is lost.');
+    expect(announcement(before, view([w('a', 'live'), w('b', 'lost'), w('c', 'lost')]))).toBe('2 workers are lost.');
   });
 
-  it('keeps the last data when a read fails, with its age counted from the read', () => {
-    const s = workersScreen({ data: snap([w('a', 'live')]), failed: true }, T0 + 12_000);
-    expect(s).toMatchObject({ kind: 'list', stale: { ageMillis: 12_000 } });
-    expect(workersScreen({ data: snap([]), failed: true }, T0 + 500)).toEqual({ kind: 'empty', truncated: false, stale: { ageMillis: 500 } });
+  it('is a worker that came back', () => {
+    expect(announcement(view([w('a', 'live'), w('b', 'lost')]), view([w('a', 'live'), w('b', 'live')]))).toBe('b is live again.');
+    // Gone from the list after 15 minutes: nobody came back.
+    expect(announcement(view([w('a', 'live'), w('b', 'lost')]), view([w('a', 'live')]))).toBeNull();
   });
 
-  it('carries the truncated flag on every state that has a list', () => {
-    expect(workersScreen({ data: snap([w('a', 'live')], { truncated: true }), failed: false }, T0)).toMatchObject({ kind: 'list', truncated: true });
-    expect(workersScreen({ data: snap([], { truncated: true }), failed: false }, T0)).toMatchObject({ kind: 'empty', truncated: true });
-  });
-
-  it('ages rows by the time since the read', () => {
-    const s = workersScreen({ data: snap([w('a', 'live', { lastSeenAgoMillis: 1000 })]), failed: false }, T0 + 5000);
-    if (s.kind !== 'list') throw new Error('expected a list');
-    expect(s.groups[0]?.rows[0]?.ageMillis).toBe(6000);
+  it('is the moment nothing can run any more', () => {
+    expect(announcement(view([w('a', 'live')]), view([w('a', 'lost')]))).toBe('a is lost. Nothing can run your tasks.');
+    expect(announcement(view([w('a', 'live')]), view([w('a', 'ended')]))).toBe('Nothing can run your tasks.');
+    expect(announcement(view([w('a', 'lost')]), view([w('a', 'lost')]))).toBeNull();
   });
 });
