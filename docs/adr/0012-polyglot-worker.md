@@ -848,8 +848,8 @@ credential or a lease token.
 ## Dashboard behaviour
 
 No dashboard change in M8. A remote worker's id contains `:`, so the run detail already shows which tasks ran on a
-remote worker. The Workers view, a worker-kind label and the chaos integration of remote workers
-are deferred; they will be designed as a visual artboard first.
+remote worker. The Workers page and the worker label on the run detail were added after M8 (see the
+[Worker registry](#worker-registry-get-workers)); the chaos integration of remote workers is still deferred.
 
 ## Worker registry: `GET /workers`
 
@@ -1240,14 +1240,14 @@ Cut after review to keep M8 a module of size M. Each can be added later without 
 
 | Item | Why it can wait |
 |---|---|
-| Long poll and outbox wake-ups | Polling with the Java backoff works; the wake-up source needs the outbox reader in active mode, a new cost to measure first. |
+| Claims that wait on the server (long poll) | Decided against for now. Most of the gain was the wait between two steps of a chain, and `readied` in the answer of `complete` removes that without a waiting request. What remains is the first claim of an idle fleet: up to `max-poll-interval` for one worker, a small part of it for many. Build a wait that claims nothing, so that no lease can be orphaned, once a small fleet is measured to need new runs started in under 250 ms. |
 | `http.call` in Go and shared destination-policy vectors | A security port with known divergences (see [Handlers](#handlers)); the profile narrows the handler set instead. |
 | Routing by worker pool (custom handlers in other languages) | Changes the fair claim and its index; sketched under [Mixed fleets](#mixed-fleets). |
 | Tenant- or handler-scoped credentials | Needs the claim to filter (routing). |
 | Remote chaos (kill directives) and scenario C13 | The Java chaos path is unchanged; remote halt needs a worker opt-in (`FLOWYARD_CHAOS_ENABLED` on the worker, reported at registration) when it comes. |
 | Database-stall scenario C11 | Shared server code; the Java chaos demo covers it. |
 | Fairness scenario C14 in CI | Claim parity (test 4) proves the remote claim is the same claim; fairness can be measured in the bench. |
-| The Workers view, a Grafana row, a worker-kind label on the run detail | Behaviour without a design; the artboard comes first. M8 keeps a remote-only session table. The server side and the reports of Java workers came later: [Worker registry](#worker-registry-get-workers). |
+| A Grafana row for workers | The gauge `flowyard_workers` exists; a panel can follow. M8 kept a remote-only session table. The server side and the reports of Java workers came later: [Worker registry](#worker-registry-get-workers). |
 | Tracing in Go and trace continuation through the API | The Go worker forwards `traceparent` only. |
 | A golden test of metric names and buckets against the Java exposition | Buckets are copied; the names are listed in the docs. |
 | Gate B4 (recovery time) | Recovery is lease plus reaper interval on both kinds by construction; C2 checks it. |

@@ -292,5 +292,5 @@ API (`flowyard.worker-api.*`, environment `FLOWYARD_WORKER_API_*`): `enabled` (f
 ## What is not there yet
 
 `http.call` in Go; routing tasks to worker pools (custom handlers in other languages); tenant- or handler-scoped
-credentials; long polling; remote chaos kills; a Workers view in the dashboard; tracing in the Go worker (it forwards
-the task's `traceparent` only). See [ADR 0012, Deferred](adr/0012-polyglot-worker.md#deferred-from-m8).
+credentials; claims that wait on the server until a task is ready; remote chaos kills; tracing in the Go worker (it
+forwards the task's `traceparent` only). See [ADR 0012, Deferred](adr/0012-polyglot-worker.md#deferred-from-m8).
