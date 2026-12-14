@@ -42,6 +42,8 @@ tasks.named<Jar>("jar") {
 tasks.withType<Test>().configureEach {
     systemProperty("flowyard.migrations", rootProject.file("api/src/main/resources/db/migration").absolutePath)
     inputs.dir(rootProject.file("api/src/main/resources/db/migration"))
+    // The handler vectors shared with the Go worker.
+    inputs.dir(rootProject.file("conformance/handlers"))
     // Replays the randomized writer mix of CompletionLockingIT with a fixed seed: -Dflowyard.mix.seed=<seed>.
     System.getProperty("flowyard.mix.seed")?.let {
         systemProperty("flowyard.mix.seed", it)

@@ -43,6 +43,10 @@ val buildGoWorker by tasks.registering(Exec::class) {
 tasks.named<Test>("test") {
     onlyIf { project.hasProperty("conformance") }
     dependsOn(project(":api").tasks.named("bootJar"), project(":worker").tasks.named("bootJar"), buildGoWorker)
+    // The processes under test (the jars, the Go binary) and the fleets are not declared as inputs, and a run that meets real
+    // processes and timing is worth repeating: never take an earlier result for this one.
+    outputs.upToDateWhen { false }
+    outputs.cacheIf { false }
     maxHeapSize = "1g"
     jvmArgumentProviders.add(CommandLineArgumentProvider {
         listOf("-Dflowyard.api-jar=" + apiJar.get().asFile.absolutePath,

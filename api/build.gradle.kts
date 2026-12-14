@@ -51,6 +51,16 @@ tasks.named<Test>("test") {
     }
 }
 
+// Files outside this module that tests read: without them a change there would take the cached result of an older one.
+tasks.withType<Test>().configureEach {
+    inputs.files(rootProject.fileTree("schema"), rootProject.fileTree("examples") { include("*.json", "yaml/**") },
+        rootProject.file("web/nginx.conf"))
+        .withPropertyName("filesReadByTests").withPathSensitivity(PathSensitivity.RELATIVE)
+    // HistoryMigrationIT searches the main sources of these modules.
+    inputs.files(rootProject.fileTree("common/src/main"), rootProject.fileTree("worker/src/main"))
+        .withPropertyName("sourcesReadByTests").withPathSensitivity(PathSensitivity.RELATIVE)
+}
+
 val workerJar = project(":worker").tasks.named<Jar>("bootJar").flatMap { it.archiveFile }
 // The failover test runs the API itself in containers (several replicas).
 val apiJar = tasks.named<Jar>("bootJar").flatMap { it.archiveFile }
