@@ -314,6 +314,11 @@ rare_settle() {
   sql "CHECKPOINT" >/dev/null
 }
 
+# Stops when a rare path did not do its work: a fixture that no longer fits would pass for a fast transaction.
+rare_check() { # name result expected
+  [ "${2#*|CHECK|}" = "$3" ] || { echo "the $1 ended with '${2#*|CHECK|}' instead of '$3'" >&2; exit 1; }
+}
+
 # Runs the timed script on stdin; prints "elapsed ms|check" (sum of \timing over BEGIN..COMMIT, and the
 # verification line printed after it). A script that fails has no time: psql stops at the first error, and the
 # statements before it would pass for a fast transaction.
@@ -440,10 +445,13 @@ gate_rare() { # rep
   RARE_META_USED="$meta"
   sql "VACUUM ANALYZE run, task_instance, task_edge, dead_letter" >/dev/null
   rare_settle; res="$(rare_wide "$wr" "$wp" "$wt")" || { echo "the wide promotion failed" >&2; exit 1; }
+  rare_check "wide promotion" "$res" "$RARE_CHILDREN promoted, parent SUCCEEDED"
   gadd "rare.wide_promotion_ms" rare "${res%%|*}"; log "rare rep $1: wide promotion ${res%%|*} ms (${res#*|CHECK|})"
   rare_settle; res="$(rare_cancel "$cr" "$ct")" || { echo "the cancel failed" >&2; exit 1; }
+  rare_check cancel "$res" "CANCELLED, $RARE_TASKS cancelled"
   gadd "rare.cancel_ms" rare "${res%%|*}"; log "rare rep $1: cancel ${res%%|*} ms (${res#*|CHECK|})"
   rare_settle; res="$(rare_requeue "$rr" "$rt")" || { echo "the requeue failed" >&2; exit 1; }
+  rare_check requeue "$res" "RUNNING, $((RARE_TASKS - 1)) pending"
   gadd "rare.requeue_ms" rare "${res%%|*}"; log "rare rep $1: requeue ${res%%|*} ms (${res#*|CHECK|})"
 }
 
