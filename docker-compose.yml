@@ -108,7 +108,8 @@ services:
       FLOWYARD_MANAGEMENT_PORT: "9465"
     # On docker stop (SIGTERM) the worker stops claiming, lets in-flight tasks finish for up to
     # FLOWYARD_WORKER_SHUTDOWN_GRACE (default 20s), then interrupts the rest, hands them back and says goodbye
-    # to the worker registry (at most ~13s more). 35s covers all of it; only then does Docker send SIGKILL (see docs/deployment.md).
+    # to the worker registry (at most ~13s more). 35s covers all of it; only then does Docker send SIGKILL
+    # (see docs/deployment.md).
     stop_grace_period: 35s
     expose:
       - "8081"

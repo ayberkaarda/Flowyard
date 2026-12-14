@@ -276,7 +276,8 @@ answers `404`.
    "lastSeenAt": "...", "lastSeenAgoMillis": 6100, "expiresAfterMillis": 30000, "endedAt": null},
   {"workerId": "worker-old", "connection": "database", "kind": null, "version": null, "credential": null,
    "state": "unregistered", "duplicateId": false, "concurrency": null, "runningTasks": 2, "handlers": null,
-   "handlerCount": null, "startedAt": null, "lastSeenAt": null, "lastSeenAgoMillis": null, "expiresAfterMillis": null, "endedAt": null}]}
+   "handlerCount": null, "startedAt": null, "lastSeenAt": null, "lastSeenAgoMillis": null,
+   "expiresAfterMillis": null, "endedAt": null}]}
 ```
 
 | `state` | Meaning |
