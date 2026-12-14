@@ -39,8 +39,7 @@ import org.springframework.stereotype.Component;
  *   <li>A broken connection is re-opened with a doubling backoff and the cursor starts again at the current
  *       snapshot. Rows completed while no connection was open are lost, so after a reconnect every stream gets
  *       {@code stream.resync}. A database crash empties the unlogged outbox and breaks the connection: the same
- *       path. So do the streams already open
- *       at the first connection, when it comes late.</li>
+ *       path. Streams already open when the first connection succeeds (it was slow or failed) get it too.</li>
  *   <li>If two successful polls start further apart than half of {@code outbox-cleanup-interval}, the cleaner may
  *       have deleted rows this reader never saw: {@code stream.resync} after that batch.</li>
  * </ul>
@@ -84,7 +83,8 @@ public class OutboxEventReader implements SmartLifecycle {
                 .maximumExpectedValue(10_000.0)
                 .register(registry);
         this.resyncs = Counter.builder("flowyard.events.resync")
-                .description("stream.resync events published (reader connected while streams were open, reconnected or stalled)")
+                .description("stream.resync events published (reader reconnected, stalled, or first connected while "
+                        + "streams were open)")
                 .register(registry);
     }
 

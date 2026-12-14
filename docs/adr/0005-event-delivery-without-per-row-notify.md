@@ -133,8 +133,8 @@ rolled-back subtransaction are simply invisible.
   read. A grace window (`created_at < now() - w`) either loses transactions longer than `w` or adds `w` to every
   event. An `xmin` watermark (`xid < xmin`) stalls the whole stream behind any open writing transaction and can
   publish `b` before `a` when an unrelated in-flight xid lies between them.
-- **Loss cases, all announced.** Streams open before the reader's first connection, reader connection lost, database crash or failover (unlogged table emptied,
-  connection broken), reader stalled beyond the threshold: each ends in `stream.resync`.
+- **Loss cases, all announced.** Streams open before the reader's first connection, reader connection lost,
+  database crash or failover (unlogged table emptied, connection broken), reader stalled beyond the threshold: each ends in `stream.resync`.
 
 ### Retention
 
