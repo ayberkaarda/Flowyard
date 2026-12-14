@@ -473,6 +473,7 @@ clock, and every event's `ts` is that row value. The one event not written by a 
 | `lease-duration` | `FLOWYARD_WORKER_LEASE_DURATION` | 30s |
 | `heartbeat-interval` | `FLOWYARD_WORKER_HEARTBEAT_INTERVAL` | 10s (must be shorter than half the lease) |
 | `shutdown-grace` | `FLOWYARD_WORKER_SHUTDOWN_GRACE` | 20s |
+| `report-interval` | `FLOWYARD_WORKER_REPORT_INTERVAL` | 10s (100ms to 1h): how often the worker reports itself for [`GET /workers`](api.md#workers); it counts as lost after three intervals |
 | `random-seed` | `FLOWYARD_WORKER_RANDOM_SEED` | unseeded |
 | `enabled` | `FLOWYARD_WORKER_ENABLED` | true |
 

@@ -65,7 +65,7 @@ meters. All histograms publish buckets (`_bucket`, `_count`, `_sum`), so quantil
 | `flowyard_tasks{state}` | gauge | Task instances per state (`PENDING`, `READY`, `RUNNING`, `SUCCEEDED`, `DEAD`, `CANCELLED`, `UPSTREAM_FAILED`, `FAILED_RETRYABLE`). Every state has a series. Leader only. |
 | `flowyard_runs{state}` | gauge | Runs per state. Leader only. |
 | `flowyard_dead_letters` | gauge | Rows in the dead-letter queue. Leader only. |
-| `flowyard_workers{worker_kind}` | gauge | Live worker processes ([`GET /workers`](api.md#workers)): `go` and `other` for sessions of the worker API by the kind they registered with, `java` for processes registered by a direct database connection. No other label value exists, whatever a worker calls itself. Java workers do not register yet, so `java` is 0. Leader only. |
+| `flowyard_workers{worker_kind}` | gauge | Live worker processes ([`GET /workers`](api.md#workers)): `go` and `other` for sessions of the worker API by the kind they registered with, `java` for processes registered by a direct database connection. No other label value exists, whatever a worker calls itself. Java workers older than the registry do not register and are not counted. Leader only. |
 | `flowyard_reaper_reclaimed_total` | counter | Expired leases the lease reaper reclaimed (retried or dead-lettered). |
 | `flowyard_sweep_repairs_total` | counter | Repairs made by this replica's safety sweep (promotions, upstream failures, finished runs); grows on the leader only. |
 | `flowyard_retries_scheduled_total{kind}` | counter | Retries scheduled by the shared retry policy, by failure kind. The API counts `LEASE_EXPIRED` (reaper); workers count `HANDLER_ERROR` and `ATTEMPT_TIMEOUT`. Sum over jobs for the total. |
