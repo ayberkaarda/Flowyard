@@ -144,7 +144,7 @@ class WorkerReporterIT {
         await("the row again", () -> rows("worker_id = 'r-refill' AND handlers = '{echo,sleep}' AND concurrency = 3"
                 + " AND ended_at IS NULL") == 1);
         // The start is the process's, not that of the new row.
-        assertThat(rows("last_seen - started_at >= interval '400 milliseconds'")).isEqualTo(1);
+        assertThat(rows("worker_id = 'r-refill' AND last_seen - started_at >= interval '400 milliseconds'")).isEqualTo(1);
     }
 
     @Test
@@ -177,8 +177,7 @@ class WorkerReporterIT {
             }
             WorkerReporter reporter = reporter(single, "r-locked", null, Duration.ofMinutes(1));
             reporter.start();
-            await("the report to hold the only connection", () -> jdbc.queryForObject("SELECT count(*) "
-                    + "FROM pg_locks WHERE relation = 'worker_process'::regclass AND NOT granted", Long.class) == 1);
+            awaitBlockedReport();
             // A task's heartbeat or log write would wait like this, with the same connection timeout of 5 s.
             assertThat(new JdbcTemplate(single).queryForObject("SELECT 1", Integer.class)).isEqualTo(1);
             locker.rollback();
@@ -199,8 +198,35 @@ class WorkerReporterIT {
             reporter.stop();
             assertThat(Duration.ofNanos(System.nanoTime() - start))
                     .isLessThan(WorkerReporter.STOP_WAIT.plusSeconds(2));
+            // The pool goes first, as in the application: the report that still waits must not get the connection.
+            single.close();
             assertThat(rows("worker_id = 'r-full'")).isZero();
         }
+    }
+
+    @Test
+    void aLockedTableDoesNotHoldUpStop() throws Exception {
+        WorkerReporter reporter = reporter("r-stuck", FAST);
+        reporter.start();
+        await("the first report", () -> rows("worker_id = 'r-stuck'") == 1);
+        try (Connection locker = DATA_SOURCE.getConnection()) {
+            locker.setAutoCommit(false);
+            try (Statement s = locker.createStatement()) {
+                s.execute("LOCK TABLE worker_process");
+            }
+            awaitBlockedReport();
+            long start = System.nanoTime();
+            reporter.stop();
+            assertThat(Duration.ofNanos(System.nanoTime() - start))
+                    .isLessThan(WorkerReporter.STOP_WAIT.plusSeconds(1));
+            assertThat(reporter.isRunning()).isFalse();
+            locker.rollback();
+        }
+    }
+
+    private void awaitBlockedReport() throws Exception {
+        await("a report to wait for the table", () -> jdbc.queryForObject("SELECT count(*) FROM pg_locks"
+                + " WHERE relation = 'worker_process'::regclass AND NOT granted", Long.class) == 1);
     }
 
     @Test
@@ -249,6 +275,7 @@ class WorkerReporterIT {
         try {
             UUID task = sleepTask(3_000);
             await("the task to run", () -> taskState(task).equals("RUNNING"));
+            await("the first report", () -> rows("worker_id = 'r-drain'") == 1);
             Map<String, Object> row = jdbc.queryForMap("SELECT handlers, concurrency, report_millis, ended_at"
                     + " FROM worker_process WHERE worker_id = 'r-drain'");
             assertThat(row).containsEntry("concurrency", 2).containsEntry("report_millis", 200)
@@ -288,30 +315,59 @@ class WorkerReporterIT {
         assertThat(rows("worker_id = 'r-early' AND ended_at IS NOT NULL")).isEqualTo(1);
     }
 
-    @Test
-    void theReportsComeBackAfterADatabaseOutage() throws Exception {
+    /** Refuses connections to the tests' database and cuts those of the application while {@code body} runs. */
+    private static void withoutDatabase(Callable<?> body) throws Exception {
         String database = POSTGRES.getDatabaseName();
-        try (ConfigurableApplicationContext worker = application("r-outage",
-                "--spring.datasource.hikari.connection-timeout=300");
-                Connection outside = DriverManager.getConnection(
+        try (Connection outside = DriverManager.getConnection(
                         POSTGRES.getJdbcUrl().replace("/" + database, "/postgres"), POSTGRES.getUsername(),
                         POSTGRES.getPassword());
                 Statement s = outside.createStatement()) {
-            await("the first report", () -> rows("worker_id = 'r-outage'") == 1);
             s.execute("ALTER DATABASE " + database + " ALLOW_CONNECTIONS false");
             try {
                 s.execute("SELECT pg_terminate_backend(pid) FROM pg_stat_activity"
                         + " WHERE application_name = 'flowyard-worker'");
-                // Several reports in a row get no connection.
-                Thread.sleep(1_500);
-                assertThat(rows("worker_id = 'r-outage' AND last_seen > now() - interval '1 second'")).isZero();
+                body.call();
             } finally {
                 s.execute("ALTER DATABASE " + database + " ALLOW_CONNECTIONS true");
             }
+        }
+    }
+
+    @Test
+    void theReportsComeBackAfterADatabaseOutage() throws Exception {
+        try (ConfigurableApplicationContext worker = application("r-outage",
+                "--spring.datasource.hikari.connection-timeout=300")) {
+            await("the first report", () -> rows("worker_id = 'r-outage'") == 1);
+            withoutDatabase(() -> {
+                // Several reports in a row get no connection.
+                Thread.sleep(1_500);
+                assertThat(rows("worker_id = 'r-outage' AND last_seen > now() - interval '1 second'")).isZero();
+                return null;
+            });
             await("a report after the outage", () -> rows("worker_id = 'r-outage' AND ended_at IS NULL"
                     + " AND last_seen > now() - interval '1 second'") == 1);
             assertThat(worker.isActive()).isTrue();
         }
+    }
+
+    /** Takes 15 s: the worker's own isolation check waits that long for the database before it starts without one. */
+    @Test
+    void aWorkerStartedWithoutADatabaseReportsOnceThereIsOne() throws Exception {
+        List<ConfigurableApplicationContext> started = new ArrayList<>();
+        try {
+            withoutDatabase(() -> {
+                started.add(application("r-dark", "--spring.datasource.hikari.connection-timeout=300"));
+                assertThat(started.getFirst().getBean(WorkerReporter.class).isRunning()).isTrue();
+                // The first reports fail.
+                Thread.sleep(1_000);
+                assertThat(rows("worker_id = 'r-dark'")).isZero();
+                return null;
+            });
+            await("the first report", () -> rows("worker_id = 'r-dark' AND ended_at IS NULL") == 1);
+        } finally {
+            started.forEach(ConfigurableApplicationContext::close);
+        }
+        assertThat(rows("worker_id = 'r-dark' AND ended_at IS NOT NULL")).isEqualTo(1);
     }
 
     @Test
