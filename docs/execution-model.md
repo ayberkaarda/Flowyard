@@ -414,7 +414,7 @@ running tasks; it stops the REST and event API, the reaper and the sweep. Those 
   6 s), so PostgreSQL ends the session of a leader that stopped probing (frozen, partitioned, host lost), which
   releases the lock. The leader stops acting `demote-after` (4 s) after the send time of its last successful probe,
   on its own monotonic clock, before the server can hand the lock to someone else.
-- The leader runs the lease reaper, safety sweep, database gauges, scheduling sampler, history and trigger loops
+- The leader runs the lease reaper, safety sweep, database gauges, scheduling sampler, history, trigger and worker registry loops
   on separate threads. Each loop is scheduled at once when a term begins. Its first pass waits for any pass from
   the previous term to finish on that replica. The outbox cleaner keeps its own thread and deletes only on the leader.
   Each loop checks the term before every unit of work (one task, one run, one delete statement, one refresh),
