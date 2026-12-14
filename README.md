@@ -258,7 +258,7 @@ bash scripts/failover-demo.sh
 
 The demo starts a run, kills a worker that holds a task and then the leader replica, prints how long the other replica took to take over and waits until its reaper has reclaimed the task and the run has succeeded. With the override the API is reached through the proxy at http://127.0.0.1:3000/api.
 
-![Internals page with the control-plane card: epoch 7, the leader since 02:52:13, the replica list with roles, and the last handover between two replicas with the gap the dashboard saw](docs/images/app/13-control-plane.png)
+![Internals page with the control-plane card: epoch 7, the leader since 12:49:48, two replicas listed as leader and standby, and the last handover between them with the 0.4 s gap the dashboard saw](docs/images/app/13-control-plane.png)
 
 Setup and rules for several replicas: [Several API replicas](docs/deployment.md#several-api-replicas), [`GET /cluster`](docs/api.md#cluster). Election, timing, split brain and measured handovers: [ADR-0007](docs/adr/0007-highly-available-control-plane.md).
 
@@ -280,7 +280,13 @@ Actions, settings and abuse resistance: [docs/chaos.md](docs/chaos.md).
 
 ### Polyglot worker (M8)
 
-Workers can be written in any language that speaks HTTP and JSON. The API serves a small worker API on its own port, with its own credentials and its own database pool, and runs the Java worker's own claim and outcome code for every call: the same fair claim, the same completion transaction, the same retry policy. The server decides everything that protects state (lease length, heartbeat interval, attempt timeout, retries, the release bound, output checks), every task call is fenced by its lease token and bound to the worker that claimed it, and a remote worker holds no database credentials. `worker-go/` is a worker written in Go with no third-party dependency; it runs `echo`, `sleep`, `fail.randomly` and `collect` with the Java behaviour, pinned by handler vectors both languages run. A conformance suite runs crash, pause, duplicate-completion, cancellation, retry, fan-out, timeout, shutdown and lost-reply scenarios against Go-only and mixed fleets. Try it:
+Workers can be written in any language that speaks HTTP and JSON. The API serves a small worker API on its own port, with its own credentials and its own database pool, and runs the Java worker's own claim and outcome code for every call: the same fair claim, the same completion transaction, the same retry policy. The server decides everything that protects state (lease length, heartbeat interval, attempt timeout, retries, the release bound, output checks), every task call is fenced by its lease token and bound to the worker that claimed it, and a remote worker holds no database credentials. `worker-go/` is a worker written in Go with no third-party dependency; it runs `echo`, `sleep`, `fail.randomly` and `collect` with the Java behaviour, pinned by handler vectors both languages run. A conformance suite runs crash, pause, duplicate-completion, cancellation, retry, fan-out, timeout, shutdown and lost-reply scenarios against Go-only and mixed fleets.
+
+Log, `fail` and `complete` calls can be repeated after a lost answer. When a completion makes other tasks ready, the worker normally asks for them at once, so a step of a chain takes about 7 ms instead of 207 ms. The *Workers* page lists remote and Java workers together.
+
+![Workers page of a mixed fleet: six live workers, three Java and three Go, and one lost Java worker; a bar shows 29 slots busy, 19 free and 8 gone with the lost worker, the list shows state, busy slots, uptime and last contact per worker, and the Handlers card warns that the Go workers lack http.call](docs/images/app/18-workers.png)
+
+Try it:
 
 ```sh
 bash scripts/polyglot.sh --scale worker=0
@@ -292,7 +298,7 @@ Protocol, credentials, TLS, mixed fleets and how to write a worker in another la
 
 The *Internals* page runs the worker's claim query under `EXPLAIN (ANALYZE, BUFFERS)` and shows the plan, its timings and buffer counts, and whether the claim uses the partial index over `READY` tasks, so it touches only claimable rows however much history the table holds. The capture runs inside a transaction that is always rolled back: nothing stays claimed or locked. The same data is served by `GET /internals/claim-plan`.
 
-![Internals page: the claim uses the partial index ix_task_instance_ready with 1,000 tasks ready, 0.04 ms to find the next task, and the plan tree with rows, times and buffers next to the claim query](docs/images/app/11-claim-plan.png)
+![Internals page: the claim uses the partial index ix_task_instance_ready with 1,000 tasks ready, 0.06 ms to find the next task, and the plan tree with rows, times and buffers next to the claim query](docs/images/app/11-claim-plan.png)
 
 Response and safeguards: [Internals](docs/api.md#internals-get-internalsclaim-plan).
 
@@ -383,21 +389,30 @@ Every metric, the example PromQL queries, the trace layout and the tracing switc
 
 ## Benchmarks
 
-`scripts/bench.sh` starts PostgreSQL, the API and the workers as a separate compose project and measures from database timestamps: 2,000 independent `echo` tasks in one run and split over 16 concurrent runs, a 30-task chain for claim latency, and recovery after a worker is killed. On one desktop machine (Docker Desktop on Windows, 8 slots per worker, one PostgreSQL 16 container), after [ADR-0005](docs/adr/0005-event-delivery-without-per-row-notify.md):
+`scripts/bench.sh` starts PostgreSQL, the API and the workers as a separate compose project and measures from database timestamps. `echo` does no work, so the numbers show what it costs to coordinate a task. Measured on 14 December 2026 on one desktop machine (Docker Desktop on Windows, 8 slots per worker, one PostgreSQL 16 container). The figures are medians of three runs, or five for the warm workers; the recovery was measured once.
+
+**Long runs.** Once the workers are busy, the number of tasks per second shows what the engine can do.
+
+| 8,000 tasks in one run | 1 worker | 8 workers |
+|---|---:|---:|
+| Product defaults, workers just started | 464 | 975 |
+| Warm workers that poll every 200 ms | 764 | 1,331 |
+
+With 100,000 tasks waiting, 8 warm workers reach 1,721 tasks/s.
+
+**Short bursts.** 2,000 tasks that arrive while the workers are idle take 2 to 5 s. Up to 1.8 s of that is the wait for the first poll, so these figures differ a lot from run to run.
 
 | Workers | Slots | Tasks/s | Tasks/s, 16 runs | Claim latency p50 / p99 (ms) |
 |---:|---:|---:|---:|---:|
-| 1 | 8 | 436 | 624 | 199 / 199 |
-| 2 | 16 | 757 | 636 | 176 / 199 |
-| 4 | 32 | 1065 | 600 | 13 / 193 |
-| 8 | 64 | 731 | 619 | 6 / 188 |
-| 16 | 128 | 973 | 557 | 6 / 131 |
+| 1 | 8 | 465 | 497 | 200 / 201 |
+| 2 | 16 | 631 | 592 | 169 / 200 |
+| 4 | 32 | 800 | 605 | 168 / 200 |
+| 8 | 64 | 706 | 583 | 8 / 188 |
+| 16 | 128 | 718 | 545 | 12 / 164 |
 
-Recovery with a 30 s lease, 10 s heartbeat and 5 s reaper interval, killing a worker during a 15 s `sleep` task: lease expiry 26.5 s after the kill, task reclaimed by the other worker after 28.7 s, run `SUCCEEDED` after 43.7 s, in 2 attempts.
+**Recovery.** A worker is killed during a 15 s task, with a 30 s lease, a 10 s heartbeat and a 5 s reaper interval. Its lease ends 26.6 s after the kill, another worker has the task after 28.0 s, and the run succeeds after 43.0 s.
 
-Previous runs, after [ADR-0004](docs/adr/0004-completion-without-run-lock.md) and before ADR-0005, stayed near 290 to 297 tasks/s for any worker count; both comparisons are in [docs/benchmarks.md](docs/benchmarks.md).
-
-`echo` does no work, so this measures the coordination cost per task. Before ADR-0005 every claim, completion and log line issued `NOTIFY` through the event triggers, and PostgreSQL lets only one transaction at a time hold the notification queue lock: 96 % of the busy connections waited for it. The triggers now insert into an outbox table that the API polls, that wait is 0, and commits share WAL flushes again. A 2,000-task run lasts only 2 to 5 s, so these figures move by tens of percent from run to run; on longer 8,000-task runs 8 workers reach 1.05x to 1.3x of one worker. Throughput still does not keep growing with workers: each task commits four or five times synchronously, so the WAL flush (41 % of the busy connections wait for one) and CPU set the limit, near 600 to 800 tasks/s for long runs on this host. Tasks that do real work complete fewer times per second per slot and stay below this ceiling.
+Throughput does not grow in step with the workers. Every task commits four or five times, and on one host PostgreSQL's write-ahead log and the processor set the limit. Tasks that do real work stay below it. Compared with an older measurement, eight workers are about 45 % faster and one worker is about 20 % slower; that comparison and the earlier versions are in [docs/benchmarks.md](docs/benchmarks.md).
 
 ```sh
 bash scripts/bench.sh                                   # full run: 1, 2, 4, 8 and 16 workers, plus recovery
@@ -482,8 +497,8 @@ Optional modules ([Modules](#modules)):
 - **Leader handover leaves a gap.** With several API replicas, reclaims of crashed workers' tasks wait while the leader changes: about a second when it dies, at most 7 s when it freezes. The election needs a direct connection or a session-mode pooler, and the HA override file needs Docker Compose 2.24 or later (`ports: !reset []`) ([Several API replicas](docs/deployment.md#several-api-replicas)).
 - **Fan-out has no failure tolerance and no nesting.** A join runs only when every child succeeded; one dead child fails the run until it is requeued. A fan-out cannot be sourced from another fan-out, and a fan-out has no parent other than its source ([ADR-0006](docs/adr/0006-dynamic-fan-out.md)).
 - **Chaos is demo-grade.** It is meant for a local stack: the API and the workers share one database role, so anyone with the application's database credentials could queue a halt without the token or the rate limit. Keep it off outside demos ([Abuse resistance](docs/chaos.md#abuse-resistance)).
-- **Throughput is bounded by commits.** Each task commits four or five times synchronously, so on the benchmark host long runs end near 600 to 800 tasks/s whatever the worker count ([docs/benchmarks.md](docs/benchmarks.md)).
-- **Claiming polls.** Workers poll the database with an adaptive interval (200 ms, backing off to 2 s when idle), so a task that becomes ready on idle workers waits up to one poll interval.
+- **Throughput is bounded by commits.** Each task commits four or five times synchronously, so on the benchmark host long runs end between about 450 and 1,300 tasks/s, depending on the number of workers and their settings ([docs/benchmarks.md](docs/benchmarks.md)).
+- **Claiming polls.** Workers poll the database with an adaptive interval (200 ms, backing off to 2 s when idle), so a task that becomes ready while all workers are idle waits up to one poll interval. The Go worker skips that wait for tasks that its own completion made ready; the Java worker does not.
 - **No event replay.** A client that reconnects to the event stream reloads the run instead of resuming from `Last-Event-ID`.
 - **Handlers are compiled into the worker.** There is no code upload, by design.
 
