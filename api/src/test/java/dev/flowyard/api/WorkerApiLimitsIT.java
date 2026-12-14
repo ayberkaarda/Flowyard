@@ -50,6 +50,23 @@ class WorkerApiLimitsIT extends WorkerApiITBase {
         assertThat(refused).isPositive();
     }
 
+    /** The first answer to a failed attempt is free, its repeats are not: they record nothing. */
+    @Test
+    void repeatedFailuresCountAgainstTheRate() {
+        WorkerClient client = new WorkerClient(workerPort.port(), newCredential("again", 1));
+        assertThat(client.register("w", UUID.randomUUID(), 1).status()).isEqualTo(201);
+        startOneTask("echo", "1", "\"maxAttempts\":1");
+        com.fasterxml.jackson.databind.JsonNode task = client.claim(1).body().path("tasks").get(0);
+        assertThat(client.fail(task, "handler_error", "boom").result()).isEqualTo("dead");
+        int refused = 0;
+        for (int i = 0; i < 40; i++) {
+            Response again = client.fail(task, "handler_error", "boom");
+            assertThat(again.status()).isIn(200, 429);
+            refused += again.status() == 429 ? 1 : 0;
+        }
+        assertThat(refused).isPositive();
+    }
+
     /** A reconciling claim hands tasks back, so unlike other claims that return tasks it costs a token. */
     @Test
     void reconcilingClaimsCountAgainstTheRateEvenWhenTheyClaimTasks() {

@@ -3,6 +3,8 @@ package dev.flowyard.api.workerapi;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import dev.flowyard.api.workerapi.LeaseReceipts.Batch;
+import dev.flowyard.api.workerapi.RemoteTaskStore.Call;
 import dev.flowyard.api.workerapi.SessionService.Session;
 import dev.flowyard.api.workerapi.WorkerProblems.Problem;
 import dev.flowyard.common.execution.AttemptFailures;
@@ -39,7 +41,8 @@ import org.springframework.jdbc.core.simple.JdbcClient;
  * The protocol of the worker API (ADR 0012), executed with the Java worker's own code: {@link ClaimStrategy} for
  * claims, {@link OutcomeRecorder} and {@link TaskStore} for every outcome. Every task call starts with the binding
  * read (lease token issued to the calling session's worker id) and then runs the shared fenced statements; the
- * server decides lease length, deadlines, retries and the release bound.
+ * server decides lease length, deadlines, retries and the release bound. A call that was already answered is
+ * recognised on any replica and answered again, marked as replayed ({@link LeaseReceipts}).
  */
 public class WorkerApiService {
 
@@ -48,6 +51,8 @@ public class WorkerApiService {
     private static final int LOG_COUNTERS = 100_000;
     /** Task log lines of an attempt that do not count against the credential's line rate. */
     static final int FREE_LOG_LINES = 10;
+    /** Most lines a success carries into its own transaction, which holds the locks of the task and its children. */
+    static final int MAX_LINES_WITH_SUCCESS = 10;
 
     /** Task-level results of the protocol. */
     public static final String SUCCEEDED = "succeeded";
@@ -67,10 +72,15 @@ public class WorkerApiService {
 
     /** The answer to a task call. */
     public record TaskResult(String result, Boolean replayed, Long retryInMillis, Integer attempt, Integer maxAttempts,
-            String error, Long recordMillis) {
+            String error, Long recordMillis, Integer readied) {
 
         static TaskResult of(String result) {
-            return new TaskResult(result, null, null, null, null, null, null);
+            return new TaskResult(result, null, null, null, null, null, null, null);
+        }
+
+        /** Whether the call found nothing to record: the lease had ended before. */
+        boolean nothingRecorded() {
+            return LEASE_LOST.equals(result) || CANCELLED.equals(result);
         }
     }
 
@@ -97,20 +107,10 @@ public class WorkerApiService {
     /** A claim transaction older than this is rolled back; a session counts as live for twice this beyond expiry. */
     static final Duration CLAIM_LIMIT = Duration.ofSeconds(30);
 
-    /**
-     * Joined into an insert of task log lines: its commit does not wait for the WAL flush. Every other commit still
-     * does, and a flush covers all WAL before it, so lines written before an outcome are durable when the outcome is;
-     * only the newest lines (under a second) can be lost, and only when the database server itself crashes; the line
-     * "attempt N succeeded" follows its outcome, so it can be lost although the success is kept. Without
-     * it a short task holds connections of this small pool for three flushes instead of one, and the disk's flush
-     * time decides a fleet's throughput (ADR 0012, deviation 24).
-     */
-    private static final String WITHOUT_FLUSH_WAIT =
-            "(SELECT set_config('synchronous_commit', 'off', true)) AS relaxed";
-
     private final JdbcClient jdbc;
     private final org.springframework.transaction.support.TransactionTemplate tx;
-    private final TaskStore store;
+    private final LeaseReceipts receipts;
+    private final RemoteTaskStore store;
     private final OutcomeRecorder outcomes;
     private final WorkerApiProperties properties;
     private final WorkerApiMetrics metrics;
@@ -145,7 +145,8 @@ public class WorkerApiService {
         this.metrics = metrics;
         this.jdbc = database.jdbc();
         this.tx = database.tx();
-        this.store = new TaskStore(database.jdbc(), database.tx());
+        this.receipts = new LeaseReceipts(database.jdbc());
+        this.store = new RemoteTaskStore(database, receipts);
         this.properties = properties;
         this.claimSlots = new Semaphore(Math.max(1, properties.dbPoolSize() / 2), true);
         this.mapper = exactMapper;
@@ -412,7 +413,7 @@ public class WorkerApiService {
                     JOIN unnest(CAST(:ids AS uuid[]), CAST(:tokens AS uuid[])) AS l(id, token)
                       ON t.id = l.id AND t.lease_token = l.token
                     CROSS JOIN %s
-                    ORDER BY t.id""".formatted(WITHOUT_FLUSH_WAIT))
+                    ORDER BY t.id""".formatted(LeaseReceipts.WITHOUT_FLUSH_WAIT))
                     .param("w", session.workerId())
                     .param("ids", uuidArray(tasks.stream().map(ClaimedTask::id).toList()))
                     .param("tokens", uuidArray(tasks.stream().map(ClaimedTask::leaseToken).toList()))
@@ -473,7 +474,8 @@ public class WorkerApiService {
             return cancelled(lease.taskId()) ? CANCELLED : "lost";
         }
         if ("RUNNING".equals(bound.state()) && bound.overdue()) {
-            String result = recordTimeout(bound.task()).result();
+            ClaimedTask task = bound.task();
+            String result = record(new Call(session.workerId(), List.of()), () -> timeout(task)).result();
             return SUCCEEDED.equals(result) || RETRY_SCHEDULED.equals(result) || DEAD.equals(result)
                     || RELEASED.equals(result) ? "timeout" : result.equals(CANCELLED) ? CANCELLED : "lost";
         }
@@ -504,17 +506,32 @@ public class WorkerApiService {
         }
     }
 
-    /** Appends task log lines; state-fenced and budgeted. */
-    public ObjectNode logs(Session session, UUID taskId, UUID leaseToken, int attempt, List<LogLine> lines) {
+    /**
+     * Appends task log lines; state-fenced and budgeted. With a {@code seq} the batch is written only once: its number
+     * must be above the last one stored for the lease, otherwise the answer is the one of a written batch, marked as
+     * replayed.
+     */
+    public ObjectNode logs(Session session, UUID taskId, UUID leaseToken, int attempt, Integer seq,
+            List<LogLine> lines) {
         ObjectNode out = mapper.createObjectNode();
         Bound bound = bind(session, taskId, leaseToken);
-        if (bound == null || !"RUNNING".equals(bound.state()) || bound.task().attempt() != attempt) {
+        if (!running(bound, attempt)) {
             out.put("result", bound == null && cancelled(taskId) ? CANCELLED : LEASE_LOST);
             return out;
         }
-        String result = writeLines(session, bound.task(), lines);
-        out.put("result", result.equals("written") ? "written" : result);
-        out.put("written", result.equals("written") ? lines.size() : 0);
+        Reserved reserved = reserve(session, bound.task(), lines);
+        Batch batch = write(session, bound.task(), reserved, seq);
+        if (batch == Batch.LEASE_LOST) {
+            out.put("result", cancelled(taskId) ? CANCELLED : LEASE_LOST);
+            out.put("written", 0);
+            return out;
+        }
+        boolean replayed = batch == Batch.REPLAYED;
+        out.put("result", reserved.exhausted() && !replayed ? "budget_exhausted" : "written");
+        out.put("written", reserved.exhausted() || replayed ? 0 : lines.size());
+        if (replayed) {
+            out.put("replayed", true);
+        }
         return out;
     }
 
@@ -522,54 +539,78 @@ public class WorkerApiService {
     public TaskResult complete(Session session, UUID taskId, UUID leaseToken, int attempt, JsonNode output,
             List<LogLine> lines) {
         Bound bound = bind(session, taskId, leaseToken);
-        if (bound == null) {
-            return TaskResult.of(cancelled(taskId) ? CANCELLED : LEASE_LOST);
+        if (!running(bound, attempt)) {
+            return completedBefore(session, taskId, leaseToken, attempt, bound, output);
         }
-        if ("SUCCEEDED".equals(bound.state())) {
-            boolean same = Boolean.TRUE.equals(jdbc.sql("""
-                    SELECT output IS NOT DISTINCT FROM CAST(:output AS jsonb) FROM task_instance WHERE id = :id""")
-                    .param("id", taskId).param("output", outputText(output)).query(Boolean.class).single());
-            if (!same) {
-                throw new Problem(HttpStatus.CONFLICT, WorkerProblems.OUTCOME_CONFLICT,
-                        "this task already succeeded with another output");
-            }
-            return new TaskResult(SUCCEEDED, true, null, null, null, null, null);
+        ClaimedTask task = bound.task();
+        Reserved reserved = reserve(session, task, lines);
+        // A few lines commit with the success, which saves their own commit. Many would hold its locks for longer, and
+        // a fan-out source holds the run's lock as well: those are written first.
+        boolean withSuccess = task.fanOut() == null && reserved.lines().size() <= MAX_LINES_WITH_SUCCESS;
+        if (!withSuccess) {
+            write(session, task, reserved, LeaseReceipts.OUTCOME_BATCH);
         }
-        if (!"RUNNING".equals(bound.state()) || bound.task().attempt() != attempt) {
-            return TaskResult.of(LEASE_LOST);
-        }
-        writeLines(session, bound.task(), lines);
-        if (bound.overdueWithGrace()) {
-            return recordTimeout(bound.task());
-        }
+        Call call = new Call(session.workerId(), withSuccess ? reserved.lines() : List.of());
         long started = System.nanoTime();
-        String outcome = failures.capture(() -> outcomes.success(bound.task(), output, (level, message) -> {
-            try {
-                writeOutcomeLine(bound.task(), level, message);
-            } catch (RuntimeException e) {
-                log.debug("Dropped the success line of task {}: {}", taskId, e.getMessage());
+        TaskResult result;
+        try {
+            // The store writes "attempt N succeeded" with the success, so the recorder's line goes nowhere.
+            result = record(call, () -> bound.overdueWithGrace() ? timeout(task)
+                    : outcomes.success(task, output, (level, message) -> { }));
+        } finally {
+            if (withSuccess && !call.linesWritten()) {
+                reserved.giveBack();
             }
-        }));
-        TaskResult result = result(outcome);
+        }
+        if (result.nothingRecorded()) {
+            return completedBefore(session, taskId, leaseToken, attempt, bind(session, taskId, leaseToken), output);
+        }
         if (SUCCEEDED.equals(result.result())) {
             return new TaskResult(SUCCEEDED, false, null, null, null, null,
-                    Duration.ofNanos(System.nanoTime() - started).toMillis());
+                    Duration.ofNanos(System.nanoTime() - started).toMillis(), call.readied());
         }
         return result;
+    }
+
+    /** The answer to a {@code complete} that found no running attempt: what an earlier identical call recorded. */
+    private TaskResult completedBefore(Session session, UUID taskId, UUID leaseToken, int attempt, Bound bound,
+            JsonNode output) {
+        if (bound == null || !"SUCCEEDED".equals(bound.state())) {
+            return failedBefore(session, taskId, leaseToken, attempt);
+        }
+        boolean same = Boolean.TRUE.equals(jdbc.sql("""
+                SELECT output IS NOT DISTINCT FROM CAST(:output AS jsonb) FROM task_instance WHERE id = :id""")
+                .param("id", taskId).param("output", outputText(output)).query(Boolean.class).single());
+        if (!same) {
+            throw new Problem(HttpStatus.CONFLICT, WorkerProblems.OUTCOME_CONFLICT,
+                    "this task already succeeded with another output");
+        }
+        return new TaskResult(SUCCEEDED, true, null, null, null, null, null, null);
+    }
+
+    /**
+     * The answer to an outcome call whose lease has ended: the recorded failure of this attempt, whatever kind and
+     * error the repeat names (the first call's stand), else {@code cancelled} or {@code lease_lost}.
+     */
+    private TaskResult failedBefore(Session session, UUID taskId, UUID leaseToken, int attempt) {
+        return receipts.find(session.workerId(), taskId, leaseToken, attempt)
+                .map(r -> new TaskResult(r.dead() ? DEAD : RETRY_SCHEDULED, true, r.retryInMillis(), r.attempt(),
+                        r.maxAttempts(), null, null, null))
+                .orElseGet(() -> TaskResult.of(cancelled(taskId) ? CANCELLED : LEASE_LOST));
     }
 
     /** Records a failed attempt under the retry policy. */
     public TaskResult fail(Session session, UUID taskId, UUID leaseToken, int attempt, FailureKind kind, String error,
             List<LogLine> lines) {
         Bound bound = bind(session, taskId, leaseToken);
-        if (bound == null) {
-            return TaskResult.of(cancelled(taskId) ? CANCELLED : LEASE_LOST);
+        if (!running(bound, attempt)) {
+            return failedBefore(session, taskId, leaseToken, attempt);
         }
-        if (!"RUNNING".equals(bound.state()) || bound.task().attempt() != attempt) {
-            return TaskResult.of(LEASE_LOST);
-        }
-        writeLines(session, bound.task(), lines);
-        return result(failures.capture(() -> outcomes.failure(bound.task(), kind, error)));
+        ClaimedTask task = bound.task();
+        write(session, task, reserve(session, task, lines), LeaseReceipts.OUTCOME_BATCH);
+        TaskResult result = record(new Call(session.workerId(), List.of()),
+                () -> outcomes.failure(task, kind, error));
+        return result.nothingRecorded() ? failedBefore(session, taskId, leaseToken, attempt) : result;
     }
 
     /**
@@ -622,14 +663,9 @@ public class WorkerApiService {
                 .optional().orElse(null);
     }
 
-    /** The line about a recorded outcome, like {@link TaskStore#log}: the task may have left {@code RUNNING}. */
-    private void writeOutcomeLine(ClaimedTask task, String level, String message) {
-        jdbc.sql("""
-                INSERT INTO task_log (task_instance_id, attempt, level, message)
-                SELECT t.id, t.attempt, :level, :message FROM task_instance t CROSS JOIN %s
-                WHERE t.id = :id AND t.lease_token = :token AND t.attempt = :attempt""".formatted(WITHOUT_FLUSH_WAIT))
-                .param("level", level).param("message", AttemptFailures.storable(message))
-                .param("id", task.id()).param("token", task.leaseToken()).param("attempt", task.attempt()).update();
+    /** Whether the bound lease is the one of this attempt, still running. */
+    private static boolean running(Bound bound, int attempt) {
+        return bound != null && "RUNNING".equals(bound.state()) && bound.task().attempt() == attempt;
     }
 
     private boolean cancelled(UUID taskId) {
@@ -637,20 +673,39 @@ public class WorkerApiService {
                 .param("id", taskId).query(Boolean.class).optional().orElse(false));
     }
 
-    private TaskResult recordTimeout(ClaimedTask task) {
-        return result(failures.capture(() -> outcomes.failure(task, FailureKind.ATTEMPT_TIMEOUT,
-                "attempt timed out after " + task.timeoutMillis() + " ms")));
+    /** Records the outcome of {@code call}: with its lines, and with a receipt when the attempt failed. */
+    private TaskResult record(Call call, Supplier<String> outcome) {
+        return result(store.during(call, () -> failures.capture(outcome)));
+    }
+
+    private String timeout(ClaimedTask task) {
+        return outcomes.failure(task, FailureKind.ATTEMPT_TIMEOUT,
+                "attempt timed out after " + task.timeoutMillis() + " ms");
     }
 
     /**
-     * Inserts lines for a running attempt of the session, in order, all or nothing; within the attempt's budget
-     * (counted in memory per lease token on this replica) and the credential's line rate. The first
-     * {@link #FREE_LOG_LINES} lines of an attempt do not count against the rate: they are bounded by the attempts there
-     * are, and the rate must not decide how many short tasks a fleet can finish.
+     * Lines counted against an attempt's budget but not written yet. {@code lines}: what to write, ready to be stored;
+     * {@code exhausted}: the budget does not cover the call's lines, {@code lines} holds at most the one that says so.
      */
-    private String writeLines(Session session, ClaimedTask task, List<LogLine> lines) {
+    private record Reserved(List<LogLine> lines, boolean exhausted, AtomicInteger count, int taken) {
+
+        /** The lines were not written: the attempt may use their share of the budget again. */
+        void giveBack() {
+            if (taken > 0) {
+                count.addAndGet(-taken);
+            }
+        }
+    }
+
+    /**
+     * Reserves lines for a running attempt of the session within the attempt's budget (counted in memory per lease
+     * token on this replica) and the credential's line rate. The first {@link #FREE_LOG_LINES} lines of an attempt do
+     * not count against the rate: they are bounded by the attempts there are, and the rate must not decide how many
+     * short tasks a fleet can finish.
+     */
+    private Reserved reserve(Session session, ClaimedTask task, List<LogLine> lines) {
         if (lines == null || lines.isEmpty()) {
-            return "written";
+            return new Reserved(List.of(), false, null, 0);
         }
         AtomicInteger count = logLines.computeIfAbsent(task.leaseToken(), t -> new AtomicInteger());
         int budget = properties.maxLogLinesPerAttempt();
@@ -658,7 +713,7 @@ public class WorkerApiService {
         // sees the lines of the others and only one of them gets the free ones.
         int before = count.getAndUpdate(n -> n + lines.size() <= budget ? n + lines.size() : budget + 1);
         if (before > budget) {
-            return "budget_exhausted";
+            return new Reserved(List.of(), true, null, 0);
         }
         boolean fits = before + lines.size() <= budget;
         List<LogLine> toWrite = fits ? lines
@@ -674,29 +729,34 @@ public class WorkerApiService {
             throw new Problem(HttpStatus.TOO_MANY_REQUESTS, WorkerProblems.RATE_LIMITED,
                     "over the credential's task log line rate", wait);
         }
-        int maxChars = properties.maxLogMessageChars();
-        List<String> levels = toWrite.stream().map(LogLine::level).toList();
-        List<String> messages = toWrite.stream().map(l -> {
-            String text = AttemptFailures.storable(l.message());
-            return text.length() > maxChars ? text.substring(0, maxChars) : text;
-        }).toList();
-        int written = jdbc.sql("""
-                INSERT INTO task_log (task_instance_id, attempt, level, message)
-                SELECT t.id, t.attempt, l.level, l.message
-                FROM task_instance t CROSS JOIN %s,
-                     unnest(CAST(:levels AS text[]), CAST(:messages AS text[])) WITH ORDINALITY AS l(level, message, n)
-                WHERE t.id = :id AND t.lease_token = :token AND t.attempt = :attempt AND t.worker_id = :w
-                  AND t.state = 'RUNNING'
-                ORDER BY l.n""".formatted(WITHOUT_FLUSH_WAIT))
-                .param("levels", SessionService.textArray(levels))
-                .param("messages", SessionService.textArray(messages))
-                .param("id", task.id()).param("token", task.leaseToken()).param("attempt", task.attempt())
-                .param("w", session.workerId()).update();
-        if (written == 0) {
-            count.addAndGet(-reserved);
-            return LEASE_LOST;
+        return new Reserved(toWrite.stream().map(l -> new LogLine(l.level(), storable(l.message()))).toList(), !fits,
+                count, reserved);
+    }
+
+    /** A message as it can be stored, within the length limit; never half of a character beyond U+FFFF at its end. */
+    private String storable(String message) {
+        String text = AttemptFailures.storable(message);
+        int end = Math.min(text.length(), properties.maxLogMessageChars());
+        if (end > 0 && Character.isHighSurrogate(text.charAt(end - 1))) {
+            end--;
         }
-        return fits ? "written" : "budget_exhausted";
+        return text.substring(0, end);
+    }
+
+    /** Writes reserved lines in a statement of their own; the budget gets them back unless this call stored them. */
+    private Batch write(Session session, ClaimedTask task, Reserved reserved, Integer seq) {
+        if (reserved.lines().isEmpty()) {
+            return Batch.WRITTEN;
+        }
+        Batch batch = null;
+        try {
+            batch = receipts.insert(session.workerId(), task, seq, reserved.lines());
+            return batch;
+        } finally {
+            if (batch != Batch.WRITTEN) {
+                reserved.giveBack();
+            }
+        }
     }
 
     /** The output as stored text; null for an absent or null output. */
@@ -726,8 +786,9 @@ public class WorkerApiService {
                 }
                 yield switch (failed.result()) {
                     case RETRY_SCHEDULED -> new TaskResult(RETRY_SCHEDULED, null, failed.delayMillis(),
-                            failed.attempt(), failed.maxAttempts(), null, null);
-                    case DEAD -> new TaskResult(DEAD, null, null, failed.attempt(), failed.maxAttempts(), null, null);
+                            failed.attempt(), failed.maxAttempts(), null, null, null);
+                    case DEAD -> new TaskResult(DEAD, null, null, failed.attempt(), failed.maxAttempts(), null, null,
+                            null);
                     case LEASE_LOST -> TaskResult.of(LEASE_LOST);
                 };
             }
