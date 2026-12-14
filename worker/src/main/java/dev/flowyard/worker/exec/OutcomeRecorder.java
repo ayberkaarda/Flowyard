@@ -18,6 +18,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.dao.DataAccessResourceFailureException;
 import org.springframework.dao.TransientDataAccessException;
+import org.springframework.transaction.TransactionException;
 
 /**
  * Records the outcome of an attempt with fenced writes and the shared rules: a success (output checks, the fan-out
@@ -108,7 +109,9 @@ public final class OutcomeRecorder {
                 return WorkerTelemetry.SUCCEEDED;
             }
             return lostLease(task, "success");
-        } catch (TransientDataAccessException | DataAccessResourceFailureException e) {
+        } catch (TransientDataAccessException | DataAccessResourceFailureException | TransactionException e) {
+            // A transaction that could not begin (no free connection) or end is no DataAccessException, but it says
+            // as little about the outcome.
             log.error("Could not record success of task {} ({})", task.id(), task.taskKey(), e);
             if (task.releases() >= MAX_UNRECORDED_RELEASES) {
                 // Handed back often enough: a write that keeps failing must not re-run the task without bound.

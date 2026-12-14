@@ -358,7 +358,8 @@ harmless. What happens next depends on why the write failed:
   this is a failed attempt (`HANDLER_ERROR`, error `output could not be stored: ...`) under the retry
   policy: retry after backoff, then the dead-letter queue. Outputs are checked for NUL before the write.
 - **The database is failing** (transient or resource failure while recording a success, after the three
-  write retries): the worker releases the lease with a fenced update (`READY`, no worker, no token) and
+  write retries, or a transaction that could not begin because no connection was free, or that could not
+  commit): the worker releases the lease with a fenced update (`READY`, no worker, no token) and
   takes the attempt back, so the task runs again on some worker: execution is at-least-once, which is what
   idempotency keys are for. The release increments `task_instance.release_count` and delays the next claim
   (500 ms, 1 s, 2 s, ... up to 30 s). Once a task has been released this way 3 times since its last counted

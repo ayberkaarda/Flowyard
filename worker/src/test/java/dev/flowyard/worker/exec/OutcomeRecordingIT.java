@@ -3,6 +3,8 @@ package dev.flowyard.worker.exec;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import com.zaxxer.hikari.HikariConfig;
+import com.zaxxer.hikari.HikariDataSource;
 import dev.flowyard.common.execution.AttemptFailures;
 import dev.flowyard.common.execution.FailureKind;
 import dev.flowyard.worker.handler.Handler;
@@ -11,10 +13,13 @@ import java.time.Duration;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.Test;
 import org.springframework.dao.DataAccessResourceFailureException;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.jdbc.datasource.DataSourceTransactionManager;
+import org.springframework.transaction.TransactionException;
+import org.springframework.transaction.support.TransactionCallback;
 import org.springframework.transaction.support.TransactionTemplate;
 
 /** A live worker never leaves a task RUNNING because recording an outcome or a log line failed. */
@@ -104,6 +109,64 @@ class OutcomeRecordingIT extends ExecutionIT {
 
         assertThat(row(task)).containsEntry("state", "READY").containsEntry("lease_token", null)
                 .containsEntry("worker_id", null);
+    }
+
+    /** Runs a last attempt that succeeds with {@code store} and checks that its task is handed back, not failed. */
+    private void succeedsWithoutBeingRecorded(TaskStore store) {
+        UUID runId = createRun(List.of(Spec.of("a", "h", "{}")));
+        ClaimedTask task = claim(runId);
+
+        new TaskRunner(store, HandlerRegistry.of(Map.of("h", context -> null)), mapper, "faulty", LEASE, HEARTBEAT)
+                .run(task, () -> false);
+
+        assertThat(jdbc.queryForMap("SELECT state, attempt, release_count, error FROM task_instance WHERE id = ?",
+                task.id())).containsEntry("state", "READY").containsEntry("attempt", 0)
+                .containsEntry("release_count", 1).containsEntry("error", null);
+        assertThat(runState(runId)).isEqualTo("RUNNING");
+    }
+
+    @Test
+    void aSuccessWhoseTransactionGetsNoConnectionReleasesTheLease() throws Exception {
+        HikariConfig config = new HikariConfig();
+        config.setJdbcUrl(POSTGRES.getJdbcUrl());
+        config.setUsername(POSTGRES.getUsername());
+        config.setPassword(POSTGRES.getPassword());
+        config.setMaximumPoolSize(1);
+        config.setConnectionTimeout(250);
+        AtomicInteger finishChecks = new AtomicInteger();
+        try (HikariDataSource pool = new HikariDataSource(config); var taken = pool.getConnection()) {
+            succeedsWithoutBeingRecorded(new TaskStore(JdbcClient.create(DATA_SOURCE),
+                    new TransactionTemplate(new DataSourceTransactionManager(pool))) {
+                @Override
+                void finishRunAfterCompletion(UUID runId) {
+                    finishChecks.incrementAndGet();
+                }
+            });
+        }
+        assertThat(finishChecks).as("statements that would wait for a connection again").hasValue(0);
+    }
+
+    @Test
+    void aSuccessWhoseConnectionIsLostAtTheCommitReleasesTheLease() {
+        TransactionTemplate cut = new TransactionTemplate(new DataSourceTransactionManager(DATA_SOURCE)) {
+            @Override
+            public <T> T execute(TransactionCallback<T> action) throws TransactionException {
+                return super.execute(status -> {
+                    T result = action.doInTransaction(status);
+                    Integer backend = JdbcClient.create(DATA_SOURCE).sql("SELECT pg_backend_pid()")
+                            .query(Integer.class).single();
+                    Thread terminator = Thread.ofPlatform().start(() -> jdbc.queryForObject(
+                            "SELECT pg_terminate_backend(?, 5000)", Boolean.class, backend));
+                    try {
+                        terminator.join();
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                    }
+                    return result;
+                });
+            }
+        };
+        succeedsWithoutBeingRecorded(new TaskStore(JdbcClient.create(DATA_SOURCE), cut));
     }
 
     @Test
