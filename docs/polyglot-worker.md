@@ -94,8 +94,7 @@ curl -s -X POST -H "Authorization: Bearer $FLOWYARD_API_TOKEN" \
   which the first 10 lines of each attempt do not count against.
   Lines are best effort: their commit does not wait for PostgreSQL's WAL flush, so a crash of the database server can
   lose the last lines (under a second of them). Claims, outcomes and releases always wait for it, and a durable outcome
-  makes the lines written before it durable too. The line "attempt N succeeded" is written after the outcome, so a
-  crash can lose that line while the success itself is kept.
+  makes the lines written before it durable too. The line "attempt N succeeded" is part of the success itself.
 - **Per replica, shared by all credentials:** at most 4 requests with a body over 64 KiB, and separately at most 4
   fan-in reads, at once (`429` beyond; one busy credential can take every permit, others then retry); 512 connections
   on the worker port; failed authentications beyond 200 per second are answered after a delay (never a valid token).
@@ -148,15 +147,30 @@ wall-clock times: every duration is milliseconds measured on the server just bef
 
 | Call | Body | Answer |
 |---|---|---|
-| `/sessions` | `protocol`, `instance`, `incarnation`, `kind`, `version`, `handlers`, `concurrency` | `sessionId`, `workerId`, `leaseMillis`, `heartbeatMillis`, `pollMillis`, `maxPollMillis`, limits |
+| `/sessions` | `protocol`, `instance`, `incarnation`, `kind`, `version`, `handlers`, `concurrency` | `sessionId`, `workerId`, `leaseMillis`, `heartbeatMillis`, `pollMillis`, `maxPollMillis`, limits, `features` |
 | `/sessions/end` | (empty) | `204` |
 | `/claims` | `max`, `reconcile`, `held` | `tasks` (each with `leaseToken`, `leaseRemainingMillis`, `timeoutRemainingMillis`, `input`, `params`, `hasFanIn`, ...), `claimMillis` |
 | `/heartbeats` | `leases`: `taskId`, `leaseToken` | per lease `renewed` (`leaseRemainingMillis`), `timeout`, `cancelled` or `lost` |
 | `/tasks/{id}/fan-in` | `leaseToken` | `fanIn` of a running join |
-| `/tasks/{id}/logs` | `leaseToken`, `attempt`, `lines` | `written`, `budget_exhausted` or `lease_lost` |
-| `/tasks/{id}/complete` | `leaseToken`, `attempt`, `output`, `logs` | `succeeded` (`replayed`), `retry_scheduled`, `dead`, `released`, `cancelled`, `lease_lost` |
-| `/tasks/{id}/fail` | `leaseToken`, `attempt`, `kind` (`handler_error`, `timeout`), `error`, `logs` | `retry_scheduled`, `dead`, `cancelled`, `lease_lost` |
+| `/tasks/{id}/logs` | `leaseToken`, `attempt`, `seq`, `lines` | `written` (`replayed`), `budget_exhausted`, `cancelled` or `lease_lost` |
+| `/tasks/{id}/complete` | `leaseToken`, `attempt`, `output`, `logs` | `succeeded` (`readied`), `retry_scheduled`, `dead`, `released`, `cancelled`, `lease_lost`; `replayed` |
+| `/tasks/{id}/fail` | `leaseToken`, `attempt`, `kind` (`handler_error`, `timeout`), `error`, `logs` | `retry_scheduled`, `dead`, `cancelled`, `lease_lost`; `replayed` |
 | `/tasks/{id}/release` | `leaseToken`, `attempt`, `reason` (`shutdown`, `stale_claim`, `fan_in_unavailable`) | `released`, or a counted failure after the third release |
+
+**Repeating a call.** Every call can time out with its effect unknown, and every replica recognises the repeat:
+
+- `complete` and `fail` answer what the first call recorded, with `replayed: true`: `succeeded` when the output is the
+  same (`409 OUTCOME_CONFLICT` when it is not), `retry_scheduled` or `dead` for a failed attempt, also one the server
+  recorded itself because the attempt ran out of time. The first recorded failure stands, whatever kind and error the
+  repeat names; `retryInMillis` is what is left of the delay. The log lines of the call are stored once.
+- `logs` with a `seq` is written once: the number must be higher than the last one stored for the lease, else the
+  answer is `written` with `replayed: true` and `written: 0`. Gaps are fine. A repeat must carry the same number and the
+  same lines. Without `seq` every call writes, so such a batch must not be repeated after an unclear failure.
+- The server offers `seq` with the feature `log-seq` in the answer to the registration. While replicas are being
+  upgraded the next call can still reach an older one, which answers `400 INVALID_REQUEST` and writes nothing: send the
+  batch again without `seq`, and stop numbering until the next registration.
+- The answer to a failed attempt is kept for ten minutes, or twice the lease when that is longer. After that, and for a
+  lease that ended in another way (the reaper, a `release`, a reconciling claim), the answer is `lease_lost`.
 
 A walk-through with `curl` (the compose bootstrap credential, the worker port reached from inside the compose network
 or with the port published for a test):
@@ -191,8 +205,11 @@ What a worker must do, in the order it matters:
    After `renewed`, the give-up time is `callStart + leaseRemainingMillis - heartbeatMillis`. On any other result stop
    the handler and drop the task.
 5. **Report** with `complete` or `fail`, carrying buffered log lines. Repeat a call that failed in transport or with
-   `429`/`5xx` until the give-up time; after it, leave the task to the reaper. A repeated `complete` with the same
-   output is recognised (`replayed`); a repeated `fail` or `release` answers `lease_lost`, which also means "done".
+   `429`/`5xx` until the give-up time; after it, leave the task to the reaper. A repeated `complete` or `fail` gets the
+   answer of the first one (`replayed`); a repeated `release` answers `lease_lost`, which also means "done". When a
+   success answers `readied` above 0 it made tasks claimable: claim right away instead of waiting for the next poll.
+   Send the log batches of a task one after the other, with rising `seq`, and the outcome after the last of them: once
+   the outcome's own lines are stored, a late batch is answered as replayed and not written.
 6. **Shut down** gracefully: stop claiming, let tasks finish within a grace period, release the rest with `shutdown`
    (each release is delayed and counted; the fourth since the last counted attempt becomes a failure), end the
    session.
@@ -252,6 +269,9 @@ Go worker (environment):
 | `FLOWYARD_WORKER_API_CA_FILE` | none | Extra CA certificates (PEM). |
 | `FLOWYARD_WORKER_RANDOM_SEED` | none | Seed of `fail.randomly`. |
 | `FLOWYARD_MANAGEMENT_PORT` | 9466 | `/metrics` and `/healthz` (no authentication, never publish); -1 disables. |
+
+The leader deletes old receipts of repeated calls (table `worker_lease_receipt`) every 60 s, in the loop
+`worker-receipts` of `flowyard_leader_loop_last_pass_timestamp_seconds`, also on a replica whose worker API is off.
 
 API (`flowyard.worker-api.*`, environment `FLOWYARD_WORKER_API_*`): `enabled` (false), `port` (8082), `address`
 (127.0.0.1), `db-pool-size` (8), `lease-duration` (30s), `heartbeat-interval` (10s), `poll-interval` (200ms),

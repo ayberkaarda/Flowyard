@@ -234,7 +234,7 @@ call gets the same kind of answer as the first. HTTP errors are reserved for the
 - **Response** (`201`): `sessionId`, `workerId`, `leaseMillis` (30,000), `heartbeatMillis` (10,000),
   `pollMillis` (200, `flowyard.worker-api.poll-interval`), `maxPollMillis` (2,000,
   `flowyard.worker-api.max-poll-interval`), `maxClaimBatch` (32), `maxOutputBytes`, `maxLogLinesPerCall`,
-  `maxLogMessageChars`, `features` (empty). The worker must use these values; it has no lease setting of its own.
+  `maxLogMessageChars`, `features` (`log-seq`, deviation 27). The worker must use these values; it has no lease setting of its own.
 - `concurrency` (1 to `maxClaimBatch`) is the session's live-lease cap (see [Claim](#claim)).
 - **Replaced and ended sessions** still resolve for *task calls* of the same credential (their rows are kept until
   one hour after their last heartbeat), because the worker id does not change across incarnations and the lease
@@ -338,14 +338,15 @@ request rate bounds the rest.
 
 ### Logs
 
-`POST /tasks/{taskId}/logs` with `{"leaseToken": "...", "attempt": 2, "lines": [{"level": "INFO", "message": "..."}]}`:
+`POST /tasks/{taskId}/logs` with
+`{"leaseToken": "...", "attempt": 2, "seq": 1, "lines": [{"level": "INFO", "message": "..."}]}`:
 
 - At most `maxLogLinesPerCall` (100) lines; levels `DEBUG`, `INFO`, `WARN`, `ERROR`; each message through
   `AttemptFailures.storable`, cut to `maxLogMessageChars`.
 - **State-fenced**: the remote insert is `INSERT_LOG`'s predicate plus `AND t.state = 'RUNNING' AND
   t.worker_id = :workerId`, over an `unnest` of the lines in order, so a batch is written entirely or not at all,
   and nothing can be appended to a task once it is finished (the token outlives a success). The success line
-  "attempt N succeeded" is written by the API itself after the completion commits.
+  "attempt N succeeded" is written by the API itself, in the completion transaction (deviation 27).
 - **Budgeted**: at most `max-log-lines-per-attempt` (10,000) lines per attempt, counted **in memory per lease token on
   the replica** (a bounded map, entries dropped when the lease ends or after the lease's timeout, least recently used
   evicted beyond 100,000 entries). The count is taken and raised atomically before the insert, so concurrent batches
@@ -355,9 +356,11 @@ request rate bounds the rest.
   first refused batch is replaced by one line "log budget of 10000 lines exhausted", and the answer is
   `budget_exhausted`. On top, a per-credential line rate (`max-log-lines-per-second`, 1,000, per replica) answers
   `429`.
+- **Numbered** (optional, feature `log-seq`): `seq` rises with every batch of a lease. A batch whose number is not above
+  the last one stored answers `written` with `replayed: true` and writes nothing (deviation 27).
 - Answer: `{"result": "written", "written": n}`, `budget_exhausted`, or `lease_lost` with nothing written.
-- Lines can also ride on `complete` and `fail` (`logs` member), written before the outcome, with the same fence and
-  budget.
+- Lines can also ride on `complete` and `fail` (`logs` member), with the same fence and budget: written in the
+  transaction of a success, before any other outcome, and only once however often the call is repeated (deviation 27).
 
 ### Complete
 
@@ -382,7 +385,9 @@ needs; then:
 | `released` | The database failed while recording; the task was handed back without spending the attempt (`RELEASE_UNRECORDED`, the Java worker's limit of 3 and its delays). |
 | `cancelled`, `lease_lost` | Nothing written. |
 
-`recordMillis` (the completion transaction's duration) feeds the worker's `flowyard_task_completion_seconds`. An
+`recordMillis` (the completion transaction's duration) feeds the worker's `flowyard_task_completion_seconds`.
+`readied` is the number of tasks a success recorded now made `READY`, so that a worker with free slots can claim at
+once instead of sleeping its idle backoff (deviation 28). An
 `output` of `null` or absent stores no output, like a Java handler returning `null`. A body over `max-output-bytes`
 (default 4 MiB) is `413` before parsing; the worker checks the size first and reports such an output as a failure
 instead.
@@ -423,9 +428,10 @@ FROM task_instance
 WHERE id = :id AND lease_token = :leaseToken AND worker_id = :workerId
 ```
 
-Replicas share no lease state, so the `ClaimedTask` the shared code takes is rebuilt from this row. No row:
-`cancelled` if the task is `CANCELLED`, else `lease_lost` (one more read only on that path). A `SUCCEEDED` row is
-returned too, so that a replayed `complete` can be recognised.
+Replicas share no lease state, so the `ClaimedTask` the shared code takes is rebuilt from this row. No row: for
+`complete` and `fail` the recorded failure of the attempt, if there is one (deviation 27), then `cancelled` if the task
+is `CANCELLED`, else `lease_lost` (one or two more reads only on that path). A `SUCCEEDED` row is returned too, so that a
+replayed `complete` can be recognised.
 
 What "a remote worker can never corrupt state" means, and how each part holds:
 
@@ -458,9 +464,10 @@ Every call may time out with its effect unknown. What a repeat does:
 | Claim | Not repeatable as such: the next claim reconciles (`reconcile`, `held`). | The hand-back takes the attempt back, three times since the last counted attempt (deviation 26); the handler never started. |
 | Heartbeat | Renews again. | `now() + lease` is the same intent twice; a timeout recorded by the first call makes the repeat `lost`. |
 | Fan-in | Read only (within its read limit). | |
-| Logs | Not repeated by the reference worker after an ambiguous failure (only after `429`, or `503` and a connection refused before anything was sent): at most once, as the Java worker's dropped lines. | A batch is one statement: all or nothing. |
-| Complete | `succeeded` with `replayed: true` when the row is `SUCCEEDED` with the same token and an equal output (jsonb equality); `409 OUTCOME_CONFLICT` with a different output; `lease_lost` if the first call ended as a failure or a release (those clear the token). | `COMPLETE_SUCCEEDED` keeps `lease_token`, so a replay can be recognised without a new column. |
-| Fail, release | `lease_lost` if the first call was recorded (the token is cleared). | The worker stops either way; its outcome metric may say `lost_lease` for an attempt that did fail (documented). |
+| Logs | With a `seq`: `written` with `replayed: true`, nothing written again. Without one a repeat writes again, so a worker that does not number its batches repeats them only when nothing can have been written (`429`, or `503` and a connection refused before anything was sent). | A batch and its number are one statement: all or nothing (deviation 27). |
+| Complete | `succeeded` with `replayed: true` when the row is `SUCCEEDED` with the same token and an equal output (jsonb equality); `409 OUTCOME_CONFLICT` with a different output; the recorded failure, as for `fail`, if the first call ended as one; `lease_lost` if it ended as a release. | `COMPLETE_SUCCEEDED` keeps `lease_token`, so a replay can be recognised without a new column. Its lines commit with it or under the number reserved for outcomes. |
+| Fail | `retry_scheduled` or `dead` with `replayed: true`: the first recorded failure of the attempt, whatever the repeat reports. | The failed attempt leaves a receipt in its own transaction (deviation 27). |
+| Release | `lease_lost` if the first call was recorded (the token is cleared). | The worker stops either way. |
 
 The reference worker retries task calls with jittered backoff (100 ms doubling to 2 s) until the give-up deadline of
 the task; after it, the reaper takes over. Claims are not retried: the loop claims again with `reconcile`.
@@ -675,6 +682,9 @@ CREATE UNIQUE INDEX ux_worker_session_current ON worker_session (worker_id)
 No change to `task_instance`, its indexes, the claim functions or any trigger. `last_seen` is written by heartbeats
 at most once per `heartbeatMillis / 2` per session and replica. Rows whose `last_seen` is older than one hour are
 deleted by the registration of any session of the same credential (no new leader loop).
+
+`V20__worker_lease_receipt.sql` adds `worker_lease_receipt` (deviation 27): one row for a lease that sent a numbered log
+batch or whose attempt failed, deleted by the leader's loop `worker-receipts`.
 
 ## The Go worker
 
@@ -1011,7 +1021,8 @@ API (`api`, Testcontainers):
    `413` above the limit; a database outage gives `released` with `release_count` and delay as the Java path;
    `logs` written before the outcome and fenced; a 4 MiB output is checked without building a tree (heap bound).
 9. **Fail**: both kinds; `LEASE_EXPIRED` refused; backoff within the task's bounds; last attempt gives `DEAD`, dead
-   letter, `UPSTREAM_FAILED` descendants and run `FAILED`; error cleaned and truncated; a repeat is `lease_lost`.
+   letter, `UPSTREAM_FAILED` descendants and run `FAILED`; error cleaned and truncated; a repeat is replayed
+   (deviation 27, `WorkerApiRepeatIT`).
 10. **Release**: `RELEASE_UNRECORDED` semantics (attempt taken back, `release_count + 1`, delay 500 ms, 1 s, 2 s);
     the release after the third is a counted failure; a counted attempt resets the count; reasons validated.
 11. **Logs**: fenced by token, attempt, worker id and `RUNNING` (nothing appended after a success); all-or-nothing
@@ -1182,7 +1193,6 @@ Cut after review to keep M8 a module of size M. Each can be added later without 
 | A public Go package for custom handlers | Custom handlers need routing first. |
 | Mutual TLS in the API | The proxy can do it. |
 | Revoke-and-release of a credential's leases | Releasing could run a still-running handler twice; the reaper path is safe. |
-| Idempotent log batches and recognising a repeated `fail` | Log lines are best effort today too; `lease_lost` already tells the worker to stop. |
 | Exact decimals on the Java paths (worker input, fan-in, fan-out child inputs) | A change of Java behaviour with its own pinning (test 18 records today's). |
 | Configurable per-credential rates and session caps | Global defaults suffice for M8. |
 | A credentials UI | Operator routes and docs suffice. |
@@ -1275,9 +1285,11 @@ Where the implementation differs from the text above, and why.
 | 21 | Limits | Claims that return at least one task and did not ask to reconcile, and calls that record an outcome, do not count against the request rate; the rate of all other calls is `requests-per-second` (200) plus one per lease of the credential's `maxLeases`, burst twice that. | First limit: 2,780 calls in 12.7 s, i.e. the 200 per second and its burst, with 1,071 `rate_limited` answers while the API and PostgreSQL were at about 75 % of one CPU. Lifting only the rate gave 547 to 623 tasks/s at 4 workers. An exempt claim takes tasks out of the queue and an exempt outcome ends an attempt, so a loop of them consumes tasks or attempts and ends with the queue; it is not slowed down (threat model). Leases bound only how many tasks are held at once, not how often they are claimed. A reconciling claim always counts: it also hands tasks back, up to three times without spending an attempt (26). An honest worker reconciles on its first claim and after a failed one. A `maxLeases` far above the default also lifts the rate. |
 | 22 | Claim | Claims of one worker id are serialised (JVM lock, then the advisory lock class 1179408731), which keeps a session within its `concurrency`. While the sum over the credential's workers of the larger of leases held and live session concurrency is at most `maxLeases`, its sessions claim in parallel under the credential's lock in shared mode; beyond that sum the lock is taken exclusively and the leases are counted, as in 15. A claim that finds the sum exceeded sends the credential's claims on that replica straight to the exclusive lock for 5 s; then the sum is checked again. Registering and ending a session take the worker's lock, and the claim checks in its transaction that its session is current. A waiting claim holds no pooled connection; a lock held elsewhere is tried again (2 to 20 ms apart, up to 2 s). Registering and ending do wait in the database, holding a connection, for at most one claim transaction. Claim transactions use at most half the pool; the other half is shared by everything else, and heartbeats have no reserved share. The start lines are written after the locks are released. | Second limit: with the rate lifted, claims waited 41 ms on average for a 3.9 ms transaction (22 s of waiting per 2,000 tasks at 8 workers). After the change the wait is 0.2 ms. Parallel claims with a fitting and with an exceeding allowance, a session that comes back with fewer slots, the return to parallel claims, sessions that change during a claim, heartbeats beside many claimers in both modes and a lock held by another replica are tested in `WorkerApiIT`. |
 | 23 | Logs | The first 10 lines of an attempt do not count against the credential's line rate; they are taken from the attempt's counter before the rate is asked, so calls at the same time share them. | Third limit: every short task writes a line or more, so 1,000 lines per second were also a limit of about 1,000 tasks per second. With the rate set to 200 to show it: 190 tasks/s and 2,681 `log_rate` answers before, 529 to 597 tasks/s after. |
-| 24 | Logs | The worker API's inserts of task log lines commit with `synchronous_commit = off`, set inside the insert statement (no extra round trip). Claims, outcomes, releases and renewals wait for the flush as before. Lines written before an outcome are durable when the outcome is, because a flush covers all WAL before it; a crash of the database server can lose the newest lines (under a second), and "attempt N succeeded", written after its outcome, can be lost while the success is kept. The Java worker's log lines stay synchronous (ADR 0005, stage 2). | Fourth limit: a task waited for three flushes, each holding one of the pool's 8 connections. The second full run therefore failed one cell (8 workers, 2,000 tasks: 0.48, repetitions from 770 down to 477): in those seconds all 8 connections waited for the WAL flush. This machine's disk does that at intervals, and a bare PostgreSQL under `pgbench` drops from 5,600 to between 2,000 and 3,500 commits per second in the same way. Alternating runs of both versions, 12 each: median 736 before, 951 after; in such a dip 510 to 525 before, 641 after. ADR 0005 found no gain for the Java worker, whose larger pools share each flush among many commits. |
+| 24 | Logs | The worker API's inserts of task log lines commit with `synchronous_commit = off`, set inside the insert statement (no extra round trip). Claims, outcomes, releases and renewals wait for the flush as before. Lines written before an outcome are durable when the outcome is, because a flush covers all WAL before it; a crash of the database server can lose the newest lines (under a second), and "attempt N succeeded", written after its outcome, can be lost while the success is kept (no longer: 27). The Java worker's log lines stay synchronous (ADR 0005, stage 2). | Fourth limit: a task waited for three flushes, each holding one of the pool's 8 connections. The second full run therefore failed one cell (8 workers, 2,000 tasks: 0.48, repetitions from 770 down to 477): in those seconds all 8 connections waited for the WAL flush. This machine's disk does that at intervals, and a bare PostgreSQL under `pgbench` drops from 5,600 to between 2,000 and 3,500 commits per second in the same way. Alternating runs of both versions, 12 each: median 736 before, 951 after; in such a dip 510 to 525 before, 641 after. ADR 0005 found no gain for the Java worker, whose larger pools share each flush among many commits. |
 | 25 | Pool | `db-pool-size` stays 8; its waits are now metered (`hikaricp_*{pool="worker-api"}`), as are the claim's wait and transaction time by mode. | Before 24, pools of 8, 12 and 16 gave medians of 602, 630 and 678 tasks/s. About 12 % does not justify 8 more connections for every replica against PostgreSQL's default of 100; a busy deployment can raise it. Running a whole `complete` on one connection was tried too and gave nothing above the noise. |
 | 26 | Claim, reconciliation | A task that a reconciling claim hands back (leased to the worker id and not in `held`) follows the rule of `release`: the attempt is taken back, `release_count` goes up and the task waits 500 ms, 1 s, 2 s; the fourth hand-back or release since the last counted attempt is a failed attempt (`HANDLER_ERROR`, "no outcome after 4 claims ...") with the normal backoff and dead-letter path. The same claim therefore does not return a task it released; one it counted as failed can come back in the same answer when its backoff, drawn from 0 up, has already passed. One statement locks the rows in ascending id and checks that the session is still current, one releases, three record all retries; only a task's last attempt is recorded in a transaction of its own, as it takes the run lock first. The "handed back" warning is one per minute, credential and replica, with totals. `RELEASE_UNKNOWN_CLAIMS` and the Java worker are unchanged. | A worker that always sent `reconcile: true` with an empty `held` never finished its tasks, and since no attempt was spent they never reached the dead-letter queue; the same held for a task that kills its worker on every run. The bound is the one of `release`, with one shared counter, because it guards the same thing and a mix of both must not double it. It leaves room for honest recovery: a flapping network must lose the reply of four claims of the same task in a row to spend one attempt (twelve with the default of three attempts to dead-letter it), while the delays give other workers the chance to take the task. A worker restarted four times while holding the same task spends one attempt, which is right, as the task may be the cause; the start of each session waits for the old one to expire anyway. Not covered, as before: a claim that commits only after its client gave up and reconciled. That reconciliation finds nothing, and the claim's tasks stay `RUNNING` with nobody working on them until a later reconciliation hands them back or, usually, their lease expires, which spends an attempt. The worker sees nothing of it but the task coming back later with a higher `attempt`; the reason is in the task's error, its log and its history. The Java worker hands back only after a claim of its own process failed, never at startup, so a crash already costs an attempt there. |
+| 27 | Logs, complete, fail | A repeated call is recognised on every replica. `worker_lease_receipt` (V20) holds one row per lease that needs one. A log batch with a `seq` raises the row's number in the statement that inserts its lines, so both are stored or neither; a number that does not rise writes nothing, and the lines go back to the attempt's budget. A failed attempt stores the retry policy's answer in its own transaction, and a repeat of `fail` or `complete` gets it with `replayed: true` and what is left of the delay; a replay counts against the request rate. The lookup also runs when the write itself finds the lease gone, so two equal calls at the same time are both answered. A success carries up to 10 log lines and "attempt N succeeded" into its transaction. More lines, the lines of a fan-out source, which holds the run lock, and those of every other outcome are written first, under the number 2147483647, which no worker may use. A `release` and a reconciling claim leave no receipt, also when they count as a failed attempt. The leader deletes rows after the longer of 10 minutes and two leases, never that of a running attempt. | Workers had to drop a batch on any unclear failure, and lines carried by an outcome could be stored twice when the API died between them and the outcome. Not chosen: a batch id on `task_log` (a permanent column and index entry on the largest table), numbers in memory (a repeat can reach another replica), the last token on `task_instance` (a change of the hot statements of every worker). The table is logged because a number must not survive, or be lost, without its lines. The receipt adds one insert to a failed attempt and nothing to a success, which saves the separate commit of its lines and of the success line; that line now waits for the flush with its outcome (24). **Lock order:** a failed attempt locks the task `FOR UPDATE`, which conflicts with the key share lock of `task_log`'s foreign key, and writes the receipt last. The batch statement therefore takes that key share lock before it touches the receipt; otherwise a late batch and the failure could wait for each other. |
+| 28 | Complete | The answer to a success recorded now has `readied`: the tasks it made `READY`, by promotion or by a fan-out. | In B3 a chain step takes about 205 ms on both kinds because the worker that finished the parent sleeps its idle backoff with free slots. The number tells it when a claim is worth a request; it costs nothing, since the promotion already reports its rows. |
 
 B1 before and after, tasks/s (medians of 5 repetitions, one credential with default limits, floor 0.5x):
 
