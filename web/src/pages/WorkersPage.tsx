@@ -1,5 +1,5 @@
 import { useCallback, useMemo, useState, type ReactNode } from 'react';
-import { Link, useSearchParams } from 'react-router';
+import { Link, useLocation, useSearchParams } from 'react-router';
 import { describeError } from '../api/errors';
 import { useWorkers, WORKERS_POLL_MS, type WorkersSnapshot } from '../api/workers';
 import { ErrorCard } from '../components/ErrorCard';
@@ -150,11 +150,28 @@ function Announcer({ view }: { view: WorkersView }) {
   );
 }
 
-/** The text of the search field lives in the address. */
+/** Marks the history entries the search field writes itself. */
+const TYPED = { typed: true };
+
+/**
+ * The text of the search field, with `?worker=` in the address following it. The field cannot live in the address: the
+ * router applies a navigation after the keystroke is over, which moves the caret and drops letters typed in between.
+ * A link that brings another `?worker=` sets the field.
+ */
 function useWorkerSearch() {
   const [params, setParams] = useSearchParams();
+  const location = useLocation();
+  const typed = (location.state as Partial<typeof TYPED> | null)?.typed === true;
+  const asked = params.get('worker') ?? '';
+  const [search, setText] = useState(asked);
+  const [seen, setSeen] = useState(location.key);
+  if (location.key !== seen) {
+    setSeen(location.key);
+    if (!typed) setText(asked);
+  }
   const setSearch = useCallback(
     (next: string) => {
+      setText(next);
       setParams(
         (prev) => {
           const out = new URLSearchParams(prev);
@@ -162,12 +179,12 @@ function useWorkerSearch() {
           else out.delete('worker');
           return out;
         },
-        { replace: true },
+        { replace: true, state: TYPED },
       );
     },
     [setParams],
   );
-  return { search: params.get('worker') ?? '', setSearch };
+  return { search, setSearch };
 }
 
 /** The list, the handlers beside it, and what the two filter together. */

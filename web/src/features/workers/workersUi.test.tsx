@@ -499,6 +499,44 @@ describe('a long list', () => {
     expect(screen.getByTestId('where')).toBeEmptyDOMElement();
   });
 
+  it('keeps what is typed at once, before the address follows', async () => {
+    renderPage(list(sixty));
+    await headline();
+    const box = screen.getByRole<HTMLInputElement>('searchbox');
+    const env = globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean };
+    // Outside act, as in a browser: act would also wait for the navigation that writes the address.
+    env.IS_REACT_ACT_ENVIRONMENT = false;
+    try {
+      for (const text of ['g', 'go', 'go-5']) {
+        // The setter of the browser, not the one React puts on the element to notice changes by code.
+        Reflect.set(HTMLInputElement.prototype, 'value', text, box);
+        box.dispatchEvent(new Event('input', { bubbles: true }));
+        expect(box.value).toBe(text);
+      }
+    } finally {
+      env.IS_REACT_ACT_ENVIRONMENT = true;
+    }
+    await waitFor(() => {
+      expect(screen.getByTestId('where')).toHaveTextContent('?worker=go-5');
+    });
+    expect(box.value).toBe('go-5');
+    expect(ids()).toHaveLength(11);
+  });
+
+  it('follows a link that brings another worker', async () => {
+    const { router } = renderPage(list(sixty), '/workers?worker=go-7');
+    await headline();
+    fireEvent.change(screen.getByRole('searchbox'), { target: { value: 'go-60' } });
+    await waitFor(() => {
+      expect(ids()).toEqual(['go-60']);
+    });
+    await act(() => router.navigate('/workers?worker=go-8'));
+    expect(screen.getByRole('searchbox')).toHaveValue('go-8');
+    await act(() => router.navigate('/workers'));
+    expect(screen.getByRole('searchbox')).toHaveValue('');
+    expect(ids()).toHaveLength(25);
+  });
+
   it('opens on a worker named in the address, also when the list is short', async () => {
     renderPage(list([worker('a'), worker('b')]), '/workers?worker=b');
     await headline();
