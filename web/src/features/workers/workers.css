@@ -395,6 +395,17 @@
   text-overflow: ellipsis;
 }
 
+/* The list shows all of a long name; the tag cuts it. */
+.wk-table .wk-kind {
+  align-items: flex-start;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.wk-table .wk-kind svg {
+  margin-top: 3px;
+}
+
 .wk-kind--tag {
   height: 24px;
   padding: 0 9px 0 7px;
@@ -434,6 +445,17 @@
 @media (max-width: 1180px) {
   .wk-side {
     max-width: none;
+  }
+}
+
+/* Five columns in a narrow card: the space between them gives way first. */
+@media (min-width: 761px) and (max-width: 900px) {
+  .wk-table :is(th, td):not(:first-child) {
+    padding-left: 8px;
+  }
+
+  .wk-table :is(th, td):not(:last-child) {
+    padding-right: 8px;
   }
 }
 
@@ -495,9 +517,8 @@
     justify-content: flex-end;
   }
 
-  .wk-table .wk-kind {
-    white-space: normal;
-    overflow-wrap: anywhere;
+  .wk-table td:first-child {
+    padding-right: 8px;
   }
 
   .wk-listcard .card-foot {
