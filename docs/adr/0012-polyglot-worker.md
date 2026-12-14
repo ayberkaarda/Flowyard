@@ -723,8 +723,8 @@ worker-go/
 ### Runtime model
 
 - **Claim loop**: waits for a free slot, claims `free` tasks, starts a goroutine per task; an empty claim backs off
-  `pollMillis` doubling to `maxPollMillis`, any claimed task resets it. After a claim error the next claim
-  reconciles with `held`.
+  `pollMillis` doubling to `maxPollMillis`, any claimed task resets it. A success that made tasks claimable (`readied`)
+  ends that wait (deviation 30). After a claim error the next claim reconciles with `held`.
 - **Clocks**: for each task the worker takes `received` (its monotonic clock when the claim response arrived) and
   sets `giveUpAt = received + leaseRemainingMillis - heartbeatMillis` and
   `deadline = received + timeoutRemainingMillis`. Both durations were measured on the server just before the
@@ -1051,10 +1051,10 @@ Go (`worker-go`):
     insecure-URL rules (loopback literals allowed, a name resolving to loopback not); no redirect followed on the
     worker API; clocks with a fake clock (`giveUpAt` and `deadline` from the remaining durations, renewal from the
     call's start, `stale_claim` when the lease is already too short); cancellation on each heartbeat result; a handler
-    ignoring its context keeps the slot and is logged; reconcile after a claim error; idle backoff; shutdown order and
-    exit codes; log flush order; numbered log batches repeated with the same number and lines, the fallback for an
-    older replica, the give-up time honoured while a flush hangs (deviation 29); outputs over the limit or with U+0000
-    reported as failures.
+    ignoring its context keeps the slot and is logged; reconcile after a claim error; idle backoff and its end by
+    `readied` (deviation 30); shutdown order and exit codes; log flush order; numbered log batches repeated with the
+    same number and lines, the fallback for an older replica, the give-up time honoured while a flush hangs (deviation
+    29); outputs over the limit or with U+0000 reported as failures.
 20. **Vectors**: every `conformance/handlers` case passes (the Java side runs in `backend`).
 
 Conformance (`conformance`):
@@ -1296,6 +1296,7 @@ Where the implementation differs from the text above, and why.
 | 27 | Logs, complete, fail | A repeated call is recognised on every replica. `worker_lease_receipt` (V20) holds one row per lease that needs one. A log batch with a `seq` raises the row's number in the statement that inserts its lines, so both are stored or neither; a number that does not rise writes nothing, and the lines go back to the attempt's budget. A failed attempt stores the retry policy's answer in its own transaction, and a repeat of `fail` or `complete` gets it with `replayed: true` and what is left of the delay; a replay counts against the request rate. The lookup also runs when the write itself finds the lease gone, so two equal calls at the same time are both answered. A success carries up to 10 log lines and "attempt N succeeded" into its transaction. More lines, the lines of a fan-out source, which holds the run lock, and those of every other outcome are written first, under the number 2147483647, which no worker may use. A `release` and a reconciling claim leave no receipt, also when they count as a failed attempt. The leader deletes rows after the longer of 10 minutes and two leases, never that of a running attempt. | Workers had to drop a batch on any unclear failure, and lines carried by an outcome could be stored twice when the API died between them and the outcome. Not chosen: a batch id on `task_log` (a permanent column and index entry on the largest table), numbers in memory (a repeat can reach another replica), the last token on `task_instance` (a change of the hot statements of every worker). The table is logged because a number must not survive, or be lost, without its lines. The receipt adds one insert to a failed attempt and nothing to a success, which saves the separate commit of its lines and of the success line; that line now waits for the flush with its outcome (24). **Lock order:** a failed attempt locks the task `FOR UPDATE`, which conflicts with the key share lock of `task_log`'s foreign key, and writes the receipt last. The batch statement therefore takes that key share lock before it touches the receipt; otherwise a late batch and the failure could wait for each other. |
 | 28 | Complete | The answer to a success recorded now has `readied`: the tasks it made `READY`, by promotion or by a fan-out. | In B3 a chain step takes about 205 ms on both kinds because the worker that finished the parent sleeps its idle backoff with free slots. The number tells it when a claim is worth a request; it costs nothing, since the promotion already reports its rows. |
 | 29 | Go worker, logs | The Go worker numbers the log batches of a task when the session offers `log-seq` and repeats a batch with the same number and lines after a transport error, `429` or `5xx`, for at most 5 s and never past the task's give-up time; then it drops the batch and logs a warning. One call of a numbered batch takes at most 3 s, so that a hanging connection leaves time for a repeat. A `400 INVALID_REQUEST` to a numbered batch means an older replica: it is sent again without a number, unless an earlier call may have stored it, and nothing is numbered until the next registration. A batch without a number is sent once. Flushing moved from the task's supervisor to one goroutine per task. | Before 27 a batch was dropped on any error, so a short outage of a replica left holes in the task log. In the supervisor a repeat would have delayed the give-up check and the end of a finished handler, and a handler that logged 50 lines waited for the call. |
+| 30 | Go worker, claim loop | A success answered with `readied` above 0 ends the idle wait of the claim loop, which claims at once and starts its backoff again. Signals are not counted: several before a claim cost that one claim, one that comes while a claim is in flight costs one more. The backoff after a failed claim is not cut short. | With 28 the worker that finished a parent takes the next chain step without sleeping. Claiming after every success would spend the request rate on empty claims. After a failed claim the next one reconciles, which always counts against the rate. Other idle workers are not woken, so a wide fan-out is still shared at their next poll, and new runs and due retries wait for a poll as before. |
 
 B1 before and after, tasks/s (medians of 5 repetitions, one credential with default limits, floor 0.5x):
 

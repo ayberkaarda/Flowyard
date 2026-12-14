@@ -66,6 +66,9 @@ reply is lost or that the API cannot take right now is repeated with its number 
 which the worker gives the task up; then the worker drops it and logs "dropped task log lines". Against an API without
 `log-seq` a batch is sent once.
 
+A worker with free slots and nothing to claim polls with a growing delay (`pollMillis` to `maxPollMillis`). When one of
+its own successes made tasks claimable it claims at once, so the steps of a chain follow each other without that delay.
+
 ## Credentials
 
 Workers authenticate with **worker credentials**, never with the operator token: `Authorization: Bearer
