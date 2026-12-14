@@ -18,8 +18,8 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.MethodSource;
 
 /**
- * ADR 0012 conformance scenarios of the fault group (lease 3 s, heartbeat 1 s, reaper 500 ms): C2, C3, C9, C10 and
- * C12. Attempt counts are asserted as the fault dictates; bounds are checked on database timestamps.
+ * ADR 0012 conformance scenarios of the fault group (lease 3 s, heartbeat 1 s, reaper 500 ms): C2, C3, C9, C10,
+ * C12 and C15. Attempt counts are asserted as the fault dictates; bounds are checked on database timestamps.
  */
 @TestInstance(TestInstance.Lifecycle.PER_CLASS)
 class FaultScenariosTest {
@@ -164,7 +164,8 @@ class FaultScenariosTest {
     @ParameterizedTest
     @MethodSource("fleets")
     void c12LostClaimReply(Fleet.Kind kind) throws Exception {
-        try (DropClaimProxy proxy = new DropClaimProxy(stack.workerPort, 2);
+        try (DropReplyProxy proxy = new DropReplyProxy(stack.workerPort)
+                .dropping("claims", 2, answer -> answer.contains("\"taskId\""));
                 Fleet fleet = Fleet.start(kind, stack, Duration.ofSeconds(1), i -> proxy.url())) {
             UUID run = stack.startRun(Stack.MAPPER.readTree("{\"name\":\"c12\",\"tasks\":["
                     + "{\"key\":\"a\",\"handler\":\"echo\",\"input\":1},{\"key\":\"b\",\"handler\":\"echo\",\"input\":2},"
@@ -175,9 +176,100 @@ class FaultScenariosTest {
             }
             if (kind == Fleet.Kind.GO) {
                 // With only Go workers every claim goes through the proxy (a Java worker may take every task first).
-                assertThat(proxy.dropped.get()).as("the proxy dropped a claim reply").isPositive();
+                assertThat(proxy.dropped("claims")).as("the proxy dropped a claim reply").isPositive();
             }
         }
+    }
+
+    /**
+     * C15: replies of log batches and successes of the Go workers are lost: each call is repeated, and every line and
+     * every success is there once. Eight sleeps of 3 s fill both workers, so a Go worker runs some in every fleet.
+     */
+    @ParameterizedTest
+    @MethodSource("fleets")
+    void c15LostRepliesOfLogsAndSuccesses(Fleet.Kind kind) throws Exception {
+        try (DropReplyProxy proxy = new DropReplyProxy(stack.workerPort).dropping("logs", 2, answer -> true)
+                .dropping("complete", 2, answer -> true);
+                Fleet fleet = Fleet.start(kind, stack, Duration.ofSeconds(1), i -> proxy.url())) {
+            StringBuilder tasks = new StringBuilder();
+            for (int i = 0; i < 8; i++) {
+                tasks.append(i == 0 ? "" : ",").append("{\"key\":\"s").append(i)
+                        .append("\",\"handler\":\"sleep\",\"input\":{\"millis\":3000}}");
+            }
+            UUID run = stack.startRun(Stack.MAPPER.readTree("{\"name\":\"c15\",\"tasks\":[" + tasks + "]}"));
+            assertThat(stack.awaitRun(run, Duration.ofSeconds(60))).as(fleet.logs()).isEqualTo("SUCCEEDED");
+            for (Map<String, Object> row : stack.tasks(run).values()) {
+                assertThat(row.get("attempt")).as("a lost reply spends no attempt").isEqualTo(1);
+                assertThat(lines(row, "sleeping 3000 ms")).as(fleet.logs()).isEqualTo(1);
+                assertThat(lines(row, "attempt 1 succeeded")).isEqualTo(1);
+            }
+            if (kind != Fleet.Kind.JAVA) {
+                assertThat(proxy.dropped("logs")).isEqualTo(2);
+                assertThat(replays(proxy, "logs")).as("every lost batch was repeated").isEqualTo(2);
+                assertThat(proxy.dropped("complete")).isEqualTo(2);
+                assertThat(replays(proxy, "complete")).as("every lost success was repeated").isEqualTo(2);
+            }
+        }
+    }
+
+    /** C15: the replies of both failed attempts are lost: one failure line per attempt, one dead letter. */
+    @ParameterizedTest
+    @MethodSource("fleets")
+    void c15LostRepliesOfFailures(Fleet.Kind kind) throws Exception {
+        try (DropReplyProxy proxy = new DropReplyProxy(stack.workerPort).dropping("fail", 2, answer -> true);
+                Fleet fleet = Fleet.start(kind, stack, Duration.ofSeconds(1), i -> proxy.url())) {
+            // Without a backoff the second attempt may start before the first failure is repeated.
+            UUID run = stack.startRun(Stack.MAPPER.readTree("{\"name\":\"c15fail\",\"tasks\":[{\"key\":\"s\","
+                    + "\"handler\":\"fail.randomly\",\"input\":{\"p\":1},\"maxAttempts\":2,"
+                    + "\"backoffMillis\":0}]}"));
+            assertThat(stack.awaitRun(run, Duration.ofSeconds(60))).as(fleet.logs()).isEqualTo("FAILED");
+            Map<String, Object> row = stack.tasks(run).get("s");
+            assertThat(row.get("state")).isEqualTo("DEAD");
+            assertThat(row.get("attempt")).isEqualTo(2);
+            if (kind == Fleet.Kind.GO) {
+                assertThat(proxy.dropped("fail")).isEqualTo(2);
+                assertThat(replays(proxy, "fail")).as("every lost failure was repeated").isEqualTo(2);
+            }
+            assertThat(lines(row, "attempt 1 of 2 failed%")).isEqualTo(1);
+            assertThat(lines(row, "attempt 2 of 2 failed%")).isEqualTo(1);
+            assertThat((Long) stack.scalar("SELECT count(*) FROM dead_letter WHERE task_instance_id = ?",
+                    row.get("id"))).isEqualTo(1);
+        }
+    }
+
+    /** C15 with the raw client: a batch is stored once, a later number is stored, a repeated failure is replayed. */
+    @Test
+    void c15RawWorkerRepeatsItsCalls() throws Exception {
+        UUID run = sleepRun("c15raw", 5_000, "\"maxAttempts\":1");
+        RawClient raw = new RawClient(stack.workerPort).register("raw-c15");
+        JsonNode task = raw.claimOf(run, Duration.ofSeconds(20));
+        assertThat(raw.logs(task, 3, "first").body().path("written").asInt()).isEqualTo(1);
+        JsonNode repeated = raw.logs(task, 3, "first").body();
+        assertThat(repeated.path("result").asText()).isEqualTo("written");
+        assertThat(repeated.path("replayed").asBoolean()).isTrue();
+        assertThat(raw.logs(task, 5, "second").body().path("written").asInt()).isEqualTo(1);
+        assertThat(raw.fail(task, "broken").body().path("result").asText()).isEqualTo("dead");
+        JsonNode failed = raw.fail(task, "broken").body();
+        assertThat(failed.path("result").asText()).isEqualTo("dead");
+        assertThat(failed.path("replayed").asBoolean()).isTrue();
+        Map<String, Object> row = stack.tasks(run).get("s");
+        assertThat(lines(row, "first")).isEqualTo(1);
+        assertThat(lines(row, "second")).isEqualTo(1);
+        assertThat(lines(row, "attempt 1 of 1 failed%")).isEqualTo(1);
+    }
+
+    /** The replays of a call; the run may end before the repeat of the call that ended it. */
+    private static int replays(DropReplyProxy proxy, String call) throws Exception {
+        for (int i = 0; i < 100 && proxy.replays(call) < 2; i++) {
+            Thread.sleep(50);
+        }
+        return proxy.replays(call);
+    }
+
+    /** How many log lines of a task are like {@code pattern}. */
+    private long lines(Map<String, Object> task, String pattern) throws Exception {
+        return stack.<Long>scalar("SELECT count(*) FROM task_log WHERE task_instance_id = ? AND message LIKE ?",
+                task.get("id"), pattern);
     }
 
     private static JsonNode json(Object text) throws Exception {
