@@ -835,15 +835,19 @@ public final class ExecutionSql {
 
     /**
      * Promotes every PENDING task of a run whose parents have all SUCCEEDED (tasks without parents start READY
-     * and are left alone). Reads the PENDING tasks of the run once and the parents of each by index: {@code OFFSET 0} keeps
-     * the checks subqueries per task instead of joins of the PENDING tasks with one another, and the range with an order
-     * binds them to the index on the child, as in {@link #LOCK_TASK_AND_DESCENDANTS}. {@code IS TRUE} hides the state from
-     * the index over the active tasks of all runs; the index on a run's open tasks remains. Parameter: {@code runId}.
+     * and are left alone). Reads the open tasks of the run once and the parents of each PENDING one by index:
+     * {@code OFFSET 0} keeps the checks subqueries per task instead of joins of the PENDING tasks with one another, and the
+     * range with an order binds them to the index on the child, as in {@link #LOCK_TASK_AND_DESCENDANTS}. {@code IS TRUE}
+     * hides the state from the index over the active tasks of all runs; the index on a run's open tasks remains. The
+     * array is there for the reason given at {@link #UPSTREAM_FAILED_RUN}. Parameter: {@code runId}.
      */
     public static final String PROMOTE_RUN = """
             UPDATE task_instance c
             SET state = 'READY', available_at = now(), updated_at = now()
-            WHERE c.run_id = :runId AND c.state <> 'SUCCEEDED' AND (c.state = 'PENDING') IS TRUE
+            WHERE c.id = ANY (ARRAY(
+                SELECT t.id FROM task_instance t
+                WHERE t.run_id = :runId AND t.state <> 'SUCCEEDED' AND (t.state = 'PENDING') IS TRUE))
+              AND (c.state = 'PENDING') IS TRUE
               AND EXISTS (SELECT 1 FROM task_edge e
                           WHERE e.run_id = c.run_id AND e.child_key >= c.task_key AND e.child_key <= c.task_key
                           ORDER BY e.child_key OFFSET 0)
@@ -857,12 +861,15 @@ public final class ExecutionSql {
      * Marks the not-started tasks of a run below a DEAD or UPSTREAM_FAILED task UPSTREAM_FAILED, through all levels of
      * the graph in one execution. The walk of {@link #LOCK_TASK_AND_DESCENDANTS}, started at every failed task and
      * continued only through tasks it marks: a task that has started or finished keeps its state and what hangs below
-     * it. The caller holds the run row and {@link #LOCK_OPEN_TASKS}. Parameter: {@code runId}.
+     * it. The failed tasks are collected in an array first: the planner takes an array for a few rows, while its
+     * estimate of the recursion over a table expression gets so high that PostgreSQL compiles the query (JIT, 130 ms
+     * for 7 ms of work). The caller holds the run row and {@link #LOCK_OPEN_TASKS}. Parameter: {@code runId}.
      */
     public static final String UPSTREAM_FAILED_RUN = """
             WITH RECURSIVE blocked(run_id, id, task_key) AS (
-                SELECT t.run_id, t.id, t.task_key FROM task_instance t
-                WHERE t.run_id = :runId AND t.state IN ('DEAD', 'UPSTREAM_FAILED')
+                SELECT CAST(:runId AS uuid), CAST(NULL AS uuid), k FROM unnest(ARRAY(
+                    SELECT t.task_key FROM task_instance t
+                    WHERE t.run_id = :runId AND t.state IN ('DEAD', 'UPSTREAM_FAILED'))) k
                 UNION
                 SELECT b.run_id, c.id, c.task_key FROM blocked b CROSS JOIN LATERAL (
                     SELECT x.child_key FROM task_edge x
