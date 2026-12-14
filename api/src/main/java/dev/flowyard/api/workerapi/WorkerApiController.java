@@ -118,7 +118,7 @@ class WorkerApiController {
             out.put("maxOutputBytes", properties.maxOutputBytes());
             out.put("maxLogLinesPerCall", properties.maxLogLinesPerCall());
             out.put("maxLogMessageChars", properties.maxLogMessageChars());
-            out.putArray("features");
+            out.putArray("features").add("log-seq");
             return ResponseEntity.status(HttpStatus.CREATED).body(out);
         }, r -> "created");
     }
@@ -217,12 +217,16 @@ class WorkerApiController {
     ResponseEntity<ObjectNode> logs(@PathVariable UUID taskId, HttpServletRequest request) throws IOException {
         return timed(request, "logs", () -> {
             Credential credential = credential(request);
-            Body body = body(request, properties.maxRequestBytes(), Set.of("leaseToken", "attempt", "lines"));
+            Body body = body(request, properties.maxRequestBytes(), Set.of("leaseToken", "attempt", "seq", "lines"));
             UUID token = body.uuid("leaseToken", true);
             int attempt = body.integer("attempt", true);
+            Integer seq = body.node.hasNonNull("seq") ? body.integer("seq", true) : null;
+            if (seq != null && (seq < 1 || seq > LeaseReceipts.MAX_SEQ)) {
+                throw invalid("seq must be between 1 and " + LeaseReceipts.MAX_SEQ);
+            }
             List<LogLine> lines = lines(body, "lines", true);
             Session session = sessions.identify(sessionId(request), credential.name());
-            ObjectNode out = service.logs(session, taskId, token, attempt, lines);
+            ObjectNode out = service.logs(session, taskId, token, attempt, seq, lines);
             if ("budget_exhausted".equals(out.path("result").asText())) {
                 metrics.rejected("log_budget");
             }
@@ -369,11 +373,12 @@ class WorkerApiController {
         }
     }
 
-    /** The answer to an outcome call; one that ended the attempt does not count against the request rate. */
+    /** The answer to an outcome call; one that ended the attempt, not a repeat, is free of the request rate. */
     private ObjectNode outcome(HttpServletRequest request, TaskResult result) {
-        boolean ended = WorkerApiService.SUCCEEDED.equals(result.result()) && !Boolean.TRUE.equals(result.replayed())
-                || WorkerApiService.RETRY_SCHEDULED.equals(result.result())
-                || WorkerApiService.DEAD.equals(result.result());
+        boolean ended = !Boolean.TRUE.equals(result.replayed())
+                && (WorkerApiService.SUCCEEDED.equals(result.result())
+                        || WorkerApiService.RETRY_SCHEDULED.equals(result.result())
+                        || WorkerApiService.DEAD.equals(result.result()));
         if (ended) {
             WorkerAuthFilter.productive(request);
         }
@@ -395,6 +400,9 @@ class WorkerApiController {
         }
         if (result.recordMillis() != null) {
             out.put("recordMillis", result.recordMillis());
+        }
+        if (result.readied() != null) {
+            out.put("readied", result.readied());
         }
         return out;
     }

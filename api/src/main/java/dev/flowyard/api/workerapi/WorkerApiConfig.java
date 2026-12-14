@@ -29,7 +29,8 @@ import org.springframework.core.Ordered;
 
 /**
  * The worker API (ADR 0012): its connector, filters, pool, credentials, sessions and service. Nothing here exists
- * unless {@code flowyard.worker-api.enabled=true}; the operator routes for credentials always do.
+ * unless {@code flowyard.worker-api.enabled=true}; the operator routes for credentials and the leader's cleanup of
+ * lease receipts always do.
  */
 @Configuration
 @EnableConfigurationProperties(WorkerApiProperties.class)
@@ -47,6 +48,13 @@ class WorkerApiConfig {
 
     /** The strict reader and exact writer of the worker API, kept out of the application's ObjectMapper bean. */
     record WorkerApiJson(ObjectMapper mapper) {
+    }
+
+    /** On every replica: the leader cleans up after the replicas that serve the worker API. */
+    @Bean
+    LeaseReceiptCleaner leaseReceiptCleaner(org.springframework.jdbc.core.simple.JdbcClient operatorJdbc,
+            WorkerApiProperties properties) {
+        return new LeaseReceiptCleaner(operatorJdbc, properties.leaseDuration());
     }
 
     @Configuration

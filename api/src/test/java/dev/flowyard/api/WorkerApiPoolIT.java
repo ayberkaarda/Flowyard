@@ -37,16 +37,6 @@ class WorkerApiPoolIT extends WorkerApiITBase {
         }
     }
 
-    private CompletableFuture<Connection> takeConnection() {
-        return CompletableFuture.supplyAsync(() -> {
-            try {
-                return database.pool().getConnection();
-            } catch (java.sql.SQLException e) {
-                throw new IllegalStateException(e);
-            }
-        });
-    }
-
     private double timeouts() {
         return meters.get("hikaricp.connections.timeout").tag("pool", "worker-api").counter().count();
     }
@@ -60,8 +50,7 @@ class WorkerApiPoolIT extends WorkerApiITBase {
         String id = task.path("taskId").asText();
         double timeouts = timeouts();
         CompletableFuture<Response> complete;
-        CompletableFuture<Connection> first;
-        CompletableFuture<Connection> second;
+        Connection held;
         try (Connection holder = DriverManager.getConnection(POSTGRES.getJdbcUrl(), POSTGRES.getUsername(),
                 POSTGRES.getPassword())) {
             holder.setAutoCommit(false);
@@ -75,19 +64,21 @@ class WorkerApiPoolIT extends WorkerApiITBase {
                     "{\"leaseToken\":\"" + task.path("leaseToken").asText() + "\",\"attempt\":1,\"output\":1,\"logs\":["
                             + String.join(",", Collections.nCopies(20, "{\"level\":\"INFO\",\"message\":\"x\"}"))
                             + "]}"));
+            // The leader's loops may wait for the same row, so only the statement that writes the lines counts.
             await("the lines wait for the row", () -> jdbc.queryForObject("SELECT count(*) FROM pg_stat_activity "
-                    + "WHERE wait_event_type = 'Lock' AND datname = current_database()", Integer.class) > 0);
-            first = takeConnection();
-            first.get(5, TimeUnit.SECONDS);
-            // Waits for the connection of the lines and gets it before the call can ask for another one.
-            second = takeConnection();
-            await("the next in line", () -> database.pool().getHikariPoolMXBean().getThreadsAwaitingConnection() == 1);
+                    + "WHERE wait_event_type = 'Lock' AND datname = current_database() "
+                    + "AND query LIKE '%INSERT INTO task_log%'", Integer.class) > 0);
+            // No connection may be free once the lines are written: one is held here, the one of the lines is closed when it
+            // comes back, and the pool may not open another. (Queueing for it is no use: the call can be faster.)
+            held = database.pool().getConnection();
+            database.pool().setMinimumIdle(0);
+            database.pool().setMaximumPoolSize(1);
+            database.pool().getHikariPoolMXBean().softEvictConnections();
             holder.commit();
         }
-        Connection taken = second.get(5, TimeUnit.SECONDS);
         await("the transaction of the success gives up", () -> timeouts() > timeouts);
-        taken.close();
-        first.get().close();
+        database.pool().setMaximumPoolSize(2);
+        held.close();
 
         assertThat(complete.get(10, TimeUnit.SECONDS).result()).isEqualTo("released");
         assertThat(jdbc.queryForList("SELECT state || ' attempt ' || attempt || ' releases ' || release_count "

@@ -223,10 +223,11 @@ public class TaskStore {
                     created += materialise(task, plan);
                 }
                 hasChildren[0] = locked > 1 || created > 0;
-                jdbc.sql(ExecutionSql.PROMOTE_CHILDREN)
+                int promoted = jdbc.sql(ExecutionSql.PROMOTE_CHILDREN)
                         .param("runId", task.runId())
                         .param("taskKey", task.taskKey())
                         .update();
+                completing(task, promoted + created);
                 return true;
             })));
         } catch (DataAccessResourceFailureException | CannotCreateTransactionException e) {
@@ -353,8 +354,30 @@ public class TaskStore {
      * written.
      */
     public Outcome fail(ClaimedTask task, FailureKind kind, String error) {
-        return withRetry(() -> tx.execute(status -> failures.record(
-                new FailedAttempt(task.runId(), task.id(), task.leaseToken()), kind, error, false)));
+        return withRetry(() -> tx.execute(status -> {
+            Outcome outcome = failures.record(
+                    new FailedAttempt(task.runId(), task.id(), task.leaseToken()), kind, error, false);
+            if (outcome.result() != AttemptFailures.Result.LEASE_LOST) {
+                failing(task, outcome);
+            }
+            return outcome;
+        }));
+    }
+
+    /**
+     * Called inside the completion transaction of {@link #succeed}, after its last statement: what a subclass writes
+     * here commits with the success or not at all, and an exception rolls both back. {@code readied} is the number of
+     * tasks the completion made READY, the children of a fan-out included. A transaction that is retried calls this
+     * again. Does nothing here.
+     */
+    protected void completing(ClaimedTask task, int readied) {
+    }
+
+    /**
+     * Called inside the transaction of {@link #fail} once the failed attempt is recorded (not when the lease was
+     * lost), under the same rules as {@link #completing}. Does nothing here.
+     */
+    protected void failing(ClaimedTask task, Outcome outcome) {
     }
 
     /**

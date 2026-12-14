@@ -137,17 +137,30 @@ final class WorkerClient {
     }
 
     Response complete(JsonNode task, String outputJson) {
+        return complete(task, outputJson, List.of());
+    }
+
+    /** Completes with log lines ({@code INFO}); no {@code logs} member when there are none. */
+    Response complete(JsonNode task, String outputJson, List<String> messages) {
         String body = "{\"leaseToken\":\"" + task.path("leaseToken").asText() + "\",\"attempt\":"
-                + task.path("attempt").asInt() + (outputJson == null ? "" : ",\"output\":" + outputJson) + "}";
+                + task.path("attempt").asInt() + (outputJson == null ? "" : ",\"output\":" + outputJson)
+                + (messages.isEmpty() ? "" : ",\"logs\":" + lines(messages)) + "}";
         return post("/worker/v1/tasks/" + task.path("taskId").asText() + "/complete", body);
     }
 
     Response fail(JsonNode task, String kind, String error) {
+        return fail(task, kind, error, List.of());
+    }
+
+    Response fail(JsonNode task, String kind, String error, List<String> messages) {
         ObjectNode body = MAPPER.createObjectNode();
         body.put("leaseToken", task.path("leaseToken").asText());
         body.put("attempt", task.path("attempt").asInt());
         body.put("kind", kind);
         body.put("error", error);
+        if (!messages.isEmpty()) {
+            body.set("logs", lines(messages));
+        }
         return post("/worker/v1/tasks/" + task.path("taskId").asText() + "/fail", body);
     }
 
@@ -159,12 +172,25 @@ final class WorkerClient {
         return post("/worker/v1/tasks/" + task.path("taskId").asText() + "/release", body);
     }
 
+    private static ArrayNode lines(List<String> messages) {
+        ArrayNode lines = MAPPER.createArrayNode();
+        messages.forEach(m -> lines.addObject().put("level", "INFO").put("message", m));
+        return lines;
+    }
+
     Response logs(JsonNode task, List<String> messages) {
+        return logs(task, null, messages);
+    }
+
+    /** A log batch with a number (feature {@code log-seq}), or without one. */
+    Response logs(JsonNode task, Integer seq, List<String> messages) {
         ObjectNode body = MAPPER.createObjectNode();
         body.put("leaseToken", task.path("leaseToken").asText());
         body.put("attempt", task.path("attempt").asInt());
-        ArrayNode lines = body.putArray("lines");
-        messages.forEach(m -> lines.addObject().put("level", "INFO").put("message", m));
+        if (seq != null) {
+            body.put("seq", seq);
+        }
+        body.set("lines", lines(messages));
         return post("/worker/v1/tasks/" + task.path("taskId").asText() + "/logs", body);
     }
 

@@ -126,6 +126,7 @@ class WorkerApiIT extends WorkerApiITBase {
         assertThat(response.body().path("leaseMillis").asLong()).isEqualTo(6000);
         assertThat(response.body().path("heartbeatMillis").asLong()).isEqualTo(2000);
         assertThat(response.body().path("pollMillis").asLong()).isEqualTo(200);
+        assertThat(response.body().path("features").toString()).isEqualTo("[\"log-seq\"]");
     }
 
     @Test
@@ -705,7 +706,9 @@ class WorkerApiIT extends WorkerApiITBase {
         Response retry = client.fail(first, "handler_error", "boom\u0007");
         assertThat(retry.result()).isEqualTo("retry_scheduled");
         assertThat(retry.body().path("attempt").asInt()).isEqualTo(1);
-        assertThat(client.fail(first, "handler_error", "again").result()).isEqualTo("lease_lost");
+        Response again = client.fail(first, "handler_error", "again");
+        assertThat(again.result()).isEqualTo("retry_scheduled");
+        assertThat(again.body().path("replayed").asBoolean()).isTrue();
         JsonNode second = claimTaskOf(client, run);
         assertThat(client.fail(second, "timeout", "too slow").result()).isEqualTo("dead");
         assertThat(jdbc.queryForObject("SELECT count(*) FROM dead_letter WHERE task_instance_id = ?::uuid",
@@ -809,12 +812,14 @@ class WorkerApiIT extends WorkerApiITBase {
             for (int i = 0; i < 12; i++) {
                 JsonNode task = claimTaskOf(client, startOneTask("echo", "1", null));
                 assertThat(client.logs(task, List.of("line")).result()).isEqualTo("written");
-                assertThat(client.complete(task, "1").result()).isEqualTo("succeeded");
+                assertThat(client.logs(task, 1, List.of("numbered")).result()).isEqualTo("written");
+                // The carried line and the success line are part of the outcome's transaction: they wait with it.
+                assertThat(client.complete(task, "1", List.of("carried")).result()).isEqualTo("succeeded");
             }
             assertThat(jdbc.queryForList("SELECT DISTINCT regexp_replace(what, ' on worker .*', '') || ' ' || setting "
                     + "FROM commit_probe", String.class)).containsExactlyInAnyOrder("task_instance RUNNING on",
-                    "task_log attempt 1 started off", "task_log line off", "task_instance SUCCEEDED on",
-                    "task_log attempt 1 succeeded off");
+                    "task_log attempt 1 started off", "task_log line off", "task_log numbered off",
+                    "task_instance SUCCEEDED on", "task_log carried on", "task_log attempt 1 succeeded on");
         } finally {
             jdbc.execute("DROP TRIGGER commit_probe ON task_log");
             jdbc.execute("DROP TRIGGER commit_probe ON task_instance");
