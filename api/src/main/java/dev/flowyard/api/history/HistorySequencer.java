@@ -13,6 +13,7 @@ import java.util.List;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.Callable;
+import java.util.concurrent.Executor;
 import java.util.function.BooleanSupplier;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -48,7 +49,7 @@ public class HistorySequencer implements LeaderTask {
     /**
      * Pauses while a pass waits for its own mark to ripen, 75 ms in all. Under load a mark is never ripe when it is
      * taken, because some writer is always in flight; most finish within milliseconds. Without the wait every entry
-     * would stay for one more whole cycle. It must stay short: the leader's loops share one thread.
+     * would stay for one more whole cycle. The short wait leaves time to process runs on the sequencer's thread.
      */
     static final long[] RIPEN_PAUSES_MILLIS = {5, 10, 20, 40};
 
@@ -130,9 +131,9 @@ public class HistorySequencer implements LeaderTask {
 
     /** Removes the gauges and, off the elector thread, closes the connection (dropping its marks). */
     @Override
-    public void termEnded(Term term) {
+    public void termEnded(Term term, Executor worker) {
         metrics.removeLeaderGauges();
-        Thread.ofVirtual().name("history-sequencer-close").start(this::close);
+        worker.execute(this::close);
     }
 
     /**
@@ -183,7 +184,7 @@ public class HistorySequencer implements LeaderTask {
 
     /**
      * Waits briefly until the mark this pass took is ripe. Only when it is the one mark left: an older unripe mark
-     * means that a transaction has been open for a whole cycle, and waiting would only hold up the other loops. The
+     * means that a transaction has been open for a whole cycle, and waiting would delay work on ripe marks. The
      * wait decides when a mark is looked at again, never whether it counts as ripe, and no transaction is open meanwhile.
      * False when the term ended or the thread was interrupted: the pass ends without touching the database again.
      */

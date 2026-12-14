@@ -290,7 +290,7 @@ class SchedulingApiIT extends PostgresIT {
             // A replica whose term ended exports nothing, even if a pass was still under way.
             db.jdbc().update("UPDATE task_instance SET state = 'RUNNING', lease_until = now() + interval '1 hour' "
                     + "WHERE run_id = ?", runId);
-            own.termEnded(null);
+            own.termEnded(null, Runnable::run);
             own.pass(() -> true);
             assertThat(registry.find("flowyard.tenant.tasks").gauges()).isEmpty();
         }

@@ -14,8 +14,9 @@ import java.util.EnumMap;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.function.BooleanSupplier;
+import java.util.concurrent.Executor;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.BooleanSupplier;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
@@ -134,7 +135,7 @@ public class StateGauges implements LeaderTask {
 
     /** Removes the series: a standby exports none. */
     @Override
-    public synchronized void termEnded(Term term) {
+    public synchronized void termEnded(Term term, Executor worker) {
         registered.forEach(registry::remove);
         registered.clear();
     }
@@ -154,8 +155,12 @@ public class StateGauges implements LeaderTask {
         long now = System.nanoTime();
         if ((terminalDue || now - nextTerminalRefresh >= 0) && proceed.getAsBoolean()) {
             refreshTerminal();
-            terminalDue = false;
-            nextTerminalRefresh = now + terminalRefreshNanos;
+            synchronized (this) {
+                if (proceed.getAsBoolean()) {
+                    terminalDue = false;
+                    nextTerminalRefresh = now + terminalRefreshNanos;
+                }
+            }
         }
     }
 

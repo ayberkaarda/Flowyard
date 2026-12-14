@@ -155,7 +155,7 @@ its event is covered by the snapshot condition, not by `created_at`. At 2,000 ev
 80,000 rows. If no API runs, workers keep inserting and nothing deletes: the first pass after start removes the
 backlog batch by batch, and `flowyard_events_outbox_oldest_seconds` (gauge) makes it visible. One pass deletes
 at most `outbox-cleanup-batch` x `outbox-cleanup-max-batches` rows (100,000 by default) and runs on the
-cleaner's own thread, not on the scheduler of the lease reaper and the sweep, so a backlog never delays reaping;
+cleaner's own thread, not on that of the lease reaper or the sweep, so a backlog never delays reaping;
 the following passes finish it.
 
 ### Several API instances
