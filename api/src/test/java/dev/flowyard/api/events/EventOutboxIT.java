@@ -6,11 +6,17 @@ import static org.assertj.core.api.Assertions.assertThatIllegalArgumentException
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Method;
+import java.lang.reflect.Proxy;
 import java.sql.Connection;
+import java.sql.Driver;
 import java.sql.DriverManager;
+import java.sql.DriverPropertyInfo;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.sql.SQLFeatureNotSupportedException;
 import java.sql.Statement;
 import java.time.Duration;
 import java.util.ArrayList;
@@ -18,18 +24,22 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Properties;
 import java.util.Set;
+import java.util.concurrent.Callable;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.FutureTask;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Predicate;
+import java.util.logging.Logger;
 import org.flywaydb.core.Flyway;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
@@ -396,9 +406,13 @@ class EventOutboxIT {
         final SimpleMeterRegistry registry = new SimpleMeterRegistry();
 
         TestReader(EventsProperties properties) throws InterruptedException {
+            this(properties, DATABASE);
+        }
+
+        TestReader(EventsProperties properties, JdbcConnectionDetails database) throws InterruptedException {
             hub = new EventHub(properties);
             hub.start();
-            reader = new OutboxEventReader(DATABASE, hub, MAPPER, properties, registry);
+            reader = new OutboxEventReader(database, hub, MAPPER, properties, registry);
             reader.start();
             awaitListening();
         }
@@ -498,6 +512,33 @@ class EventOutboxIT {
         }
     }
 
+    /**
+     * ADR 0005 test 6, at startup: a stream opened before the reader's first connection misses what completed until
+     * then, as after a reconnect, so it gets stream.resync too. Deterministic: the reader starts after the event.
+     */
+    @Test
+    void streamOpenBeforeTheFirstConnectionIsToldToResync() throws Exception {
+        EventsProperties properties = properties(Duration.ofSeconds(10));
+        EventHub hub = new EventHub(properties);
+        hub.start();
+        SimpleMeterRegistry registry = new SimpleMeterRegistry();
+        OutboxEventReader reader = new OutboxEventReader(DATABASE, hub, MAPPER, properties, registry);
+        try (Connection c = connect()) {
+            Received received = new Received(hub.subscribe(null));
+            event(c, "missed");
+            reader.start();
+            received.await(Duration.ofSeconds(10), e -> e.name().equals("stream.resync"));
+            event(c, "after");
+            received.await(Duration.ofSeconds(5), named("after"));
+            assertThat(received.names()).containsExactly("after");
+            assertThat(received.resyncs()).isEqualTo(1);
+            assertThat(registry.counter("flowyard.events.resync").count()).isEqualTo(1.0);
+        } finally {
+            reader.stop();
+            hub.stop();
+        }
+    }
+
     /** ADR 0005 test 7: a reader that cannot poll for longer than half the cleanup interval says so. */
     @Test
     void stalledReaderTellsStreamsToResync() throws Exception {
@@ -560,6 +601,141 @@ class EventOutboxIT {
             received.await(Duration.ofSeconds(2), named("after"));
             received.drainFor(Duration.ofMillis(200));
             assertThat(received.names()).containsExactly("before-1", "before-2", "after");
+        }
+    }
+
+    /**
+     * ADR 0005 test 9, the edge of idle mode: a stream opens and its client loads its state after the reader saw no
+     * subscriber, but before the reader's idle snapshot is taken. What completes in between is in neither the loaded
+     * state nor, if the reader adopts that snapshot, any later poll. Deterministic: the driver below runs the whole
+     * interleaving right before it hands the idle snapshot query to PostgreSQL.
+     */
+    @Test
+    void streamOpenedDuringAnIdleSnapshotMissesNothing() throws Exception {
+        AtomicReference<Received> opened = new AtomicReference<>();
+        AtomicReference<Long> loaded = new AtomicReference<>();
+        try (SnapshotGate gate = new SnapshotGate();
+                TestReader r = new TestReader(properties(Duration.ofSeconds(10)), gate); Connection c = connect()) {
+            gate.beforeNextSnapshot(() -> {
+                assertThat(r.hub.subscriberCount()).isZero();
+                opened.set(new Received(r.hub.subscribe(null)));
+                loaded.set(outboxCount("after-load"));
+                event(c, "after-load");
+                return null;
+            });
+            Received received = opened.get();
+            assertThat(loaded.get()).as("the client loaded its state before the change").isZero();
+            event(c, "later");
+            received.await(Duration.ofSeconds(2), named("later"));
+            assertThat(received.names()).containsSubsequence("after-load", "later");
+            assertThat(received.names()).doesNotHaveDuplicates();
+            assertThat(received.resyncs()).isZero();
+        }
+    }
+
+    /** Opens the reader's connection and can run a step right before its next snapshot-only query. */
+    static final class SnapshotGate implements JdbcConnectionDetails, Driver, AutoCloseable {
+        private static final String PREFIX = "gated:";
+        private final AtomicReference<FutureTask<Void>> step = new AtomicReference<>();
+
+        SnapshotGate() throws SQLException {
+            DriverManager.registerDriver(this);
+        }
+
+        /** Returns once the step has run, on the reader's thread. */
+        void beforeNextSnapshot(Callable<Void> action) throws Exception {
+            FutureTask<Void> task = new FutureTask<>(action);
+            step.set(task);
+            task.get(10, TimeUnit.SECONDS);
+        }
+
+        @Override
+        public String getUsername() {
+            return POSTGRES.getUsername();
+        }
+
+        @Override
+        public String getPassword() {
+            return POSTGRES.getPassword();
+        }
+
+        @Override
+        public String getJdbcUrl() {
+            return PREFIX + POSTGRES.getJdbcUrl();
+        }
+
+        @Override
+        public Connection connect(String url, Properties info) throws SQLException {
+            if (!acceptsURL(url)) {
+                return null;
+            }
+            Connection target = DriverManager.getConnection(url.substring(PREFIX.length()), info);
+            return intercept(Connection.class, (method, args) -> {
+                Object result = method.invoke(target, args);
+                return method.getName().equals("createStatement") ? gated((Statement) result) : result;
+            });
+        }
+
+        private Statement gated(Statement target) {
+            return intercept(Statement.class, (method, args) -> {
+                if (method.getName().equals("executeQuery") && OutboxCursor.SNAPSHOT.equals(args[0])) {
+                    FutureTask<Void> task = step.getAndSet(null);
+                    if (task != null) {
+                        task.run();
+                    }
+                }
+                return method.invoke(target, args);
+            });
+        }
+
+        private interface Call {
+            Object invoke(Method method, Object[] args) throws ReflectiveOperationException;
+        }
+
+        private static <T> T intercept(Class<T> type, Call call) {
+            return type.cast(Proxy.newProxyInstance(SnapshotGate.class.getClassLoader(), new Class<?>[] {type},
+                    (proxy, method, args) -> {
+                        try {
+                            return call.invoke(method, args);
+                        } catch (InvocationTargetException e) {
+                            throw e.getCause();
+                        }
+                    }));
+        }
+
+        @Override
+        public boolean acceptsURL(String url) {
+            return url.startsWith(PREFIX);
+        }
+
+        @Override
+        public DriverPropertyInfo[] getPropertyInfo(String url, Properties info) {
+            return new DriverPropertyInfo[0];
+        }
+
+        @Override
+        public int getMajorVersion() {
+            return 1;
+        }
+
+        @Override
+        public int getMinorVersion() {
+            return 0;
+        }
+
+        @Override
+        public boolean jdbcCompliant() {
+            return false;
+        }
+
+        @Override
+        public Logger getParentLogger() throws SQLFeatureNotSupportedException {
+            throw new SQLFeatureNotSupportedException();
+        }
+
+        @Override
+        public void close() throws SQLException {
+            DriverManager.deregisterDriver(this);
         }
     }
 

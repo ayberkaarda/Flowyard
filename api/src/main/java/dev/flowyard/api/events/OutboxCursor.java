@@ -7,6 +7,7 @@ import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.function.BooleanSupplier;
 
 /**
  * The read position in {@code event_outbox}: the snapshot ({@code pg_current_snapshot()}) of the previous poll, not
@@ -81,9 +82,19 @@ public final class OutboxCursor {
         return rows;
     }
 
-    /** Moves to the current snapshot without reading: rows completed in between are skipped. */
-    public void skip() throws SQLException {
-        previous = Snapshot.parse(currentSnapshot(connection));
+    /**
+     * Moves to the current snapshot without reading, so rows completed in between are skipped, but only if
+     * {@code unobserved} still holds after the snapshot was taken. A stream may open while the query runs; its client
+     * may load the state before a change that this snapshot already contains, and would never hear of that change.
+     * Returns false, with the position unchanged, when {@code unobserved} no longer holds.
+     */
+    public boolean skip(BooleanSupplier unobserved) throws SQLException {
+        Snapshot next = Snapshot.parse(currentSnapshot(connection));
+        if (!unobserved.getAsBoolean()) {
+            return false;
+        }
+        previous = next;
+        return true;
     }
 
     /** The snapshot of the last poll or skip, in PostgreSQL's text form {@code xmin:xmax:xip,...}. */

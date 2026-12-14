@@ -73,7 +73,7 @@ meters. All histograms publish buckets (`_bucket`, `_count`, `_sum`), so quantil
 | `flowyard_events_published_total` | counter | Events handed to the event stream fan-out. |
 | `flowyard_events_poll_seconds` | histogram | Duration of one event outbox poll; recorded only while streams are open (every 20 ms then). |
 | `flowyard_events_batch_size` | histogram | Outbox rows delivered by one poll. |
-| `flowyard_events_resync_total` | counter | `stream.resync` events sent: the event reader reconnected (connection lost, database restarted) or did not poll for half the cleanup interval. |
+| `flowyard_events_resync_total` | counter | `stream.resync` events sent: the event reader reconnected (connection lost, database restarted), connected for the first time when streams were already open, or did not poll for half the cleanup interval. |
 | `flowyard_events_outbox_oldest_seconds` | gauge | Age of the oldest `event_outbox` row, refreshed by every cleaner pass (10 s) on every replica. Stays near the 30 s retention; growth means the leader's cleaner is not keeping up or did not run. |
 | `flowyard_leader{instance_id}` | gauge | 1 while this replica's leadership term is current, else 0. `sum(flowyard_leader)` is 1 in a healthy cluster. |
 | `flowyard_leader_epoch` | gauge | Epoch of the current term, 0 on a standby; `max` is the cluster's epoch. |
