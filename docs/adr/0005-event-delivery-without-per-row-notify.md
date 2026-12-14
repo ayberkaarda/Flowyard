@@ -72,7 +72,8 @@ characters, log message at 2,000 or less, `truncated`) is documented and tested.
 memory only: the previous snapshot `P` as `xmin`, `xmax` and its in-progress list `xip`.
 
 - **Connect**: `SELECT pg_current_snapshot()::text` becomes `P`. Nothing older is delivered. After a
-  reconnect publish `stream.resync` first, as today.
+  reconnect publish `stream.resync` first, as today. *Amended:* also after the first connection if streams are
+  already open (it was slow or failed at startup); they miss the events before `P` just the same.
 - **Poll**, one statement, autocommit, READ COMMITTED:
 
   ```sql
@@ -132,7 +133,7 @@ rolled-back subtransaction are simply invisible.
   read. A grace window (`created_at < now() - w`) either loses transactions longer than `w` or adds `w` to every
   event. An `xmin` watermark (`xid < xmin`) stalls the whole stream behind any open writing transaction and can
   publish `b` before `a` when an unrelated in-flight xid lies between them.
-- **Loss cases, all announced.** Reader connection lost, database crash or failover (unlogged table emptied,
+- **Loss cases, all announced.** Streams open before the reader's first connection, reader connection lost, database crash or failover (unlogged table emptied,
   connection broken), reader stalled beyond the threshold: each ends in `stream.resync`.
 
 ### Retention
@@ -232,7 +233,8 @@ real PostgreSQL 16, driving the reader's poll by hand where steps are named:
 5. Stress: many threads, each committing or rolling back transactions with several numbered events after a
    random delay, while the reader polls: delivered multiset equals committed multiset, no duplicates, per-thread
    and per-row order kept. Repeated.
-6. Reconnect (`pg_terminate_backend` on the reader): `stream.resync`, then events flow again.
+6. Reconnect (`pg_terminate_backend` on the reader): `stream.resync`, then events flow again. A stream opened
+   before the reader's first connection gets `stream.resync` too.
 7. Stall longer than the threshold: `stream.resync` is published.
 8. Retention: old completed rows are deleted; a row older than the retention whose transaction was not
    completed in the cleaner's previous snapshot survives that pass and is still delivered; two cleaners running

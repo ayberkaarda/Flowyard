@@ -618,7 +618,7 @@ connection open and a dead client is noticed.
 | `run.state_changed` | `{runId, state, previousState, ts}`; also on run creation, with `previousState: null` |
 | `run.finished` | `{runId, state, ts}`: sent right after a `run.state_changed` to `SUCCEEDED`, `FAILED` or `CANCELLED` |
 | `run.graph_extended` | `{runId, fanOut, source, joins, count, handler, maxAttempts, tasks: [{id, key, index, idempotencyKey}], ts}`: a fan-out was materialised, see below |
-| `stream.resync` | `{ts}`: the server's event reader reconnected or fell behind and events may have been lost; reload |
+| `stream.resync` | `{ts}`: the server's event reader connected late, reconnected or fell behind and events may have been lost; reload |
 | `chaos.injected` | `{id, kind, target, seconds, ts}`: a chaos action was accepted ([chaos.md](chaos.md)); no `runId`, so every stream receives it |
 | `leader.changed` | `{epoch, instanceId, ts}`: a control-plane term began on replica `instanceId` ([Cluster](#cluster)); no `runId`, so every stream receives it |
 | `trigger.fired` | `{triggerId, triggerName, kind, firingId, source, scheduledFor, outcome, reason, runId, missedCount, missedCountCapped, leaderEpoch, nextFireAt, ts}`: a firing row was written (every field of the Firing object, `ts` = `firedAt`); sent after its run's `run.state_changed` |
@@ -688,7 +688,8 @@ it polls every 20 ms; without streams it only moves its read position every 500 
 position is the snapshot of the previous poll, not a row id: a poll returns the rows whose transaction has completed
 since then, in id order, so a transaction that wrote early and committed late is delivered when it commits instead
 of being skipped, and each event is delivered exactly once. When the connection breaks it is re-opened with a
-doubling backoff (200 ms up to 5 s), and every stream gets `stream.resync`; the same happens when two polls were
+doubling backoff (200 ms up to 5 s), and every stream gets `stream.resync`; the same happens to streams
+already open at the reader's first connection, when two polls were
 more than half the cleanup interval apart, or after a database restart (the outbox is `UNLOGGED`, events are not
 kept across a crash). Several API replicas each read every event and number them on their own. A stream that was
 connected to a replica that died receives `leader.changed` only if it reconnected before the new term's event was

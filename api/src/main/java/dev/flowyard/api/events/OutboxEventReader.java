@@ -39,7 +39,8 @@ import org.springframework.stereotype.Component;
  *   <li>A broken connection is re-opened with a doubling backoff and the cursor starts again at the current
  *       snapshot. Rows completed while no connection was open are lost, so after a reconnect every stream gets
  *       {@code stream.resync}. A database crash empties the unlogged outbox and breaks the connection: the same
- *       path.</li>
+ *       path. So do the streams already open
+ *       at the first connection, when it comes late.</li>
  *   <li>If two successful polls start further apart than half of {@code outbox-cleanup-interval}, the cleaner may
  *       have deleted rows this reader never saw: {@code stream.resync} after that batch.</li>
  * </ul>
@@ -83,7 +84,7 @@ public class OutboxEventReader implements SmartLifecycle {
                 .maximumExpectedValue(10_000.0)
                 .register(registry);
         this.resyncs = Counter.builder("flowyard.events.resync")
-                .description("stream.resync events published (reader reconnected or stalled)")
+                .description("stream.resync events published (reader connected while streams were open, reconnected or stalled)")
                 .register(registry);
     }
 
@@ -131,11 +132,11 @@ public class OutboxEventReader implements SmartLifecycle {
                 OutboxCursor cursor = OutboxCursor.open(c);
                 listening = true;
                 backoff = properties.reconnectMinBackoff().toMillis();
-                if (connectedBefore) {
-                    log.info("Event reader reconnected; streams are told to resync");
+                log.info("Event reader {} the outbox", connectedBefore ? "reconnected to" : "is reading");
+                // Counted after the cursor was positioned: a stream that opens later misses nothing.
+                if (connectedBefore || hub.subscriberCount() > 0) {
+                    log.info("Streams may have missed events while the reader was not connected; told to resync");
                     resync();
-                } else {
-                    log.info("Event reader is reading the outbox");
                 }
                 connectedBefore = true;
                 read(cursor);

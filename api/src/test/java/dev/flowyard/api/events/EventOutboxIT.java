@@ -512,6 +512,33 @@ class EventOutboxIT {
         }
     }
 
+    /**
+     * ADR 0005 test 6, at startup: a stream opened before the reader's first connection misses what completed until
+     * then, as after a reconnect, so it gets stream.resync too. Deterministic: the reader starts after the event.
+     */
+    @Test
+    void streamOpenBeforeTheFirstConnectionIsToldToResync() throws Exception {
+        EventsProperties properties = properties(Duration.ofSeconds(10));
+        EventHub hub = new EventHub(properties);
+        hub.start();
+        SimpleMeterRegistry registry = new SimpleMeterRegistry();
+        OutboxEventReader reader = new OutboxEventReader(DATABASE, hub, MAPPER, properties, registry);
+        try (Connection c = connect()) {
+            Received received = new Received(hub.subscribe(null));
+            event(c, "missed");
+            reader.start();
+            received.await(Duration.ofSeconds(10), e -> e.name().equals("stream.resync"));
+            event(c, "after");
+            received.await(Duration.ofSeconds(5), named("after"));
+            assertThat(received.names()).containsExactly("after");
+            assertThat(received.resyncs()).isEqualTo(1);
+            assertThat(registry.counter("flowyard.events.resync").count()).isEqualTo(1.0);
+        } finally {
+            reader.stop();
+            hub.stop();
+        }
+    }
+
     /** ADR 0005 test 7: a reader that cannot poll for longer than half the cleanup interval says so. */
     @Test
     void stalledReaderTellsStreamsToResync() throws Exception {
