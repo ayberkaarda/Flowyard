@@ -174,10 +174,11 @@ public class OutboxEventReader implements SmartLifecycle {
                     for (OutboxCursor.Row row : rows) {
                         dispatch(row.payload());
                     }
-                } else {
-                    // Idle: only the snapshot moves; rows completed in between are skipped unread.
-                    cursor.skip();
+                } else if (!cursor.skip(() -> hub.subscriberCount() == 0)) {
+                    // A stream opened during the query: poll from the old position at once.
+                    continue;
                 }
+                // Idle otherwise: only the snapshot moved; rows completed in between are skipped unread.
                 if (start - lastStart > stallNanos) {
                     log.warn("Event reader did not poll for {} ms; streams are told to resync",
                             (start - lastStart) / 1_000_000);
