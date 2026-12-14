@@ -64,6 +64,7 @@ final class WorkerProcess implements AutoCloseable {
                 "PORT", "0"));
         builder.environment().put("FLOWYARD_WORKER_POLL_INTERVAL", "50ms");
         builder.environment().put("FLOWYARD_WORKER_MAX_POLL_INTERVAL", "200ms");
+        builder.environment().put("FLOWYARD_WORKER_REPORT_INTERVAL", "1s");
         return new WorkerProcess(Kind.JAVA, id, builder.start(), log);
     }
 

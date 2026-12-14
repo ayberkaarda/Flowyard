@@ -10,6 +10,7 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
+import java.util.concurrent.Executor;
 import java.util.function.BooleanSupplier;
 import org.springframework.stereotype.Component;
 
@@ -71,7 +72,7 @@ public class SchedulingSampler implements LeaderTask {
             return;
         }
         List<SampleRow> sampled = repository.sample(properties.readyCountCap());
-        export(sampled);
+        export(sampled, proceed);
         if (proceed.getAsBoolean()) {
             repository.prune(properties.sampleRetention().toMillis());
         }
@@ -83,7 +84,7 @@ public class SchedulingSampler implements LeaderTask {
     }
 
     @Override
-    public void termEnded(Term term) {
+    public void termEnded(Term term, Executor worker) {
         clear();
     }
 
@@ -99,8 +100,8 @@ public class SchedulingSampler implements LeaderTask {
      * Sets the gauges from the sample this pass wrote (none: no series): the busiest tenants by name, the rest under
      * {@value #OTHER}. Nothing while this replica does not lead (checked under the lock {@link #clear} takes).
      */
-    synchronized void export(List<SampleRow> sample) {
-        if (!leading) {
+    private synchronized void export(List<SampleRow> sample, BooleanSupplier proceed) {
+        if (!leading || !proceed.getAsBoolean()) {
             return;
         }
         List<SampleRow> sorted = new ArrayList<>(sample);

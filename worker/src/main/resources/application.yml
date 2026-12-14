@@ -37,6 +37,8 @@ flowyard:
     lease-duration: ${FLOWYARD_WORKER_LEASE_DURATION:30s}
     heartbeat-interval: ${FLOWYARD_WORKER_HEARTBEAT_INTERVAL:10s}
     shutdown-grace: ${FLOWYARD_WORKER_SHUTDOWN_GRACE:20s}
+    # How often the worker reports itself to the registry (GET /workers); it counts as lost after three intervals.
+    report-interval: ${FLOWYARD_WORKER_REPORT_INTERVAL:10s}
     # Claim policy (ADR 0010): fair (weighted fair share of slots between tenants) or fifo (oldest first, the way
     # back). Slack: fair candidates and tail rows beyond the limit; max-tenants: tenants one fair claim walks.
     claim-policy: ${FLOWYARD_WORKER_CLAIM_POLICY:fair}

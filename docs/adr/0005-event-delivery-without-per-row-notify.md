@@ -72,7 +72,8 @@ characters, log message at 2,000 or less, `truncated`) is documented and tested.
 memory only: the previous snapshot `P` as `xmin`, `xmax` and its in-progress list `xip`.
 
 - **Connect**: `SELECT pg_current_snapshot()::text` becomes `P`. Nothing older is delivered. After a
-  reconnect publish `stream.resync` first, as today.
+  reconnect publish `stream.resync` first, as today. *Amended:* also after the first connection if streams are
+  already open (it was slow or failed at startup); they miss the events before `P` just the same.
 - **Poll**, one statement, autocommit, READ COMMITTED:
 
   ```sql
@@ -95,6 +96,11 @@ memory only: the previous snapshot `P` as `xmin`, `xmax` and its in-progress lis
   switches to polling within one short interval after a stream opens. That first poll starts at the last idle
   snapshot, so a new stream may also receive what completed up to one `idle-poll-interval` before it opened, as
   one contiguous stretch in order, never with a gap. Older rows are not owed to a stream that did not exist yet.
+  *Amended:* the reader counts the subscribers again after the idle snapshot returned and drops that snapshot if a
+  stream opened meanwhile; it then polls from the old position at once. Without the second count, a change that
+  completed after the new stream's client had loaded its state, but before the idle snapshot was taken, was in
+  neither and stayed lost. The count is in memory: the idle cost is still one trivial statement per
+  `idle-poll-interval`.
 - **Stall**: if more than `outbox-cleanup-interval / 2` passed between the starts of two successful polls
   (monotonic clock), publish `stream.resync` after the batch. Any error closes the connection and takes the
   reconnect path.
@@ -127,8 +133,8 @@ rolled-back subtransaction are simply invisible.
   read. A grace window (`created_at < now() - w`) either loses transactions longer than `w` or adds `w` to every
   event. An `xmin` watermark (`xid < xmin`) stalls the whole stream behind any open writing transaction and can
   publish `b` before `a` when an unrelated in-flight xid lies between them.
-- **Loss cases, all announced.** Reader connection lost, database crash or failover (unlogged table emptied,
-  connection broken), reader stalled beyond the threshold: each ends in `stream.resync`.
+- **Loss cases, all announced.** Streams open before the reader's first connection, reader connection lost,
+  database crash or failover (unlogged table emptied, connection broken), reader stalled beyond the threshold: each ends in `stream.resync`.
 
 ### Retention
 
@@ -149,7 +155,7 @@ its event is covered by the snapshot condition, not by `created_at`. At 2,000 ev
 80,000 rows. If no API runs, workers keep inserting and nothing deletes: the first pass after start removes the
 backlog batch by batch, and `flowyard_events_outbox_oldest_seconds` (gauge) makes it visible. One pass deletes
 at most `outbox-cleanup-batch` x `outbox-cleanup-max-batches` rows (100,000 by default) and runs on the
-cleaner's own thread, not on the scheduler of the lease reaper and the sweep, so a backlog never delays reaping;
+cleaner's own thread, not on that of the lease reaper or the sweep, so a backlog never delays reaping;
 the following passes finish it.
 
 ### Several API instances
@@ -227,14 +233,16 @@ real PostgreSQL 16, driving the reader's poll by hand where steps are named:
 5. Stress: many threads, each committing or rolling back transactions with several numbered events after a
    random delay, while the reader polls: delivered multiset equals committed multiset, no duplicates, per-thread
    and per-row order kept. Repeated.
-6. Reconnect (`pg_terminate_backend` on the reader): `stream.resync`, then events flow again.
+6. Reconnect (`pg_terminate_backend` on the reader): `stream.resync`, then events flow again. A stream opened
+   before the reader's first connection gets `stream.resync` too.
 7. Stall longer than the threshold: `stream.resync` is published.
 8. Retention: old completed rows are deleted; a row older than the retention whose transaction was not
    completed in the cleaner's previous snapshot survives that pass and is still delivered; two cleaners running
    concurrently do not block or deadlock.
 9. No subscriber: rows are not fetched or dispatched and the cursor moves; a stream opened afterwards receives
    the next event within the short interval, nothing that completed more than one idle interval before it
-   opened, and what it does receive from before is a contiguous, ordered stretch without a gap.
+   opened, and what it does receive from before is a contiguous, ordered stretch without a gap. A stream that opens
+   while the idle snapshot is being taken receives what completes after its client's load.
 10. Two readers on one database both deliver every event with per-row order.
 11. Contract: for each event type the published name and JSON fields equal the documented ones (golden
     payloads), including `truncated` for a long log line and a long error.

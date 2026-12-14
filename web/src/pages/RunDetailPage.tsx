@@ -23,6 +23,7 @@ import { TaskInspector } from '../features/run/TaskInspector';
 import { parseReplayParam } from '../features/replay/describe';
 import { RerunOf, RerunsList } from '../features/replay/Lineage';
 import { ReplayView } from '../features/replay/ReplayView';
+import { involvedWorkersLabel } from '../features/workers/label';
 import { useNow } from '../hooks/useNow';
 
 /** The task worth looking at first: something running, then trouble, then the first stop. */
@@ -209,7 +210,7 @@ export function RunDetailPage() {
   const done = data.tasks.filter((t) => t.state === 'SUCCEEDED').length;
   const started = Date.parse(data.createdAt);
   const end = data.finishedAt ? Date.parse(data.finishedAt) : now;
-  const workers = new Set(data.tasks.map((t) => t.workerId).filter(Boolean)).size;
+  const workers = [...new Set(data.tasks.map((t) => t.workerId).filter((id) => !!id))] as string[];
   const story = runNarrative(data, now);
 
   return (
@@ -243,7 +244,7 @@ export function RunDetailPage() {
         <div className="stats">
           <Stat value={done} of={total} label="tasks done" accent testId="stat-done" />
           <Stat value={elapsedClock(Math.max(0, end - started))} label={terminal ? 'took' : 'elapsed'} />
-          <Stat value={workers} label={workers === 1 ? 'worker involved' : 'workers involved'} />
+          <Stat value={workers.length} label={involvedWorkersLabel(workers)} testId="stat-workers" />
           <div className="run-actions">
             <div className="run-actions__row">
               <CancelRunButton run={data} />

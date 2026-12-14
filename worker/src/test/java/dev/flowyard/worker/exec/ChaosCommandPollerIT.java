@@ -80,6 +80,39 @@ class ChaosCommandPollerIT extends ExecutionIT {
                 Long.class)).isZero();
     }
 
+    /** The report waits for the row the kill is deleting, then writes it again: it could not see the command. */
+    @Test
+    void aReportThatOverlapsTheKillDoesNotLeaveTheHaltedWorkerListed() throws Exception {
+        ChaosCommandPoller poller = new ChaosCommandPoller("p-overlap", DATA_SOURCE::getConnection, halts::add,
+                Duration.ofMillis(50), Duration.ZERO);
+        poller.pollOnce();
+        Thread report;
+        try (var kill = DATA_SOURCE.getConnection()) {
+            kill.setAutoCommit(false);
+            try (var statement = kill.createStatement()) {
+                statement.executeUpdate("DELETE FROM chaos_worker WHERE worker_id = 'p-overlap'");
+                statement.executeUpdate("INSERT INTO chaos_command (worker_id, incarnation, kind, expires_at) VALUES "
+                        + "('p-overlap', '" + poller.incarnation() + "', 'halt', now() + interval '30 seconds')");
+                report = Thread.ofPlatform().start(poller::pollOnce);
+                long until = System.nanoTime() + Duration.ofSeconds(10).toNanos();
+                while (jdbc.queryForObject("SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock' "
+                        + "AND query LIKE '%chaos_worker%'", Long.class) == 0 && System.nanoTime() < until) {
+                    Thread.sleep(10);
+                }
+                kill.commit();
+            } finally {
+                kill.setAutoCommit(true);
+            }
+        }
+        report.join();
+        assertThat(halts).isEmpty();
+
+        poller.pollOnce();
+        assertThat(halts).containsExactly(ChaosCommandPoller.HALT_STATUS);
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM chaos_worker WHERE worker_id = 'p-overlap'",
+                Long.class)).isZero();
+    }
+
     @Test
     void anExpiredCommandIsDroppedWithoutHalting() {
         ChaosCommandPoller poller = poller("p-late");

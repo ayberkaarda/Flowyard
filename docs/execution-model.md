@@ -358,7 +358,8 @@ harmless. What happens next depends on why the write failed:
   this is a failed attempt (`HANDLER_ERROR`, error `output could not be stored: ...`) under the retry
   policy: retry after backoff, then the dead-letter queue. Outputs are checked for NUL before the write.
 - **The database is failing** (transient or resource failure while recording a success, after the three
-  write retries): the worker releases the lease with a fenced update (`READY`, no worker, no token) and
+  write retries, or a transaction that could not begin because no connection was free, or that could not
+  commit): the worker releases the lease with a fenced update (`READY`, no worker, no token) and
   takes the attempt back, so the task runs again on some worker: execution is at-least-once, which is what
   idempotency keys are for. The release increments `task_instance.release_count` and delays the next claim
   (500 ms, 1 s, 2 s, ... up to 30 s). Once a task has been released this way 3 times since its last counted
@@ -414,9 +415,11 @@ running tasks; it stops the REST and event API, the reaper and the sweep. Those 
   6 s), so PostgreSQL ends the session of a leader that stopped probing (frozen, partitioned, host lost), which
   releases the lock. The leader stops acting `demote-after` (4 s) after the send time of its last successful probe,
   on its own monotonic clock, before the server can hand the lock to someone else.
-- Leader only: lease reaper, safety sweep, the outbox cleaner's deletes and the database gauges. Every loop starts at
-  once when a term begins and checks the term before every unit of work (one task, one run, one delete statement,
-  one refresh), so a term that ends during a pass costs at most the unit in flight.
+- The leader runs the lease reaper, safety sweep, database gauges, scheduling sampler, history, trigger and worker registry loops
+  on separate threads. Each loop is scheduled at once when a term begins. Its first pass waits for any pass from
+  the previous term to finish on that replica. The outbox cleaner keeps its own thread and deletes only on the leader.
+  Each loop checks the term before every unit of work (one task, one run, one delete statement, one refresh),
+  so a term that ends during a pass costs at most the unit in flight.
 - Leadership is an optimisation, not a safety argument: every job stays correct when two replicas run it at once
   (fenced reclaims, idempotent sweep under the run lock, per-cleaner snapshots of ADR 0005).
 
@@ -473,6 +476,7 @@ clock, and every event's `ts` is that row value. The one event not written by a 
 | `lease-duration` | `FLOWYARD_WORKER_LEASE_DURATION` | 30s |
 | `heartbeat-interval` | `FLOWYARD_WORKER_HEARTBEAT_INTERVAL` | 10s (must be shorter than half the lease) |
 | `shutdown-grace` | `FLOWYARD_WORKER_SHUTDOWN_GRACE` | 20s |
+| `report-interval` | `FLOWYARD_WORKER_REPORT_INTERVAL` | 10s (100ms to 1h): how often the worker reports itself for [`GET /workers`](api.md#workers); it counts as lost after three intervals |
 | `random-seed` | `FLOWYARD_WORKER_RANDOM_SEED` | unseeded |
 | `enabled` | `FLOWYARD_WORKER_ENABLED` | true |
 
@@ -480,7 +484,8 @@ Worker ids must be unique among live workers. After a claim call fails, a worker
 to its id that it is not running; two processes sharing an id could hand back each other's live tasks. A
 worker that finds live leases under its id at startup logs a warning (`worker id '...' already holds N live
 lease(s)`); this also happens right after a fast restart that reuses a `host-pid` id, whose old leases expire
-by themselves.
+by themselves. Keep an id within 200 characters: a worker with a longer one runs its tasks, but the worker registry does
+not take its reports, so [`GET /workers`](api.md#workers) shows it as `unregistered` at best.
 
 `flowyard.worker.http-max-response-bytes` (default 1048576) caps how much of an `http.call` response is read.
 
@@ -540,7 +545,8 @@ The leader's `history-sequencer` (every 250 ms, on its own connection `flowyard-
 transaction of a run into `run_history`, numbered in the order of the transaction's last inbox id for that run. It
 moves a transaction only when it has finished and nothing that sorts before it can still appear: a mark `(V, N)`
 (`nextval` of the inbox sequence, then a fresh transaction id) is ripe once the snapshot's `xmin` passes `N`, and a
-transaction is admitted when its xid is `<= N` and its last id `<= V`. The result does not depend on which replica
+transaction is admitted when its xid is `<= N` and its last id `<= V`. A pass waits up to 75 ms for its own mark, so
+short transactions in flight do not cost a whole cycle. The result does not depend on which replica
 sequences or when. Work is done per run in units of at most `sequencer-batch-rows` entries, each one transaction
 under a per-run advisory lock (class `1179408712`, "FLYH") that no execution transaction takes; a run's pinned target
 in `run_history_meta` lets another replica continue after a leader change. An open transaction anywhere in the

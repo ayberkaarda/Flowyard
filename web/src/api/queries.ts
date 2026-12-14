@@ -3,6 +3,7 @@ import { mergeLogLines, mergeRunSnapshot } from '../events/merge';
 import { apiGet, apiGetText, apiPost, apiPostRaw, apiPostRawText } from './client';
 import { rawMember } from './rawJson';
 import { arr, obj, toLogPage, toRunDetail, toRunSummary, toTaskDetail } from './normalize';
+import { RUN_READ_TIMEOUT_MS, withTimeLimit } from './timeLimit';
 import type {
   DeadLetter,
   LogLine,
@@ -22,6 +23,7 @@ export const LOG_PAGE_SIZE = 500;
 export const keys = {
   runs: (workflow: string | null, page: number, tenant: string | null = null) => ['runs', workflow ?? '', page, tenant ?? ''] as const,
   runsAll: ['runs'] as const,
+  runAll: ['run'] as const,
   run: (id: string) => ['run', id] as const,
   task: (id: string) => ['task', id] as const,
   taskLogs: (id: string) => ['task-logs', id] as const,
@@ -54,13 +56,13 @@ export function useRuns(workflow: string | null, pageNo = 0, tenant: string | nu
       const query = new URLSearchParams({ page: String(pageNo), size: String(RUNS_PAGE_SIZE) });
       if (workflow) query.set('workflow', workflow);
       if (tenant) query.set('tenant', tenant);
-      return page<RunSummary>(await apiGet(`/runs?${query.toString()}`, signal), toRunSummary);
+      return page<RunSummary>(await withTimeLimit(signal, (s) => apiGet(`/runs?${query.toString()}`, s)), toRunSummary);
     },
   });
 }
 
 export async function fetchRun(client: QueryClient, id: string, signal?: AbortSignal): Promise<RunDetail> {
-  const fresh = toRunDetail(await apiGet(`/runs/${encodeURIComponent(id)}`, signal));
+  const fresh = toRunDetail(await withTimeLimit(signal, (s) => apiGet(`/runs/${encodeURIComponent(id)}`, s), RUN_READ_TIMEOUT_MS));
   return mergeRunSnapshot(client.getQueryData<RunDetail>(keys.run(id)), fresh);
 }
 
@@ -73,7 +75,7 @@ export function useTask(id: string | null) {
   return useQuery({
     queryKey: keys.task(id ?? ''),
     enabled: !!id,
-    queryFn: async ({ signal }) => toTaskDetail(await apiGet(`/tasks/${encodeURIComponent(id ?? '')}`, signal)),
+    queryFn: async ({ signal }) => toTaskDetail(await withTimeLimit(signal, (s) => apiGet(`/tasks/${encodeURIComponent(id ?? '')}`, s))),
   });
 }
 
@@ -83,7 +85,7 @@ export async function fetchAllLogs(client: QueryClient, taskId: string, signal?:
   let lines: LogLine[] = [];
   for (let pageNo = 0; pageNo < 40; pageNo++) {
     const q = new URLSearchParams({ afterId: String(afterId), limit: String(LOG_PAGE_SIZE) });
-    const result = toLogPage(await apiGet(`/tasks/${encodeURIComponent(taskId)}/logs?${q.toString()}`, signal));
+    const result = toLogPage(await withTimeLimit(signal, (s) => apiGet(`/tasks/${encodeURIComponent(taskId)}/logs?${q.toString()}`, s)));
     lines = mergeLogLines(lines, result.items);
     const next = result.nextAfterId;
     if (next === null || next <= afterId || result.items.length < LOG_PAGE_SIZE) break;
@@ -145,7 +147,7 @@ export function useWorkflowVersion(name: string | null, version: number | null) 
 export function useDeadLetters() {
   return useQuery({
     queryKey: keys.dlq,
-    queryFn: async ({ signal }) => page<DeadLetter>(await apiGet('/dlq?page=0&size=100', signal), (raw) => raw as DeadLetter),
+    queryFn: async ({ signal }) => page<DeadLetter>(await withTimeLimit(signal, (s) => apiGet('/dlq?page=0&size=100', s)), (raw) => raw as DeadLetter),
   });
 }
 

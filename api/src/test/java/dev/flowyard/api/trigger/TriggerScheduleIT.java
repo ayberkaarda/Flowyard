@@ -28,7 +28,6 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
-import org.springframework.scheduling.concurrent.ThreadPoolTaskScheduler;
 import org.springframework.transaction.TransactionStatus;
 
 /**
@@ -308,25 +307,19 @@ class TriggerScheduleIT {
         String wf = a.workflow("wf");
         UUID id = a.cron("t", wf, YEARLY, null, null);
         a.cursor(id, a.dbNow().minusSeconds(5));
-        ThreadPoolTaskScheduler scheduler = new ThreadPoolTaskScheduler();
-        scheduler.setPoolSize(2);
-        scheduler.initialize();
-        try {
+        try (var standby = new LeaderJobs(List.of(a.loop), new LoopPasses(new SimpleMeterRegistry()));
+                var leader = new LeaderJobs(List.of(b.loop), new LoopPasses(new SimpleMeterRegistry()))) {
             Term lost = Fixtures.term(3);
             Fixtures.end(lost);
-            LeaderJobs standby = new LeaderJobs(scheduler, List.of(a.loop), new LoopPasses(new SimpleMeterRegistry()));
             standby.onAcquired(lost);
             sleep(2_500);
             assertThat(a.firings(id)).isEmpty();
 
             Term current = Fixtures.term(4);
-            LeaderJobs leader = new LeaderJobs(scheduler, List.of(b.loop), new LoopPasses(new SimpleMeterRegistry()));
             leader.onAcquired(current);
             TestDatabases.await("the leader to fire", Duration.ofSeconds(10), () -> a.firings(id).size() == 1);
             assertThat(a.firings(id).getFirst()).containsEntry("leader_epoch", 4L);
             Fixtures.end(current);
-        } finally {
-            scheduler.shutdown();
         }
     }
 
@@ -365,9 +358,9 @@ class TriggerScheduleIT {
 
     // ---- Review findings ----
 
-    /** A loop with a sustained backlog yields after its budget, so another leader loop on one thread still runs. */
+    /** A trigger backlog carries over once a pass spends its budget. */
     @Test
-    void aPassYieldsAfterItsBudgetAndOtherLeaderLoopsKeepRunning() throws Exception {
+    void aPassEndsAfterItsBudget() throws Exception {
         String wf = a.workflow("wf");
         Instant slot = a.dbNow().minusSeconds(5);
         for (int i = 0; i < 400; i++) {
@@ -386,39 +379,8 @@ class TriggerScheduleIT {
         Duration took = Duration.ofNanos(System.nanoTime() - start);
         assertThat(took).isLessThan(Duration.ofMillis(2_000));
         assertThat(written).isPositive().isLessThan(400);
-
-        // One scheduler thread for both loops, as a busy leader: the other loop gets passes while triggers stay due.
-        AtomicInteger otherPasses = new AtomicInteger();
-        dev.flowyard.api.leader.LeaderTask reaper = new dev.flowyard.api.leader.LeaderTask() {
-            @Override
-            public String loopName() {
-                return "reaper";
-            }
-
-            @Override
-            public Duration interval() {
-                return Duration.ofMillis(100);
-            }
-
-            @Override
-            public void pass(java.util.function.BooleanSupplier proceed) {
-                otherPasses.incrementAndGet();
-            }
-        };
-        ThreadPoolTaskScheduler scheduler = new ThreadPoolTaskScheduler();
-        scheduler.setPoolSize(1);
-        scheduler.initialize();
-        Term term = Fixtures.term(9);
-        try {
-            new LeaderJobs(scheduler, List.of(budgeted, reaper), new LoopPasses(new SimpleMeterRegistry()))
-                    .onAcquired(term);
-            TestDatabases.await("the other loop to pass twice", Duration.ofSeconds(4), () -> otherPasses.get() >= 2);
-            assertThat(db.jdbc().queryForObject("SELECT count(*) FROM trigger_def WHERE next_fire_at <= now()",
-                    Long.class)).as("triggers still due").isPositive();
-        } finally {
-            Fixtures.end(term);
-            scheduler.shutdown();
-        }
+        assertThat(db.jdbc().queryForObject("SELECT count(*) FROM trigger_def WHERE next_fire_at <= now()",
+                Long.class)).as("triggers still due").isPositive();
     }
 
     /** 100 triggers whose units keep failing do not starve a healthy one behind them. */

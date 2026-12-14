@@ -25,6 +25,7 @@ import org.slf4j.LoggerFactory;
 import org.springframework.dao.DataAccessResourceFailureException;
 import org.springframework.dao.TransientDataAccessException;
 import org.springframework.jdbc.core.simple.JdbcClient;
+import org.springframework.transaction.CannotCreateTransactionException;
 import org.springframework.transaction.support.TransactionTemplate;
 
 /**
@@ -229,8 +230,8 @@ public class TaskStore {
                 completing(task, promoted + created);
                 return true;
             })));
-        } catch (DataAccessResourceFailureException e) {
-            // The database is unreachable: a check now would only wait for it too; the sweep finishes the run.
+        } catch (DataAccessResourceFailureException | CannotCreateTransactionException e) {
+            // The database is unreachable or no connection is free: a check now would only wait for it too; the sweep finishes the run.
             throw e;
         } catch (RuntimeException e) {
             // The transaction reached the database and failed; whether an earlier try committed is unknown.

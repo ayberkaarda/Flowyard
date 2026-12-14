@@ -1,0 +1,536 @@
+/* The Workers view, and the worker label of the run detail. */
+
+/* ---------- Page layout ---------- */
+
+.wk-loading {
+  display: flex;
+  flex-direction: column;
+  gap: 24px;
+}
+
+.wk-loading__row {
+  display: flex;
+  align-items: center;
+  gap: 24px;
+  padding: 24px 0;
+}
+
+.wk-loading__row + .wk-loading__row {
+  border-top: 1px solid var(--fy-line);
+}
+
+.wk-split {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  gap: 24px;
+}
+
+.wk-split > * {
+  min-width: 0;
+}
+
+.wk-listcard {
+  flex: 999 1 720px;
+  overflow: hidden;
+}
+
+.wk-side {
+  flex: 1 1 300px;
+  max-width: 340px;
+}
+
+.wk-statlink {
+  color: inherit;
+  text-decoration: none;
+}
+
+.wk-statlink .stat__label {
+  text-decoration: underline;
+  text-decoration-color: var(--fy-line-strong);
+  text-underline-offset: 3px;
+}
+
+.wk-statlink:hover .stat__label {
+  color: var(--fy-ink);
+}
+
+.wk-none {
+  color: var(--fy-st-dead-ink);
+}
+
+/* ---------- Slots of all workers together ---------- */
+
+.stage--stale {
+  background: var(--fy-sunken);
+}
+
+.wk-use {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.wk-cap {
+  display: flex;
+  gap: 4px;
+  height: 24px;
+}
+
+.wk-cap i {
+  display: block;
+  flex: 1 1 0;
+  min-width: 8px;
+  border-radius: 6px;
+  transition: flex-grow var(--fy-dur-state) var(--fy-ease-out);
+}
+
+.wk-cap i.busy {
+  background: var(--fy-st-running);
+}
+
+.wk-cap i.free {
+  background: var(--fy-surface);
+  box-shadow: inset 0 0 0 1.5px var(--fy-st-pending-ring);
+}
+
+.wk-cap i.gone {
+  border: 1.5px dashed var(--fy-st-retry);
+  background: repeating-linear-gradient(
+    135deg,
+    color-mix(in srgb, var(--fy-st-retry) 34%, transparent) 0 2px,
+    var(--fy-st-retry-soft) 2px 7px
+  );
+}
+
+.wk-cap i.unknown {
+  border: 1.5px dashed var(--fy-st-pending-ring);
+  background: repeating-linear-gradient(
+    135deg,
+    color-mix(in srgb, var(--fy-st-pending-ring) 34%, transparent) 0 2px,
+    var(--fy-surface) 2px 7px
+  );
+}
+
+/* ---------- Worker list ---------- */
+
+.wk-search {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  width: 220px;
+  max-width: 100%;
+  height: 38px;
+  padding: 0 10px;
+  border: 1px solid var(--fy-line-strong);
+  border-radius: var(--fy-radius-control);
+  background: var(--fy-surface);
+  color: var(--fy-ink-3);
+}
+
+.wk-search input {
+  width: 100%;
+  min-width: 0;
+  border: 0;
+  outline: 0;
+  background: transparent;
+  color: var(--fy-ink);
+  font: inherit;
+}
+
+.wk-search input::placeholder {
+  color: var(--fy-ink-3);
+}
+
+.wk-search:focus-within {
+  outline: 2px solid var(--fy-accent);
+  outline-offset: 2px;
+}
+
+.wk-without {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 100%;
+  height: 38px;
+  padding: 0 3px 0 12px;
+  border-radius: var(--fy-radius-control);
+  background: var(--fy-st-retry-soft);
+  color: var(--fy-st-retry-ink);
+  font-size: 13px;
+  font-weight: 500;
+}
+
+.wk-without > span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.wk-note {
+  padding: 16px 16px 4px;
+}
+
+.wk-nomatch {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 12px;
+  color: var(--fy-ink-2);
+}
+
+/* The card clips what lies outside it. */
+.wk-table:focus-visible {
+  outline-offset: -2px;
+}
+
+.wk-table td {
+  padding-top: 12px;
+  padding-bottom: 12px;
+  /* Cells take a second line before the table gets wider than its card. */
+  white-space: normal;
+}
+
+.wk-table .num,
+.wk-age {
+  white-space: nowrap;
+}
+
+.wk-table .num > .faint {
+  white-space: normal;
+}
+
+.wk-table tbody tr {
+  cursor: default;
+}
+
+.wk-cell {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 3px;
+}
+
+.wk-id {
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 1.35;
+  color: var(--fy-ink);
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.wk-off .wk-id {
+  color: var(--fy-ink-2);
+}
+
+.wk-warn {
+  display: inline-flex;
+  align-items: flex-start;
+  gap: 6px;
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--fy-st-retry-ink);
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.wk-warn svg {
+  margin-top: 2px;
+}
+
+.wk-silent {
+  font-weight: 600;
+  color: var(--fy-st-retry-ink);
+}
+
+.wk-slots {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  color: var(--fy-ink-2);
+  font-variant-numeric: tabular-nums;
+}
+
+.wk-slots .strip {
+  flex: none;
+}
+
+.wk-slots b {
+  font-weight: 600;
+  color: var(--fy-ink);
+}
+
+.wk-slots .bar {
+  flex: none;
+  display: block;
+  width: 101px;
+}
+
+.wk-slots .bar > span {
+  display: block;
+  height: 100%;
+  border-radius: var(--fy-radius-pill);
+  background: var(--fy-st-running);
+}
+
+/* State and age under the worker, on narrow screens only. */
+.wk-nw {
+  display: none;
+}
+
+/* ---------- Handlers ---------- */
+
+.wk-hd {
+  padding: 24px 24px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.wk-hd h2 {
+  font-size: var(--fy-text-title);
+  line-height: 1;
+}
+
+.wk-hd p,
+.wk-ft,
+.wk-more {
+  color: var(--fy-ink-2);
+  font-size: 13px;
+}
+
+.wk-hl {
+  list-style: none;
+  margin: 0;
+  padding: 0 24px 12px;
+}
+
+.wk-hl li {
+  display: grid;
+  grid-template-columns: 16px minmax(0, 1fr) auto;
+  align-items: start;
+  gap: 2px 10px;
+  padding: 9px 0;
+  color: var(--fy-ink-2);
+}
+
+.wk-hl li > svg {
+  margin-top: 2px;
+  color: var(--fy-st-succeeded);
+}
+
+.wk-hl .mono {
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--fy-ink);
+  overflow-wrap: anywhere;
+}
+
+.wk-hl .n {
+  font-size: 13px;
+  color: var(--fy-ink-3);
+  font-variant-numeric: tabular-nums;
+}
+
+.wk-hl .why {
+  grid-column: 2 / -1;
+  font-size: 13px;
+}
+
+.wk-hl .gap,
+.wk-hl .none {
+  padding-bottom: 14px;
+  margin-bottom: 6px;
+  border-bottom: 1px solid var(--fy-line);
+}
+
+.wk-hl .gap > svg,
+.wk-hl .gap .n {
+  color: var(--fy-st-retry-ink);
+}
+
+.wk-hl .none > svg,
+.wk-hl .none .n {
+  color: var(--fy-st-dead-ink);
+}
+
+.wk-hl .gap .n,
+.wk-hl .none .n {
+  font-weight: 600;
+}
+
+/* The last gap and the first row without one: the line of the gap parts the two lists. */
+.wk-hl + .wk-hl {
+  margin-top: -12px;
+}
+
+.wk-hl .off > svg {
+  color: var(--fy-ink-3);
+}
+
+.wk-more {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+  padding: 0 24px 18px 50px;
+}
+
+.wk-ft {
+  padding: 14px 24px 20px;
+  border-top: 1px solid var(--fy-line);
+}
+
+/* ---------- Worker label ---------- */
+
+.wk-kind {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 100%;
+  font-size: 13px;
+  color: var(--fy-ink-3);
+  white-space: nowrap;
+}
+
+.wk-kind > span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* The list shows all of a long name; the tag cuts it. */
+.wk-table .wk-kind {
+  align-items: flex-start;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.wk-table .wk-kind svg {
+  margin-top: 3px;
+}
+
+.wk-kind--tag {
+  height: 24px;
+  padding: 0 9px 0 7px;
+  border-radius: 7px;
+  background: var(--fy-sunken);
+  color: var(--fy-ink-2);
+  font-size: 12.5px;
+  font-weight: 600;
+  vertical-align: middle;
+}
+
+.inspector__head .wk-kind--tag {
+  margin: 0 1px;
+}
+
+.inspector__handler {
+  line-height: 1.8;
+  overflow-wrap: anywhere;
+}
+
+/* An attempt: the worker and its label may take two lines, the outcome stays at the top right. */
+.att__top--who {
+  align-items: flex-start;
+}
+
+.wk-who {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+/* ---------- Narrower screens ---------- */
+
+@media (max-width: 1180px) {
+  .wk-side {
+    max-width: none;
+  }
+}
+
+/* Five columns in a narrow card: the space between them gives way first. */
+@media (min-width: 761px) and (max-width: 900px) {
+  .wk-table :is(th, td):not(:first-child) {
+    padding-left: 8px;
+  }
+
+  .wk-table :is(th, td):not(:last-child) {
+    padding-right: 8px;
+  }
+}
+
+@media (max-width: 760px) {
+  .wk-w {
+    display: none !important;
+  }
+
+  .wk-nw {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 4px 8px;
+    margin-top: 3px;
+  }
+
+  .wk-listcard,
+  .wk-side {
+    flex-basis: 100%;
+  }
+
+  .wk-cap {
+    height: 20px;
+    gap: 3px;
+  }
+
+  .wk-search {
+    width: 100%;
+  }
+
+  .wk-table td {
+    vertical-align: top;
+  }
+
+  .wk-table .wk-slothead,
+  .wk-table .wk-slotcol {
+    width: 136px;
+    text-align: right;
+  }
+
+  .wk-slotcol .wk-cell {
+    align-items: flex-end;
+  }
+
+  .wk-slotcol .sub {
+    max-width: 104px;
+    text-align: right;
+    white-space: normal;
+  }
+
+  .wk-slots {
+    flex-direction: column;
+    align-items: flex-end;
+    gap: 8px;
+  }
+
+  .wk-slots .strip {
+    width: 101px;
+    justify-content: flex-end;
+  }
+
+  .wk-table td:first-child {
+    padding-right: 8px;
+  }
+
+  .wk-listcard .card-foot {
+    font-size: 13px;
+  }
+
+  .wk-stats {
+    gap: 20px 28px;
+  }
+}
