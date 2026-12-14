@@ -481,7 +481,8 @@ Worker ids must be unique among live workers. After a claim call fails, a worker
 to its id that it is not running; two processes sharing an id could hand back each other's live tasks. A
 worker that finds live leases under its id at startup logs a warning (`worker id '...' already holds N live
 lease(s)`); this also happens right after a fast restart that reuses a `host-pid` id, whose old leases expire
-by themselves.
+by themselves. Keep an id within 200 characters: a worker with a longer one runs its tasks, but the worker registry does
+not take its reports, so [`GET /workers`](api.md#workers) shows it as `unregistered` at best.
 
 `flowyard.worker.http-max-response-bytes` (default 1048576) caps how much of an `http.call` response is read.
 

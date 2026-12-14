@@ -98,10 +98,11 @@ throughput, prefer `rate(flowyard_claimed_tasks_total[...])` over differences of
 steps of the slower interval. Both schedules run once when a term begins. A failed refresh keeps the last values.
 
 The registry tables are `UNLOGGED`: they are empty after a crash of the database server and after a failover to a
-standby. A remote worker registers again only when a claim tells it that its session is gone, and it claims only with a
-free slot; its heartbeats go on meanwhile and do not bring it back. `flowyard_workers` therefore misses a worker whose
-slots are all busy until its next claim, which takes as long as its shortest running task. An idle worker is back within
-seconds. An alert on this gauge needs a `for` longer than the usual tasks, or a second look at
+standby. A Java worker is back with its next report, within `FLOWYARD_WORKER_REPORT_INTERVAL` (10 s), however busy it is.
+A remote worker registers again only when a claim tells it that its session is gone, and it claims only with a
+free slot; its heartbeats go on meanwhile and do not bring it back. `flowyard_workers` therefore misses a remote
+worker whose slots are all busy until its next claim, which takes as long as its shortest running task. An idle one is
+back within seconds. An alert on this gauge needs a `for` longer than the usual tasks, or a second look at
 `flowyard_worker_slots_busy`, which the workers export themselves.
 
 The gauge and `GET /workers` judge a session by the `flowyard.worker-api.heartbeat-interval` of the replica that reads it,
