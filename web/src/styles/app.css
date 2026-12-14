@@ -181,6 +181,11 @@ button {
   gap: 2px;
 }
 
+/* Keeps the name off the edge when the bar takes two lines. */
+.topbar .brand {
+  padding: 12px 0;
+}
+
 .brand:hover {
   color: var(--fy-ink);
 }
@@ -213,6 +218,17 @@ button {
 
 .nav a:hover {
   color: var(--fy-ink);
+}
+
+/* Seven links on one line down to 1240 px. */
+@media (min-width: 761px) and (max-width: 1340px) {
+  .topbar__inner {
+    column-gap: 24px;
+  }
+
+  .nav {
+    column-gap: 20px;
+  }
 }
 
 .nav a[aria-current] {

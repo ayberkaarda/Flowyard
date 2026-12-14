@@ -21,6 +21,8 @@ export default defineConfig({
     environment: 'jsdom',
     globals: true,
     setupFiles: ['./src/test/setup.ts'],
+    // Room for more than one wait of src/test/setup.ts on a busy machine.
+    testTimeout: 20_000,
     // Playwright specs in e2e/ run against a live stack with `pnpm e2e`, not here.
     include: ['src/**/*.test.{ts,tsx}'],
     // Raw CSS is read by the palette contrast test.

@@ -38,7 +38,7 @@ class WorkerApiIT extends WorkerApiITBase {
         String token = json(created).path("token").asText();
         assertThat(token).startsWith("fyw_" + name + "_");
         String listed = http.getForEntity("/worker-credentials", String.class).getBody();
-        assertThat(listed).contains(name).doesNotContain(token.substring(token.lastIndexOf('_') + 1))
+        assertThat(listed).contains(name).doesNotContain(token.substring(("fyw_" + name + "_").length()))
                 .doesNotContain("secret");
         byte[] stored = jdbc.queryForObject("SELECT secret_digest FROM worker_credential WHERE name = ?",
                 byte[].class, name);

@@ -79,6 +79,7 @@ export function AppShell() {
               <NavLink to="/workflows">Workflows</NavLink>
               <NavLink to="/triggers">Triggers</NavLink>
               <NavLink to="/scheduling">Scheduling</NavLink>
+              <NavLink to="/workers">Workers</NavLink>
               <NavLink to="/dead-letters">
                 Dead letters <DeadLetterBadge />
               </NavLink>

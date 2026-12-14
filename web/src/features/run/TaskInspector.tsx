@@ -2,6 +2,7 @@ import { Fragment, useState } from 'react';
 import { Link } from 'react-router';
 import { describeError } from '../../api/errors';
 import { useRequeue, useTask, useWorkflowVersion } from '../../api/queries';
+import { useWorkers } from '../../api/workers';
 import type { AttemptSummary, RunDetail, RunFanOut, RunTask } from '../../api/types';
 import { compactJson } from '../../components/json';
 import { Icon } from '../../components/icons';
@@ -10,6 +11,8 @@ import { StateChip, StateDot } from '../../components/ui';
 import { attemptNo, clock, secondsLeft, shortId } from '../../domain/format';
 import { DISPLAY_STATE_META, displayStateOf } from '../../domain/taskState';
 import { backoffSecondsLeft, leaseView } from '../../lease/lease';
+import { findWorker } from '../workers/label';
+import { WorkerKind } from '../workers/WorkerKind';
 import { summarizeChildren } from '../dag/graphView';
 import { StateBar } from '../dag/StateBar';
 import { attemptSpanMs, outcomeView, seconds } from './attempts';
@@ -92,8 +95,12 @@ function AttemptList({ attempts, task, now }: { attempts: AttemptSummary[]; task
           <li key={a.attempt} className="att">
             <span className={`no${latest && !queued ? '' : ' old'}`}>{attemptNo(a.attempt)}</span>
             <div className="att__body">
-              <div className="att__top">
-                <b>{who || `Attempt ${a.attempt}`}</b>
+              <div className="att__top att__top--who">
+                <span className="wk-who">
+                  <b>{who || `Attempt ${a.attempt}`}</b>
+                  {/* How it is connected only: which build ran an older attempt is not known. */}
+                  {a.workerId && <WorkerKind workerId={a.workerId} tag />}
+                </span>
                 {outcome ? (
                   <StateChip state={outcome.display} label={outcome.label} small />
                 ) : (
@@ -229,6 +236,8 @@ function RequeueConfirm({ task, run, onDone }: { task: RunTask; run: RunDetail; 
 
 export function TaskInspector({ run, task, now, onClose }: { run: RunDetail; task: RunTask; now: number; onClose: () => void }) {
   const detail = useTask(task.id);
+  const holder = task.state === 'RUNNING' ? task.workerId : null;
+  const workers = useWorkers({ enabled: !!holder });
   const [confirming, setConfirming] = useState(false);
   const display = displayStateOf(task, now);
   const parents = parentsOf(run, task.key, now);
@@ -253,9 +262,15 @@ export function TaskInspector({ run, task, now, onClose }: { run: RunDetail; tas
           <h2 className="disp">{task.key}</h2>
           <StateChip state={display} />
         </div>
-        <p className="muted">
+        <p className="muted inspector__handler">
           Handler <span className="mono">{task.handler}</span>
-          {task.workerId && task.state === 'RUNNING' && <> · on {task.workerId}</>} · attempt {Math.max(task.attempt, 1)} of {task.maxAttempts}
+          {holder && (
+            <>
+              {' '}
+              · on {holder} <WorkerKind workerId={holder} entry={findWorker(workers.data?.workers, holder)} tag />
+            </>
+          )}{' '}
+          · attempt {Math.max(task.attempt, 1)} of {task.maxAttempts}
         </p>
       </div>
 
