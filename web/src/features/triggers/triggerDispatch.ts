@@ -26,14 +26,13 @@ export function dispatchTriggerEvent(client: QueryClient, event: TriggerFired | 
     else readAgainIfReading(client, triggerKeys.list);
 
     const detail = client.getQueryData<Trigger>(triggerKeys.detail(event.triggerId));
-    if (detail) {
-      const next = applyFired(detail, event);
-      client.setQueryData(triggerKeys.detail(event.triggerId), next);
-      if (detail.upcoming.length >= UPCOMING && next.upcoming.length < UPCOMING) {
-        readAgain(client, triggerKeys.detail(event.triggerId));
-      }
+    const next = detail && applyFired(detail, event);
+    if (next) client.setQueryData(triggerKeys.detail(event.triggerId), next);
+    if (detail && next && detail.upcoming.length >= UPCOMING && next.upcoming.length < UPCOMING) {
+      readAgain(client, triggerKeys.detail(event.triggerId));
+    } else {
+      readAgainIfReading(client, triggerKeys.detail(event.triggerId));
     }
-    readAgainIfReading(client, triggerKeys.detail(event.triggerId));
     // The history row is built from the event alone: no refetch.
     client.setQueryData<FiringPages>(triggerKeys.firings(event.triggerId), (data) => data && prependFiring(data, event.firing));
     if (event.firing.runId && client.getQueriesData({ queryKey: triggerKeys.runsAll(event.triggerId) }).length > 0) {
