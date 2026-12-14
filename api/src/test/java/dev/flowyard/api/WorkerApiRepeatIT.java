@@ -31,7 +31,7 @@ import org.springframework.test.context.TestPropertySource;
 
 /**
  * Repeated calls of the worker API (ADR 0012, deviation 27): numbered log batches, the replay of a recorded failure,
- * the lines that commit with a success. A worker cannot tell a lost
+ * the lines that commit with a success, and the number of tasks a success made READY. A worker cannot tell a lost
  * answer from a lost call, so most cases send a call twice and check what the database holds.
  */
 @TestPropertySource(properties = "flowyard.worker-api.max-log-lines-per-attempt=40")
@@ -510,12 +510,37 @@ class WorkerApiRepeatIT extends WorkerApiITBase {
                 "quote \" backslash \\ brace } NULL", "attempt 1 succeeded");
     }
 
+    // ---- The tasks a success made READY ----
+
     private UUID startFanOut() {
         return startRun("{\"name\":\"fan-" + UUID.randomUUID().toString().substring(0, 8) + "\",\"tasks\":["
                 + "{\"key\":\"src\",\"handler\":\"echo\",\"input\":1},"
                 + "{\"key\":\"each\",\"handler\":\"echo\",\"input\":\"${item}\",\"fanOut\":{\"from\":\"src\","
                 + "\"path\":\"$.items\",\"maxItems\":10}},"
                 + "{\"key\":\"join\",\"handler\":\"collect\",\"dependsOn\":[\"each\"]}]}");
+    }
+
+    @Test
+    void aSuccessReportsTheTasksItMadeReady() {
+        WorkerClient client = registered("readied", 4);
+        UUID chain = startRun("{\"name\":\"chain-" + UUID.randomUUID().toString().substring(0, 8) + "\",\"tasks\":["
+                + "{\"key\":\"a\",\"handler\":\"echo\",\"input\":1},"
+                + "{\"key\":\"b\",\"handler\":\"echo\",\"input\":1,\"dependsOn\":[\"a\"]}]}");
+        JsonNode a = claimTaskOf(client, chain);
+        assertThat(client.complete(a, "1").body().path("readied").asInt(-1)).isEqualTo(1);
+        assertThat(client.complete(a, "1").body().has("readied")).as("a replay readies nothing").isFalse();
+        assertThat(client.complete(claimTaskOf(client, chain), "1").body().path("readied").asInt(-1)).isZero();
+
+        UUID fanOut = startFanOut();
+        assertThat(client.complete(claimTaskOf(client, fanOut), "{\"items\":[1,2,3]}").body().path("readied")
+                .asInt(-1)).isEqualTo(3);
+        List<Integer> children = new ArrayList<>();
+        for (int i = 0; i < 3; i++) {
+            children.add(client.complete(claimTaskOf(client, fanOut), "1").body().path("readied").asInt(-1));
+        }
+        assertThat(children).as("only the last parent readies the join").containsExactly(0, 0, 1);
+        JsonNode join = claimTaskOf(client, fanOut);
+        assertThat(client.fail(join, "handler_error", "x").body().has("readied")).isFalse();
     }
 
     // ---- Cleanup ----

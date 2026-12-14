@@ -401,6 +401,9 @@ class WorkerApiController {
         if (result.recordMillis() != null) {
             out.put("recordMillis", result.recordMillis());
         }
+        if (result.readied() != null) {
+            out.put("readied", result.readied());
+        }
         return out;
     }
 

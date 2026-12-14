@@ -1676,6 +1676,11 @@
           "recordMillis": {
             "type": "integer",
             "minimum": 0
+          },
+          "readied": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "With a success recorded now: the tasks it made READY, the children of a fan-out included. Above 0 a claim right away is likely to find work. Absent on a replay."
           }
         },
         "required": [
