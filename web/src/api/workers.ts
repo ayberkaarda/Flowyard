@@ -47,6 +47,10 @@ export const workerKeys = {
 /** The Workers view looks every 5 s; the run detail reads once and lets the answer go stale after 30 s. */
 export const WORKERS_POLL_MS = 5000;
 export const WORKERS_STALE_MS = 30_000;
+/** A read is given up after this long. */
+export const WORKERS_TIMEOUT_MS = 10_000;
+/** How often an API without the endpoint is asked again: it may be upgraded while the page is open. */
+export const WORKERS_RETRY_MS = 60_000;
 
 const STATES: readonly WorkerState[] = ['live', 'lost', 'ended', 'unregistered'];
 
@@ -83,8 +87,10 @@ function toWorkerEntry(raw: unknown): WorkerEntry | null {
   };
 }
 
+/** Tolerant of rows, not of an answer without a list: "no workers" must come from the API, not from a broken body. */
 export function toWorkersSnapshot(raw: unknown, receivedAt: number = Date.now()): WorkersSnapshot {
   const o = obj(raw);
+  if (!Array.isArray(o.workers)) throw new Error('The API answered without a list of workers.');
   return {
     sampledAt: str(o.sampledAt),
     truncated: o.truncated === true,
@@ -95,25 +101,62 @@ export function toWorkersSnapshot(raw: unknown, receivedAt: number = Date.now())
   };
 }
 
-/** One read of /workers. `null` means this API has no such endpoint (an older build). */
+/**
+ * One read of /workers, given up after 10 s: an API that waits for its database holds the answer back for longer, and
+ * the polls would wait with it. `null` means this API has no such endpoint (an older build).
+ */
 export async function fetchWorkers(signal?: AbortSignal): Promise<WorkersSnapshot | null> {
+  const read = new AbortController();
+  const stop = () => {
+    read.abort();
+  };
+  const late = new Error(`The API did not answer within ${WORKERS_TIMEOUT_MS / 1000} s.`);
+  const timer = setTimeout(() => {
+    read.abort(late);
+  }, WORKERS_TIMEOUT_MS);
+  signal?.addEventListener('abort', stop);
   try {
-    const raw = await apiGet('/workers', signal);
+    const raw = await apiGet('/workers', read.signal);
     return toWorkersSnapshot(raw, Date.now());
   } catch (error) {
+    if (read.signal.reason === late) throw late;
     if (error instanceof ApiError && error.status === 404) return null;
     throw error;
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener('abort', stop);
   }
 }
 
-/** `poll` is on for the Workers view only; elsewhere the answer is read once and goes stale after 30 s. */
-export function useWorkers(options: { poll?: boolean; enabled?: boolean } = {}) {
+/**
+ * A 404 beside a list that was good a moment ago is an older replica during an upgrade, not an API without the
+ * endpoint: it counts as a failed read, so the list stays, until the old replica had a minute to go.
+ */
+async function readWorkers(signal: AbortSignal, known: WorkersSnapshot | null | undefined): Promise<WorkersSnapshot | null> {
+  const read = await fetchWorkers(signal);
+  if (read === null && known && Date.now() - known.receivedAt < WORKERS_RETRY_MS) {
+    throw new Error("The API replica that answered can't list workers; it may be older than the others.");
+  }
+  return read;
+}
+
+/**
+ * `poll` is on for the Workers view only; elsewhere the answer is read once and goes stale after 30 s. Polls go out even
+ * when the browser says it is offline (the API may be on this machine, and a failed read shows as one), and a tab that
+ * comes back reads at once.
+ */
+export function useWorkers({ poll = false, enabled = true }: { poll?: boolean; enabled?: boolean } = {}) {
   return useQuery({
     queryKey: workerKeys.snapshot,
-    queryFn: ({ signal }) => fetchWorkers(signal),
-    refetchInterval: (query) => (options.poll && !(query.state.status === 'success' && query.state.data === null) ? WORKERS_POLL_MS : false),
-    staleTime: options.poll ? 0 : WORKERS_STALE_MS,
+    queryFn: ({ signal, client }) => readWorkers(signal, client.getQueryData<WorkersSnapshot | null>(workerKeys.snapshot)),
+    refetchInterval: (query) => {
+      if (!poll) return false;
+      return query.state.status === 'success' && query.state.data === null ? WORKERS_RETRY_MS : WORKERS_POLL_MS;
+    },
+    networkMode: poll ? 'always' : 'online',
+    refetchOnWindowFocus: poll ? 'always' : false,
+    staleTime: poll ? 0 : WORKERS_STALE_MS,
     retry: false,
-    enabled: options.enabled ?? true,
+    enabled,
   });
 }

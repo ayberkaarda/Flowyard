@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { fetchWorkers, toWorkersSnapshot } from './workers';
+import { fetchWorkers, toWorkersSnapshot, WORKERS_TIMEOUT_MS } from './workers';
 
 const row = {
   workerId: 'compose:go-1',
@@ -51,7 +51,13 @@ describe('the /workers answer', () => {
     expect(s.truncated).toBe(false);
     expect(s.workers).toHaveLength(1);
     expect(s.workers[0]).toMatchObject({ state: 'lost', connection: 'database', runningTasks: null, concurrency: null, lastSeenAgoMillis: null, handlers: [] });
-    expect(toWorkersSnapshot(undefined, 1)).toEqual({ sampledAt: null, truncated: false, workers: [], receivedAt: 1 });
+    expect(toWorkersSnapshot({ workers: [] }, 1)).toEqual({ sampledAt: null, truncated: false, workers: [], receivedAt: 1 });
+  });
+
+  it('is refused without a list: an empty or foreign body does not mean that there are no workers', () => {
+    for (const body of [null, undefined, {}, [], 'x', { workers: null }, { workers: { a: 1 } }]) {
+      expect(() => toWorkersSnapshot(body, 1)).toThrow('The API answered without a list of workers.');
+    }
   });
 
   it('reads how many handlers there are beyond the ones it lists', () => {
@@ -91,6 +97,28 @@ describe('fetchWorkers', () => {
     const s = await fetchWorkers();
     expect(s?.workers).toHaveLength(1);
     expect(s?.receivedAt).toBeGreaterThanOrEqual(before);
+  });
+
+  it('gives up a read that gets no answer', async () => {
+    vi.useFakeTimers();
+    try {
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(
+          (_: unknown, init?: RequestInit) =>
+            new Promise((_resolve, reject) => {
+              init?.signal?.addEventListener('abort', () => {
+                reject(new DOMException('aborted', 'AbortError'));
+              });
+            }),
+        ),
+      );
+      const read = expect(fetchWorkers()).rejects.toThrow('The API did not answer within 10 s.');
+      await vi.advanceTimersByTimeAsync(WORKERS_TIMEOUT_MS);
+      await read;
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('answers null on 404 and throws on other errors', async () => {
