@@ -63,8 +63,9 @@ grace period, the rest are handed back, the session ends. A second signal exits 
 
 A task's log lines are sent every second, every 50 lines and with the outcome, beside the running handler. A batch whose
 reply is lost or that the API cannot take right now is repeated with its number for up to 5 s, but not past the time at
-which the worker gives the task up; then the worker drops it and logs "dropped task log lines". Against an API without
-`log-seq` a batch is sent once.
+which the worker gives the task up or the attempt's deadline; then the worker drops it and logs "dropped task log
+lines". When the handler has ended, its last lines hold up the outcome for at most 1 s. Up to 10,000 lines of a task wait
+to be sent, later ones are dropped. Against an API without `log-seq` a batch is sent once.
 
 A worker with free slots and nothing to claim polls with a growing delay (`pollMillis` to `maxPollMillis`). When one of
 its own successes made tasks claimable it claims at once, so the steps of a chain follow each other without that delay.

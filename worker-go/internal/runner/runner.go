@@ -382,7 +382,7 @@ func (r *Runner) execute(ctx context.Context, run *running, deadline time.Time) 
 		r.release(task, "stale_claim")
 		return "released"
 	}
-	run.log = r.newTaskLog(ctx, run)
+	run.log = r.newTaskLog(ctx, run, deadline)
 	defer run.log.drop()
 	h, ok := r.handlers[task.Handler]
 	if !ok {
@@ -481,6 +481,7 @@ func timeoutMessage(task *client.Task) string {
 func (r *Runner) stopped(run *running, cause error) string {
 	switch {
 	case errors.Is(cause, errShutdown):
+		run.log.flush()
 		r.release(&run.task, "shutdown")
 		return "released"
 	case errors.Is(cause, errCancelled):
