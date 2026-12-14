@@ -65,6 +65,7 @@ meters. All histograms publish buckets (`_bucket`, `_count`, `_sum`), so quantil
 | `flowyard_tasks{state}` | gauge | Task instances per state (`PENDING`, `READY`, `RUNNING`, `SUCCEEDED`, `DEAD`, `CANCELLED`, `UPSTREAM_FAILED`, `FAILED_RETRYABLE`). Every state has a series. Leader only. |
 | `flowyard_runs{state}` | gauge | Runs per state. Leader only. |
 | `flowyard_dead_letters` | gauge | Rows in the dead-letter queue. Leader only. |
+| `flowyard_workers{worker_kind}` | gauge | Live worker processes ([`GET /workers`](api.md#workers)): `go` and `other` for sessions of the worker API by the kind they registered with, `java` for processes registered by a direct database connection. No other label value exists, whatever a worker calls itself. Java workers do not register yet, so `java` is 0. Leader only. |
 | `flowyard_reaper_reclaimed_total` | counter | Expired leases the lease reaper reclaimed (retried or dead-lettered). |
 | `flowyard_sweep_repairs_total` | counter | Repairs made by this replica's safety sweep (promotions, upstream failures, finished runs); grows on the leader only. |
 | `flowyard_retries_scheduled_total{kind}` | counter | Retries scheduled by the shared retry policy, by failure kind. The API counts `LEASE_EXPIRED` (reaper); workers count `HANDLER_ERROR` and `ATTEMPT_TIMEOUT`. Sum over jobs for the total. |
@@ -78,22 +79,33 @@ meters. All histograms publish buckets (`_bucket`, `_count`, `_sum`), so quantil
 | `flowyard_leader_epoch` | gauge | Epoch of the current term, 0 on a standby; `max` is the cluster's epoch. |
 | `flowyard_leader_acquisitions_total` | counter | Terms this replica started. |
 | `flowyard_leader_losses_total{reason}` | counter | Terms it lost: `connection`, `deposed`, `shutdown`. |
-| `flowyard_leader_loop_last_pass_timestamp_seconds{loop}` | gauge | Unix time of the last finished pass of `reaper`, `sweep`, `outbox-cleaner`, `gauges` on this replica (a series appears with the loop's first pass). |
+| `flowyard_leader_loop_last_pass_timestamp_seconds{loop}` | gauge | Unix time of the last finished pass of `reaper`, `sweep`, `outbox-cleaner`, `gauges`, `worker-registry` (deletes workers not heard of for an hour, every 60 s) and the other leader loops on this replica (a series appears with the loop's first pass). |
 
 The control-plane labels are `instance_id` and `loop` because Prometheus owns `instance` and `job`.
 
-The three database gauges are refreshed in the background by the control-plane leader, never on a scrape (a scrape
+The four database gauges are refreshed in the background by the control-plane leader, never on a scrape (a scrape
 only reads memory), on two schedules so the frequent refresh stays cheap however long the history grows. They are
 registered when a term begins and removed when it ends, so a standby exports no such series:
 
 | Series | Refreshed every | Query cost |
 |---|---|---|
 | `flowyard_tasks` for `PENDING`, `READY`, `RUNNING`, `FAILED_RETRYABLE`; `flowyard_runs` for `PENDING`, `RUNNING`; `flowyard_dead_letters` | `FLOWYARD_METRICS_REFRESH_INTERVAL` (default 5 s) | Index-only scans of partial indexes that hold just the active rows (`ix_task_instance_active_state`, `ix_run_active_state`, migration V8), so the cost follows the work in flight; the dead-letter count reads the queue itself, which shrinks on requeue. |
+| `flowyard_workers` | `FLOWYARD_METRICS_REFRESH_INTERVAL` (default 5 s) | Reads the two small registry tables, one row per worker process of the last hour. |
 | `flowyard_tasks` for `SUCCEEDED`, `DEAD`, `CANCELLED`, `UPSTREAM_FAILED`; `flowyard_runs` for `SUCCEEDED`, `FAILED`, `CANCELLED` | `FLOWYARD_METRICS_TERMINAL_REFRESH_INTERVAL` (default 60 s) | Exact counts that scan the history; they may lag by up to the interval. |
 
 The active series are what queue-depth alerts and dashboards use and are at most one short interval old. For
 throughput, prefer `rate(flowyard_claimed_tasks_total[...])` over differences of the terminal gauges, which move in
 steps of the slower interval. Both schedules run once when a term begins. A failed refresh keeps the last values.
+
+The registry tables are `UNLOGGED`: they are empty after a crash of the database server and after a failover to a
+standby. A remote worker registers again only when a claim tells it that its session is gone, and it claims only with a
+free slot; its heartbeats go on meanwhile and do not bring it back. `flowyard_workers` therefore misses a worker whose
+slots are all busy until its next claim, which takes as long as its shortest running task. An idle worker is back within
+seconds. An alert on this gauge needs a `for` longer than the usual tasks, or a second look at
+`flowyard_worker_slots_busy`, which the workers export themselves.
+
+The gauge and `GET /workers` judge a session by the `flowyard.worker-api.heartbeat-interval` of the replica that reads it,
+so set the same interval on all replicas, also on those whose worker API is off.
 
 ### Worker
 
@@ -125,6 +137,9 @@ sum by (kind) (rate(flowyard_retries_scheduled_total[1m]))
 
 # Dead-letter queue size
 max(flowyard_dead_letters)
+
+# Live workers by kind (leader-only gauge)
+max by (worker_kind) (flowyard_workers)
 
 # Throughput (claims per second) and its split by worker
 sum(rate(flowyard_claimed_tasks_total[1m]))

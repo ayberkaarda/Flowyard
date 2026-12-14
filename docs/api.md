@@ -81,6 +81,7 @@ unexpired tickets exist (`429` beyond); when the database cannot be reached, iss
 | `POST /chaos/database/stall?seconds=5` | `202` `{id, kind, target, seconds, ts}`; `404` when chaos is off |
 | `GET /internals/claim-plan` | Plan of the claim query, see [Internals](#internals-get-internalsclaim-plan) |
 | `GET /cluster` | Control-plane replicas, leader and term, see [Cluster](#cluster) |
+| `GET /workers` | `{sampledAt, truncated, workers}`: worker processes, their state and what they hold, see [Workers](#workers) |
 | `/triggers...`, `POST /hooks/{triggerId}` | Cron and webhook triggers, see [Triggers](#triggers) |
 
 ### Dry run
@@ -257,6 +258,53 @@ streamed as `chaos.injected`.
 
 A dashboard reads `/cluster` when a stream opens, on `leader.changed` and every 5 s. An API without the endpoint
 answers `404`.
+
+### Workers
+
+`GET /workers` (operator token, operator port) lists the worker processes the database knows
+([ADR 0012](adr/0012-polyglot-worker.md#worker-registry-get-workers)):
+
+```json
+{"sampledAt": "2026-12-14T10:15:30.123Z", "truncated": false, "workers": [
+  {"workerId": "compose:go-1", "connection": "worker-api", "kind": "go", "version": "0.12.0",
+   "credential": "compose", "state": "live", "duplicateId": false, "concurrency": 8, "runningTasks": 3,
+   "handlers": ["collect", "echo", "fail.randomly", "sleep"], "handlerCount": 4, "startedAt": "...",
+   "lastSeenAt": "...", "lastSeenAgoMillis": 4200, "expiresAfterMillis": 30000, "endedAt": null},
+  {"workerId": "worker-1", "connection": "database", "kind": null, "version": null, "credential": null,
+   "state": "unregistered", "duplicateId": false, "concurrency": null, "runningTasks": 2, "handlers": null,
+   "handlerCount": null, "startedAt": null, "lastSeenAt": null, "lastSeenAgoMillis": null, "expiresAfterMillis": null, "endedAt": null}]}
+```
+
+| `state` | Meaning |
+|---|---|
+| `live` | Seen within `expiresAfterMillis`. |
+| `lost` | Not seen for longer, without having said goodbye (killed, paused or cut off). It turns `live` again when it is heard from, and is listed for 15 minutes otherwise. |
+| `ended` | Ended its registration itself, at `endedAt`. Listed for 15 minutes. |
+| `unregistered` | Holds `RUNNING` tasks, but the registry has no row to show for it: a Java worker, or a busy remote worker after a database crash or failover, until its next claim. Everything the registry would supply is `null`. |
+
+- **Who is registered.** Remote workers are, through their session. Java workers do not report themselves yet: one is
+  listed as `unregistered` while it holds tasks and is absent while it is idle, so a missing Java worker does not mean
+  that it is down.
+- `connection`: `worker-api` for remote workers, `database` for workers that use PostgreSQL directly. It follows from
+  where the worker is known, never from what it says. For remote workers `kind` and `version` are labels they chose.
+- `handlers`: the first 50 names in sorted order; `handlerCount` is how many the worker registered.
+- `expiresAfterMillis`: the silence after which the worker counts as lost; three heartbeat intervals for a session, by the
+  `flowyard.worker-api.heartbeat-interval` of the replica that answers, so all replicas need the same one.
+  Compare it with `lastSeenAgoMillis`: both are measured on the database's clock, so a client needs no synchronised one.
+- `runningTasks`: the `RUNNING` tasks stored under the worker id, those of a lost worker included until the reaper takes
+  them back. It is `null` when they could not be counted, for example during a [database stall](#chaos): the count waits
+  at most 500 ms for the table's lock and runs at most 1 s. Unregistered workers are missing from that answer.
+- `duplicateId`: `true` when more than one live process reports this id. Each has its own entry, and `runningTasks` is the
+  same in all of them, because a task stores the id only.
+- A lost or ended process is left out once a process with the same id that started later is live (a restart), and so is
+  a session that another one replaced.
+- Order: live, unregistered, lost, ended; in each of them workers of the database first, then by `workerId`. At most 100
+  registered entries per credential (its live ones first), so one credential with many instances does not push the other
+  workers out, and at most 500 in all. `truncated` says that there were more.
+- `503` `unavailable` when the registry cannot be read. Its query may run for 1 s; the count follows with the times above,
+  and an answer that had to be cut can need one more query of up to 1 s. Each of them first needs a connection of the API's
+  pool, for which it waits up to the pool's `connection-timeout` (30 s by default), so with the pool used up the answer
+  can take that much longer. A rolled-back or older API answers `404`.
 
 ### Worker credentials
 

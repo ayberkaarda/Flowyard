@@ -2,6 +2,7 @@ package dev.flowyard.api.observability;
 
 import dev.flowyard.api.leader.LeaderTask;
 import dev.flowyard.api.leader.Term;
+import dev.flowyard.api.workers.WorkerRegistry;
 import dev.flowyard.common.RunState;
 import dev.flowyard.common.TaskState;
 import io.micrometer.core.instrument.Gauge;
@@ -20,14 +21,15 @@ import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
 
 /**
- * Gauges read from the database: {@code flowyard.tasks{state}}, {@code flowyard.runs{state}} and
- * {@code flowyard.dead.letters}. Scrapes only read memory; the values are refreshed on two schedules:
+ * Gauges read from the database: {@code flowyard.tasks{state}}, {@code flowyard.runs{state}},
+ * {@code flowyard.dead.letters} and {@code flowyard.workers{worker_kind}}. Scrapes only read memory; the values are
+ * refreshed on two schedules:
  *
  * <ul>
  *   <li>active states (tasks {@code PENDING}, {@code READY}, {@code RUNNING}, {@code FAILED_RETRYABLE}; runs
- *       {@code PENDING}, {@code RUNNING}) and the dead-letter queue every {@code flowyard.metrics.refresh-interval}
- *       (default 5 s). The counts read the partial indexes of migration V8, whose size follows the work in flight,
- *       not the history;</li>
+ *       {@code PENDING}, {@code RUNNING}), the dead-letter queue and the live workers every
+ *       {@code flowyard.metrics.refresh-interval} (default 5 s). The task and run counts read the partial
+ *       indexes of migration V8, whose size follows the work in flight, not the history;</li>
  *   <li>terminal states (tasks {@code SUCCEEDED}, {@code DEAD}, {@code CANCELLED}, {@code UPSTREAM_FAILED}; runs
  *       {@code SUCCEEDED}, {@code FAILED}, {@code CANCELLED}) every
  *       {@code flowyard.metrics.terminal-refresh-interval} (default 60 s). These counts grow with the history and
@@ -71,15 +73,18 @@ public class StateGauges implements LeaderTask {
     private final Map<TaskState, AtomicLong> tasks = new EnumMap<>(TaskState.class);
     private final Map<RunState, AtomicLong> runs = new EnumMap<>(RunState.class);
     private final AtomicLong deadLetters = new AtomicLong();
+    private final WorkerRegistry workerRegistry;
+    private final Map<String, AtomicLong> workers = new HashMap<>();
     private final List<Meter> registered = new ArrayList<>();
     private volatile long nextTerminalRefresh;
     private volatile boolean terminalDue = true;
 
-    public StateGauges(JdbcClient jdbc, MeterRegistry registry,
+    public StateGauges(JdbcClient jdbc, MeterRegistry registry, WorkerRegistry workerRegistry,
             @Value("${flowyard.metrics.refresh-interval:5s}") Duration refreshInterval,
             @Value("${flowyard.metrics.terminal-refresh-interval:60s}") Duration terminalRefreshInterval) {
         this.jdbc = jdbc;
         this.registry = registry;
+        this.workerRegistry = workerRegistry;
         this.refreshInterval = refreshInterval;
         this.terminalRefreshNanos = terminalRefreshInterval.toNanos();
         for (TaskState state : TaskState.values()) {
@@ -87,6 +92,9 @@ public class StateGauges implements LeaderTask {
         }
         for (RunState state : RunState.values()) {
             runs.put(state, new AtomicLong());
+        }
+        for (String kind : WorkerRegistry.KIND_LABELS) {
+            workers.put(kind, new AtomicLong());
         }
     }
 
@@ -118,6 +126,10 @@ public class StateGauges implements LeaderTask {
         registered.add(Gauge.builder("flowyard.dead.letters", deadLetters, AtomicLong::get)
                 .description("Rows in the dead-letter queue (refreshed on an interval, exported by the leader only)")
                 .register(registry));
+        workers.forEach((kind, value) -> registered.add(Gauge.builder("flowyard.workers", value, AtomicLong::get)
+                .description("Live worker processes by kind (refreshed on an interval, exported by the leader only)")
+                .tag("worker_kind", kind)
+                .register(registry)));
     }
 
     /** Removes the series: a standby exports none. */
@@ -153,7 +165,7 @@ public class StateGauges implements LeaderTask {
         refreshTerminal();
     }
 
-    /** Reads the counts of the active states and the dead-letter queue. */
+    /** Reads the counts of the active states, the dead-letter queue and the live workers. */
     public void refreshActive() {
         Map<String, Long> taskCounts = countBy(ACTIVE_TASK_COUNTS);
         tasks.forEach((state, value) -> {
@@ -168,6 +180,8 @@ public class StateGauges implements LeaderTask {
             }
         });
         deadLetters.set(jdbc.sql("SELECT count(*) FROM dead_letter").query(Long.class).single());
+        Map<String, Long> workerCounts = workerRegistry.liveByKind();
+        workers.forEach((kind, value) -> value.set(workerCounts.getOrDefault(kind, 0L)));
     }
 
     /** Reads the counts of the terminal states (scans the history). */
