@@ -95,6 +95,11 @@ memory only: the previous snapshot `P` as `xmin`, `xmax` and its in-progress lis
   switches to polling within one short interval after a stream opens. That first poll starts at the last idle
   snapshot, so a new stream may also receive what completed up to one `idle-poll-interval` before it opened, as
   one contiguous stretch in order, never with a gap. Older rows are not owed to a stream that did not exist yet.
+  *Amended:* the reader counts the subscribers again after the idle snapshot returned and drops that snapshot if a
+  stream opened meanwhile; it then polls from the old position at once. Without the second count, a change that
+  completed after the new stream's client had loaded its state, but before the idle snapshot was taken, was in
+  neither and stayed lost. The count is in memory: the idle cost is still one trivial statement per
+  `idle-poll-interval`.
 - **Stall**: if more than `outbox-cleanup-interval / 2` passed between the starts of two successful polls
   (monotonic clock), publish `stream.resync` after the batch. Any error closes the connection and takes the
   reconnect path.
@@ -234,7 +239,8 @@ real PostgreSQL 16, driving the reader's poll by hand where steps are named:
    concurrently do not block or deadlock.
 9. No subscriber: rows are not fetched or dispatched and the cursor moves; a stream opened afterwards receives
    the next event within the short interval, nothing that completed more than one idle interval before it
-   opened, and what it does receive from before is a contiguous, ordered stretch without a gap.
+   opened, and what it does receive from before is a contiguous, ordered stretch without a gap. A stream that opens
+   while the idle snapshot is being taken receives what completes after its client's load.
 10. Two readers on one database both deliver every event with per-row order.
 11. Contract: for each event type the published name and JSON fields equal the documented ones (golden
     payloads), including `truncated` for a long log line and a long error.
