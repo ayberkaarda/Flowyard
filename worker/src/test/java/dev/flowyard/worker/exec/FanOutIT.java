@@ -188,6 +188,23 @@ class FanOutIT extends ExecutionIT {
     }
 
     @Test
+    void theCompletionHookCountsTheChildrenAndAJoinThatIsReadyAtOnce() {
+        List<Integer> readied = new ArrayList<>();
+        TaskStore hooked = new TaskStore(client, plainTx) {
+            @Override
+            protected void completing(ClaimedTask task, int count) {
+                readied.add(count);
+            }
+        };
+        for (String items : List.of("[1, 2, 3]", "[]")) {
+            UUID runId = createFanOutRun(List.of(Spec.of("list", "echo", "{}"), Spec.of("join", "collect", "{}")),
+                    List.of(FanOutDef.of("resize", "list", "echo", "join")), Retry.NONE);
+            assertThat(hooked.succeed(claimOwn(runId, 1).getFirst(), "{\"items\": " + items + "}")).isTrue();
+        }
+        assertThat(readied).containsExactly(3, 1);
+    }
+
+    @Test
     void anEmptyListOfTheLastTaskWithoutAJoinFinishesTheRunInThePostCommitCheck() {
         UUID runId = createFanOutRun(List.of(Spec.of("list", "echo", "{}")),
                 List.of(FanOutDef.of("resize", "list", "echo")), Retry.NONE);
