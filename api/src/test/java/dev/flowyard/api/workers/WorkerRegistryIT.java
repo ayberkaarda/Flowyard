@@ -183,8 +183,10 @@ class WorkerRegistryIT {
             assertThat(full.truncated()).isFalse();
         });
 
+        // Two rows too many, so the last one is not even read. It is lost and still holds a task, but it has a row: it
+        // must not come back as unregistered.
         process("zz-lost", 100, 60, null);
-        // Lost, cut from the answer, and still holding a task: it has a row, so it is not unregistered.
+        process("zy-lost", 100, 60, null);
         runningTasks("zz-lost", 1);
         runningTasks("unknown", 1);
 
