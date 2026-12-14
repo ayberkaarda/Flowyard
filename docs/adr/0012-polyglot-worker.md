@@ -851,8 +851,10 @@ report interval and the time it was last seen. It is `UNLOGGED`, because a repor
 version is the `Implementation-Version` of the boot jar's manifest. Its lifecycle phase is one below the claim loop's:
 it stops after the last task is done, so a draining worker stays `live`, and then sets `ended_at`.
 
-The registry must never cost a task. A report uses the worker's pool for one statement of at most 2 s, which is less
-than the pool's connection timeout, so `requiredPoolSize` stays as it is. A missing table (a worker newer than the
+The registry must never cost a task. A report uses the worker's pool for one statement, so `requiredPoolSize` stays
+as it is. While the server answers, the statement is cancelled after 2 s, which is less than the pool's default connection
+timeout (5 s); when the network is gone, the connection is held until the socket timeout (10 s), like every other one in
+use then. A missing table (a worker newer than the
 schema), a lost database or a full pool is logged once a minute and the next report tries again. Shutdown waits 2 s for
 the goodbye at most; without it the worker shows as `lost`. A worker older than the registry shows as `unregistered`
 while it holds tasks.

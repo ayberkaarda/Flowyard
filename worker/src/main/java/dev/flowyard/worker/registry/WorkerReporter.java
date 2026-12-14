@@ -19,9 +19,12 @@ import org.springframework.jdbc.core.JdbcTemplate;
  *
  * <p>The registry is for people to look at; running tasks never depends on it. Every failure (no table because the
  * schema is older than this worker, no database, no free connection) is logged at most once a minute and the next
- * report tries again. Nothing waits for a report except {@link #stop()}, for at most {@link #STOP_WAIT}. A report
- * borrows one pool connection for one statement of at most {@link #STATEMENT_TIMEOUT_SECONDS}, less than the pool's
- * connection timeout, so a task that needs the connection meanwhile gets it in time.
+ * report tries again. Nothing waits for a report except {@link #stop()}, for at most {@link #STOP_WAIT}.
+ *
+ * <p>A report borrows one pool connection for one statement. A server that answers ends it after
+ * {@link #STATEMENT_TIMEOUT_SECONDS} at the latest, sooner than the pool's default connection timeout (5 s), so a task
+ * that waits for that connection still gets it. The limit is a cancel request: when the network is gone it does not
+ * arrive, and the connection is held until the driver's socket timeout (10 s), like every other one in use then.
  */
 public final class WorkerReporter implements SmartLifecycle {
 
