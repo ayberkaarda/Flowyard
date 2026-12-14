@@ -379,7 +379,7 @@ needs; then:
 |---|---|
 | `succeeded` | Recorded now, or already recorded by an earlier identical call (`replayed: true`). |
 | `retry_scheduled`, `dead` | The output was refused (U+0000, an invalid fan-out list, a value the database rejects) or the deadline had passed, and a failed attempt was recorded with the Java worker's message; `retryInMillis`, `error`. |
-| `released` | The database failed while recording; the task was handed back without spending the attempt (`RELEASE_UNRECORDED`, the Java worker's limit of 3 and its delays). |
+| `released` | The database failed while recording, or no connection of the worker API's pool was free for the transaction; the task was handed back without spending the attempt (`RELEASE_UNRECORDED`, the Java worker's limit of 3 and its delays). |
 | `cancelled`, `lease_lost` | Nothing written. |
 
 `recordMillis` (the completion transaction's duration) feeds the worker's `flowyard_task_completion_seconds`. An

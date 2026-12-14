@@ -14,6 +14,7 @@ import org.springframework.dao.DataAccessException;
 import org.springframework.http.HttpStatus;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.TransactionException;
 import org.springframework.transaction.support.TransactionTemplate;
 import org.springframework.web.server.ResponseStatusException;
 
@@ -92,8 +93,8 @@ class ClaimPlanService {
                         root.path("Planning Time").asDouble(), root.path("Execution Time").asDouble(),
                         Instant.now(), fair ? "fair" : "fifo", fair ? lanesWalked(root.path("Plan")) : null);
             });
-        } catch (DataAccessException e) {
-            // A held table lock (for example a chaos stall) or a slow database: try again later.
+        } catch (DataAccessException | TransactionException e) {
+            // A held table lock (for example a chaos stall), a slow database or no free connection: try again later.
             throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE,
                     "the claim plan could not be captured now (database busy); retry later");
         } finally {
