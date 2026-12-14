@@ -152,6 +152,8 @@ class FailurePlanIT extends StatementPlans {
     private void assertCost(String what, String sql, String mode, Case c, long limit, int read) throws Exception {
         JsonNode plan = explain(sql, mode, c.runId(), c.key());
         assertThat(buffers(plan)).as("%s: %s%n%s", what, sql, plan).isLessThan(limit);
+        // From this estimate on PostgreSQL compiles the query first (jit_above_cost), which takes 100 ms and more.
+        assertThat(plan.path("Total Cost").asDouble()).as("%s: estimated cost%n%s", what, plan).isLessThan(100_000);
         // Buffers do not show everything: a join of two lists in memory compares rows without reading a page.
         List<JsonNode> nodes = new ArrayList<>();
         collect(plan, nodes);
