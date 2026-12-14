@@ -55,8 +55,8 @@ is started again by Docker (exit status 137).
 No Docker socket is involved anywhere: the worker halts itself on request.
 
 Only live workers can be targeted. Every 5 s a worker's poller upserts its id and incarnation into `chaos_worker`
-(not while a kill for it is pending); a worker that reported within the last 15 s is live. `GET /chaos` lists them
-with `incarnation` and `busySlots`, the number of tasks they hold a live lease on. An unknown or stale id is `404`, and
+(not while a kill for it is pending, and a worker that halts removes its own row); a worker that reported within the
+last 15 s is live. `GET /chaos` lists them with `incarnation` and `busySlots`, the number of tasks they hold a live lease on. An unknown or stale id is `404`, and
 so is a second kill of a worker that was just killed: it is no target until its restart reports a new incarnation,
 which can then be killed by a new request. Repeated kills therefore cannot keep a worker in a crash loop.
 

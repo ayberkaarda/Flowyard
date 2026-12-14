@@ -47,9 +47,18 @@ public final class ChaosCommandPoller {
     private static final Logger log = LoggerFactory.getLogger(ChaosCommandPoller.class);
     private static final long LOG_EVERY_NANOS = Duration.ofMinutes(1).toNanos();
 
+    /**
+     * Takes the command and, with a live one, the presence row of the incarnation it halts. The kill removed that row
+     * already, but a report that overlapped it did not see the command yet and wrote the row again.
+     */
     static final String TAKE_COMMAND = """
-            DELETE FROM chaos_command WHERE worker_id = ?
-            RETURNING kind, incarnation = ? AS mine, expires_at > now() AS live""";
+            WITH taken AS (
+                DELETE FROM chaos_command WHERE worker_id = ?
+                RETURNING worker_id, kind, incarnation, expires_at > now() AS live),
+            gone AS (
+                DELETE FROM chaos_worker w USING taken
+                WHERE w.worker_id = taken.worker_id AND w.incarnation = taken.incarnation AND taken.live)
+            SELECT kind, incarnation = ? AS mine, live FROM taken""";
     static final String REPORT = """
             INSERT INTO chaos_worker (worker_id, incarnation, last_seen)
             SELECT ?, ?, now()
