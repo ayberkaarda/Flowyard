@@ -138,9 +138,9 @@ on an otherwise idle machine.
   (`TaskStore.succeed` without fan-out: `LOCK_COMPLETION`, `COMPLETE_SUCCEEDED`, `PROMOTE_CHILDREN`;
   `RunCancellation.cancel`; `DeadLetters.requeue`) in one psql transaction; cancel and requeue start with
   `set_config('flowyard.history_cause', ...)` like the branch does. The elapsed time is the sum of psql's
-  `\timing` over `BEGIN` .. `COMMIT`. The wide promotion takes its three statements from the `ExecutionSql.java` of the
-  tree under test, so a baseline is measured with its own SQL. The SQL of cancel and requeue is copied into
-  `scripts/bench/gate.sh`: when those Java statements change, change it there too.
+  `\timing` over `BEGIN` .. `COMMIT`. The wide promotion and the requeue take their statements from the
+  `ExecutionSql.java` of the tree under test, so a baseline is measured with its own SQL. The SQL of the cancel is
+  copied into `scripts/bench/gate.sh`: when those Java statements change, change it there too.
 - Smaller sizes for a quick check: `--repeat 1 --gate-tasks "100 400" --parallel-runs 4 --parallel-tasks 100
   --rare-children 200 --rare-tasks 1000`.
 

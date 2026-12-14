@@ -315,10 +315,12 @@ rare_settle() {
 }
 
 # Runs the timed script on stdin; prints "elapsed ms|check" (sum of \timing over BEGIN..COMMIT, and the
-# verification line printed after it).
+# verification line printed after it). A script that fails has no time: psql stops at the first error, and the
+# statements before it would pass for a fast transaction.
 rare_timed() { # psql args...
   local out
-  out="$(psql_script "$@")"
+  out="$(psql_script "$@")" || return 1
+  grep -q '^CHECK' <<<"$out" || return 1
   awk -F'|' '/^Time: / { split($0, t, " "); ms += t[2]; next } /^CHECK/ { check = $0 }
     END { printf "%.2f|%s\n", ms, check }' <<<"$out"
 }
@@ -332,7 +334,7 @@ java_sql() { # constant name
     on { last = sub(/""";$/, ""); print; if (last) exit }')"
   [ -n "$text" ] || { echo "statement $1 not found in $file" >&2; return 1; }
   printf '%s;\n' "$text" | sed -E -e "s/:runId\b/:'run'/g" -e "s/:taskKey\b/:'key'/g" -e "s/:leaseToken\b/:'token'/g" \
-    -e "s/:output\b/:'output'/g" -e "s/:id\b/:'id'/g"
+    -e "s/:output\b/:'output'/g" -e "s/:id\b/:'id'/g" -e "s/:taskId\b/:'task'/g"
 }
 
 # (a) TaskStore.succeed without fan-out: LOCK_COMPLETION, COMPLETE_SUCCEEDED, PROMOTE_CHILDREN.
@@ -395,59 +397,37 @@ SQL
 }
 
 # (c) DeadLetters.requeue: TASK_RUN, LOCK_RUN, LOCK_OPEN_TASKS, state read, LOCK_DEAD_LETTERED, REQUEUE_TASK,
-# DELETE_DEAD_LETTER, RESET_UPSTREAM_FAILED_DESCENDANTS, UPSTREAM_FAILED_RUN (until 0: once here), REOPEN_RUN,
-# INSERT_LOG_LOCKED, the two reads after it.
+# DELETE_DEAD_LETTER, RESET_UPSTREAM_FAILED_DESCENDANTS, UPSTREAM_FAILED_RUN (changes nothing here, and is
+# issued once by versions that repeat it until it does), REOPEN_RUN, INSERT_LOG_LOCKED, the two reads after it.
 rare_requeue() { # run root
-  rare_timed -v run="$1" -v task="$2" <<'SQL'
-\o /dev/null
-\timing on
+  local name text stmt=
+  # As above: a statement that cannot be read stops the case.
+  for name in LOCK_OPEN_TASKS LOCK_DEAD_LETTERED REQUEUE_TASK RESET_UPSTREAM_FAILED_DESCENDANTS UPSTREAM_FAILED_RUN \
+    REOPEN_RUN; do
+    text="$(java_sql "$name")" || return 1
+    stmt+="$text"$'\n'
+    case "$name" in
+      LOCK_OPEN_TASKS) stmt+="SELECT state FROM run WHERE id = :'run';"$'\n' ;;
+      REQUEUE_TASK) stmt+="DELETE FROM dead_letter WHERE task_instance_id = :'task';"$'\n' ;;
+    esac
+  done
+  rare_timed -v run="$1" -v task="$2" -v key=d0 <<SQL
+\\o /dev/null
+\\timing on
 BEGIN;
 SELECT set_config('flowyard.history_cause', 'REQUEUE', true);
 SELECT t.run_id, r.state AS run_state
 FROM task_instance t JOIN run r ON r.id = t.run_id
 WHERE t.id = :'task';
 SELECT id FROM run WHERE id = :'run' FOR NO KEY UPDATE;
-SELECT id FROM task_instance
-WHERE run_id = :'run' AND state <> 'SUCCEEDED'
-ORDER BY id
-FOR NO KEY UPDATE;
-SELECT state FROM run WHERE id = :'run';
-SELECT t.task_key, t.attempt FROM task_instance t
-WHERE t.id = :'task' AND t.state = 'DEAD'
-  AND EXISTS (SELECT 1 FROM dead_letter d WHERE d.task_instance_id = t.id)
-FOR UPDATE;
-UPDATE task_instance
-SET state = 'READY', attempt = 0, release_count = 0, available_at = now(), error = NULL, output = NULL,
-    lease_until = NULL, lease_token = NULL, worker_id = NULL, updated_at = now()
-WHERE id = :'task' AND state = 'DEAD';
-DELETE FROM dead_letter WHERE task_instance_id = :'task';
-WITH RECURSIVE descendants(task_key) AS (
-    SELECT e.child_key FROM task_edge e WHERE e.run_id = :'run' AND e.parent_key = 'd0'
-    UNION
-    SELECT e.child_key FROM task_edge e JOIN descendants d ON e.parent_key = d.task_key
-    WHERE e.run_id = :'run')
-UPDATE task_instance t
-SET state = 'PENDING', updated_at = now()
-WHERE t.run_id = :'run' AND t.state = 'UPSTREAM_FAILED'
-  AND t.task_key IN (SELECT task_key FROM descendants);
-UPDATE task_instance c
-SET state = 'UPSTREAM_FAILED', updated_at = now()
-WHERE c.run_id = :'run' AND c.state IN ('PENDING', 'READY')
-  AND EXISTS (SELECT 1 FROM task_edge e
-              JOIN task_instance p ON p.run_id = e.run_id AND p.task_key = e.parent_key
-              WHERE e.run_id = c.run_id AND e.child_key = c.task_key
-                AND p.state IN ('DEAD', 'UPSTREAM_FAILED'));
-UPDATE run r
-SET state = 'RUNNING', finished_at = NULL
-WHERE r.id = :'run' AND r.state = 'FAILED'
-  AND NOT EXISTS (SELECT 1 FROM task_instance t WHERE t.run_id = r.id AND t.state = 'DEAD');
+$stmt
 INSERT INTO task_log (task_instance_id, attempt, level, message)
 VALUES (:'task', 0, 'INFO', 'requeued from the dead-letter queue after 3 attempts; attempt counter reset');
 SELECT state, attempt FROM task_instance WHERE id = :'task';
 SELECT state FROM run WHERE id = :'run';
 COMMIT;
-\timing off
-\o
+\\timing off
+\\o
 SELECT 'CHECK', (SELECT state FROM run WHERE id = :'run') || ', '
        || count(*) FILTER (WHERE state = 'PENDING') || ' pending' FROM task_instance WHERE run_id = :'run';
 SQL
@@ -459,11 +439,11 @@ gate_rare() { # rep
   [ -n "$rt" ] || { echo "could not create the rare-path fixtures" >&2; exit 1; }
   RARE_META_USED="$meta"
   sql "VACUUM ANALYZE run, task_instance, task_edge, dead_letter" >/dev/null
-  rare_settle; res="$(rare_wide "$wr" "$wp" "$wt")"
+  rare_settle; res="$(rare_wide "$wr" "$wp" "$wt")" || { echo "the wide promotion failed" >&2; exit 1; }
   gadd "rare.wide_promotion_ms" rare "${res%%|*}"; log "rare rep $1: wide promotion ${res%%|*} ms (${res#*|CHECK|})"
-  rare_settle; res="$(rare_cancel "$cr" "$ct")"
+  rare_settle; res="$(rare_cancel "$cr" "$ct")" || { echo "the cancel failed" >&2; exit 1; }
   gadd "rare.cancel_ms" rare "${res%%|*}"; log "rare rep $1: cancel ${res%%|*} ms (${res#*|CHECK|})"
-  rare_settle; res="$(rare_requeue "$rr" "$rt")"
+  rare_settle; res="$(rare_requeue "$rr" "$rt")" || { echo "the requeue failed" >&2; exit 1; }
   gadd "rare.requeue_ms" rare "${res%%|*}"; log "rare rep $1: requeue ${res%%|*} ms (${res#*|CHECK|})"
 }
 
