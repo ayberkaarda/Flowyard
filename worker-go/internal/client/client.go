@@ -128,6 +128,8 @@ type Result struct {
 	MaxAttempts   int    `json:"maxAttempts"`
 	RecordMillis  int64  `json:"recordMillis"`
 	Written       int    `json:"written"`
+	// Readied is the number of tasks a success recorded now made claimable; 0 on a replay and from an older API.
+	Readied int `json:"readied"`
 }
 
 // FanIn is the answer to a fan-in read; FanIn keeps the order of its members.

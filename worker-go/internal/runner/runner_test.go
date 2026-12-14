@@ -31,6 +31,8 @@ type fakeAPI struct {
 	session     *client.Session
 	onLogs      func(ctx context.Context, call logCall) error
 	logCalls    []logCall
+	onClaim     func(n int)
+	onComplete  func(t *client.Task) *client.Result
 }
 
 // logCall is one call of /logs as the API saw it.
@@ -65,8 +67,14 @@ func (f *fakeAPI) End(context.Context) error { f.mu.Lock(); f.ended = true; f.mu
 func (f *fakeAPI) SetSession(string)         {}
 func (f *fakeAPI) Claim(_ context.Context, max int, reconcile bool, held []string) (*client.Claim, error) {
 	f.mu.Lock()
-	defer f.mu.Unlock()
 	f.claims = append(f.claims, claimCall{reconcile, append([]string(nil), held...)})
+	n := len(f.claims)
+	f.mu.Unlock()
+	if f.onClaim != nil {
+		f.onClaim(n)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	if len(f.claimErrs) > 0 {
 		err := f.claimErrs[0]
 		f.claimErrs = f.claimErrs[1:]
@@ -74,9 +82,9 @@ func (f *fakeAPI) Claim(_ context.Context, max int, reconcile bool, held []strin
 			return nil, err
 		}
 	}
-	n := min(max, len(f.tasks))
-	out := f.tasks[:n]
-	f.tasks = f.tasks[n:]
+	take := min(max, len(f.tasks))
+	out := f.tasks[:take]
+	f.tasks = f.tasks[take:]
 	return &client.Claim{Tasks: out, ClaimMillis: []int64{1}}, nil
 }
 func (f *fakeAPI) Heartbeat(_ context.Context, leases []client.Lease) (*client.Heartbeat, error) {
@@ -119,6 +127,9 @@ func (f *fakeAPI) Complete(_ context.Context, t *client.Task, output json.RawMes
 		f.logs = append(f.logs, l.Message)
 	}
 	f.completes = append(f.completes, t.TaskID+"="+string(output))
+	if f.onComplete != nil {
+		return f.onComplete(t), nil
+	}
 	return &client.Result{Result: "succeeded"}, nil
 }
 func (f *fakeAPI) Fail(_ context.Context, t *client.Task, kind, message string, _ []client.LogLine) (*client.Result, error) {

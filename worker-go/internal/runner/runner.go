@@ -82,6 +82,8 @@ type Runner struct {
 	// logSeq: the API recognises repeated log batches by their number.
 	logSeq    atomic.Bool
 	logWindow time.Duration
+	// wake ends the idle wait of the claim loop: a success made tasks claimable.
+	wake chan struct{}
 }
 
 // running is one task in flight.
@@ -111,7 +113,8 @@ var (
 func New(api API, handlers handler.Registry, settings Settings, metrics telemetry.Worker, log *slog.Logger) *Runner {
 	return &Runner{api: api, handlers: handlers, settings: settings, metrics: metrics, log: log, clock: realClock{},
 		held: map[string]*running{}, slots: make(chan struct{}, settings.Concurrency),
-		incarnation: newUUID(), logWindow: logWindow}
+		incarnation: newUUID(), logWindow: logWindow,
+		wake: make(chan struct{}, 1)}
 }
 
 // current is the session of the last registration.
@@ -245,6 +248,11 @@ func (r *Runner) claimLoop(ctx context.Context, stop <-chan struct{}, halt <-cha
 			}
 			break
 		}
+		// This claim finds whatever was made claimable up to now; a later signal is for the next one.
+		select {
+		case <-r.wake:
+		default:
+		}
 		r.mu.Lock()
 		reconcile := r.reconcile
 		held := r.heldIDs()
@@ -259,7 +267,9 @@ func (r *Runner) claimLoop(ctx context.Context, stop <-chan struct{}, halt <-cha
 			if code, stopNow := r.claimFailed(ctx, err, stop); stopNow {
 				return code
 			}
-			idle = r.wait(idle, maxPoll, stop)
+			// Not woken: the API may be overloaded, and the next claim reconciles, which counts against the rate.
+			r.wait(idle, stop, nil)
+			idle = min(idle*2, maxPoll)
 			continue
 		}
 		r.mu.Lock()
@@ -280,8 +290,8 @@ func (r *Runner) claimLoop(ctx context.Context, stop <-chan struct{}, halt <-cha
 		for i := range tasks {
 			r.start(ctx, tasks[i], sent, received)
 		}
-		if len(tasks) == 0 {
-			idle = r.wait(idle, maxPoll, stop)
+		if len(tasks) == 0 && !r.wait(idle, stop, r.wake) {
+			idle = min(idle*2, maxPoll)
 		} else {
 			idle = poll
 		}
@@ -311,12 +321,15 @@ func (r *Runner) claimFailed(ctx context.Context, err error, stop <-chan struct{
 	return 0, false
 }
 
-func (r *Runner) wait(idle, maxPoll time.Duration, stop <-chan struct{}) time.Duration {
+// wait sleeps for idle, or until stop or wake; it reports whether it was woken.
+func (r *Runner) wait(idle time.Duration, stop, wake <-chan struct{}) bool {
 	select {
 	case <-stop:
 	case <-time.After(idle):
+	case <-wake:
+		return true
 	}
-	return min(idle*2, maxPoll)
+	return false
 }
 
 func (r *Runner) releaseSlots(n int) {
@@ -513,6 +526,13 @@ func (r *Runner) complete(run *running, output json.RawMessage) string {
 	case "succeeded":
 		if !res.Replayed {
 			r.metrics.Completion(res.RecordMillis)
+		}
+		if res.Readied > 0 {
+			// The tasks are this worker's to claim, if it has a free slot, without waiting for the next poll.
+			select {
+			case r.wake <- struct{}{}:
+			default:
+			}
 		}
 		return "succeeded"
 	case "retry_scheduled", "dead":
