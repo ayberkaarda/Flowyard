@@ -81,6 +81,25 @@ const ICON_PATHS = {
     </>
   ),
   heartbeat: <path d="M1.5 8.5h3l1.6-3.5 3 7 1.7-3.5h3.7" />,
+  lost: (
+    <>
+      <path d="M1.5 8.5h2.3l1.5-3.7 2.6 7 1.2-3.3" />
+      <path d="M11.9 8.5h.1M14.5 8.5h.1" />
+    </>
+  ),
+  stopped: <rect x="4.2" y="4.2" width="7.6" height="7.6" rx="1.6" />,
+  unregistered: (
+    <>
+      <path d="M5.7 5.9a2.3 2.3 0 1 1 3.3 2.1c-.7.4-1 .8-1 1.6" />
+      <path d="M8 12.3v.1" />
+    </>
+  ),
+  remote: (
+    <>
+      <path d="M2 5.2h10.2M9.6 2.6l2.6 2.6-2.6 2.6" />
+      <path d="M14 10.8H3.8M6.4 8.2l-2.6 2.6 2.6 2.6" />
+    </>
+  ),
   bolt: <path d="M9.5 1 3 9h4.5L6 15l7-8.5H8.5z" />,
   retry: (
     <>
