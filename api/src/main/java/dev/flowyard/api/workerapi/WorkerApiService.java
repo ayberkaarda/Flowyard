@@ -684,16 +684,19 @@ public class WorkerApiService {
     }
 
     /**
-     * Lines counted against an attempt's budget but not written yet. {@code lines}: what to write, ready to be stored;
-     * {@code exhausted}: the budget does not cover the call's lines, {@code lines} holds at most the one that says so.
+     * Lines counted against an attempt's budget and the credential's line rate but not written yet. {@code lines}: what
+     * to write, ready to be stored; {@code exhausted}: the budget does not cover the call's lines, {@code lines} holds
+     * at most the one that says so; {@code release}: undoes the counting.
      */
-    private record Reserved(List<LogLine> lines, boolean exhausted, AtomicInteger count, int taken) {
+    private record Reserved(List<LogLine> lines, boolean exhausted, Runnable release) {
 
-        /** The lines were not written: the attempt may use their share of the budget again. */
+        static Reserved nothing(boolean exhausted) {
+            return new Reserved(List.of(), exhausted, () -> { });
+        }
+
+        /** The lines were not written by this call: the attempt and the credential may write as many again. */
         void giveBack() {
-            if (taken > 0) {
-                count.addAndGet(-taken);
-            }
+            release.run();
         }
     }
 
@@ -705,7 +708,7 @@ public class WorkerApiService {
      */
     private Reserved reserve(Session session, ClaimedTask task, List<LogLine> lines) {
         if (lines == null || lines.isEmpty()) {
-            return new Reserved(List.of(), false, null, 0);
+            return Reserved.nothing(false);
         }
         AtomicInteger count = logLines.computeIfAbsent(task.leaseToken(), t -> new AtomicInteger());
         int budget = properties.maxLogLinesPerAttempt();
@@ -713,16 +716,17 @@ public class WorkerApiService {
         // sees the lines of the others and only one of them gets the free ones.
         int before = count.getAndUpdate(n -> n + lines.size() <= budget ? n + lines.size() : budget + 1);
         if (before > budget) {
-            return new Reserved(List.of(), true, null, 0);
+            return Reserved.nothing(true);
         }
         boolean fits = before + lines.size() <= budget;
         List<LogLine> toWrite = fits ? lines
                 : List.of(new LogLine("WARN", "log budget of " + budget + " lines exhausted"));
         int reserved = fits ? lines.size() : budget + 1 - before;
         int charged = Math.min(toWrite.size(), Math.max(0, before + toWrite.size() - FREE_LOG_LINES));
-        long wait = charged == 0 ? 0 : logRates.computeIfAbsent(session.credential(),
+        WorkerAuthFilter.TokenBucket rate = logRates.computeIfAbsent(session.credential(),
                 c -> new WorkerAuthFilter.TokenBucket(properties.maxLogLinesPerSecond(),
-                        2.0 * properties.maxLogLinesPerSecond())).tryTake(charged);
+                        2.0 * properties.maxLogLinesPerSecond()));
+        long wait = charged == 0 ? 0 : rate.tryTake(charged);
         if (wait > 0) {
             count.addAndGet(-reserved);
             metrics.rejected("log_rate");
@@ -730,7 +734,10 @@ public class WorkerApiService {
                     "over the credential's task log line rate", wait);
         }
         return new Reserved(toWrite.stream().map(l -> new LogLine(l.level(), storable(l.message()))).toList(), !fits,
-                count, reserved);
+                () -> {
+                    count.addAndGet(-reserved);
+                    rate.giveBack(charged);
+                });
     }
 
     /** A message as it can be stored, within the length limit; never half of a character beyond U+FFFF at its end. */
@@ -743,7 +750,7 @@ public class WorkerApiService {
         return text.substring(0, end);
     }
 
-    /** Writes reserved lines in a statement of their own; the budget gets them back unless this call stored them. */
+    /** Writes reserved lines in a statement of their own; they are given back unless this call stored them. */
     private Batch write(Session session, ClaimedTask task, Reserved reserved, Integer seq) {
         if (reserved.lines().isEmpty()) {
             return Batch.WRITTEN;

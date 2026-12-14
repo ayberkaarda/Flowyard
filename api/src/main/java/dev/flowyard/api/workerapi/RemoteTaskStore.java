@@ -8,7 +8,6 @@ import dev.flowyard.worker.exec.ClaimedTask;
 import dev.flowyard.worker.exec.FanOutPlanner;
 import dev.flowyard.worker.exec.TaskStore;
 import java.time.Duration;
-import java.util.ArrayList;
 import java.util.List;
 import java.util.function.Supplier;
 import org.slf4j.Logger;
@@ -31,6 +30,8 @@ final class RemoteTaskStore extends TaskStore {
         private final String workerId;
         private List<LogLine> lines;
         private boolean linesWritten;
+        /** What the completion transaction inserted; counts once it has committed. */
+        private boolean linesInserted;
         private int readied;
 
         /** @param lines the lines to write with the outcome, ready to be stored */
@@ -74,7 +75,7 @@ final class RemoteTaskStore extends TaskStore {
         Call call = current.get();
         if (recorded && call != null) {
             // Only now: the hook runs before the commit, and again when the transaction is retried.
-            call.linesWritten = true;
+            call.linesWritten = call.linesInserted;
         }
         return recorded;
     }
@@ -86,9 +87,8 @@ final class RemoteTaskStore extends TaskStore {
             return;
         }
         call.readied = readied;
-        List<LogLine> lines = new ArrayList<>(call.lines);
-        lines.add(new LogLine("INFO", "attempt " + task.attempt() + " succeeded"));
-        receipts.insertWithOutcome(task, lines);
+        call.linesInserted = receipts.insertWithOutcome(task, call.lines,
+                new LogLine("INFO", "attempt " + task.attempt() + " succeeded"));
     }
 
     @Override

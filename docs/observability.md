@@ -78,7 +78,7 @@ meters. All histograms publish buckets (`_bucket`, `_count`, `_sum`), so quantil
 | `flowyard_leader_epoch` | gauge | Epoch of the current term, 0 on a standby; `max` is the cluster's epoch. |
 | `flowyard_leader_acquisitions_total` | counter | Terms this replica started. |
 | `flowyard_leader_losses_total{reason}` | counter | Terms it lost: `connection`, `deposed`, `shutdown`. |
-| `flowyard_leader_loop_last_pass_timestamp_seconds{loop}` | gauge | Unix time of the last finished pass of `reaper`, `sweep`, `outbox-cleaner`, `gauges` on this replica (a series appears with the loop's first pass). |
+| `flowyard_leader_loop_last_pass_timestamp_seconds{loop}` | gauge | Unix time of the last finished pass of `reaper`, `sweep`, `outbox-cleaner`, `gauges`, `worker-receipts` (old receipts of worker API calls) on this replica (a series appears with the loop's first pass). |
 
 The control-plane labels are `instance_id` and `loop` because Prometheus owns `instance` and `job`.
 

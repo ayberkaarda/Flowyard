@@ -144,6 +144,22 @@ class WorkerApiProtectionIT extends WorkerApiITBase {
         assertThat(limited.headers().firstValue("Retry-After")).isPresent();
     }
 
+    /** A repeated batch writes nothing, so it must not use up the rate of the credential's other tasks. */
+    @Test
+    void aReplayedBatchGivesItsLinesBackToTheLineRate() {
+        WorkerClient client = registered("again", 1);
+        JsonNode task = claimTaskOf(client, startOneTask("echo", "1", null));
+        assertThat(client.logs(task, 1, java.util.Collections.nCopies(10, "free")).result()).isEqualTo("written");
+        List<String> four = java.util.Collections.nCopies(4, "charged");
+        assertThat(client.logs(task, 2, four).result()).isEqualTo("written");
+        // 6 of the burst of 10 are left, and 5 per second come back: without a refund the rate refuses a few of these.
+        for (int i = 0; i < 20; i++) {
+            Response again = client.logs(task, 2, four);
+            assertThat(again.status()).isEqualTo(200);
+            assertThat(again.body().path("replayed").asBoolean()).isTrue();
+        }
+    }
+
     /** Calls at the same time share the attempt's 10 free lines; they do not get 10 each. */
     @Test
     void parallelLogCallsOfOneAttemptShareItsFreeLines() throws Exception {
