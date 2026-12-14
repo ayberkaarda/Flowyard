@@ -1,4 +1,4 @@
-import type { QueryClient } from '@tanstack/react-query';
+import { hashKey, type QueryClient, type QueryKey } from '@tanstack/react-query';
 import { chaosKeys } from '../api/chaos';
 import { clusterKeys } from '../api/cluster';
 import { keys } from '../api/queries';
@@ -22,6 +22,7 @@ import {
   logLineFromEvent,
   mergeLogLines,
 } from './merge';
+import { readAgain } from './readAgain';
 
 /** Runs with at least this many tasks get their live updates folded in once per animation frame. */
 export const LARGE_RUN_TASKS = 200;
@@ -45,6 +46,11 @@ export function createDispatcher(client: QueryClient) {
     if (listRefetch) return;
     listRefetch = setTimeout(() => {
       listRefetch = null;
+      if (client.isFetching({ queryKey: keys.runsAll }) > 0) {
+        // Wait for the read on its way rather than restart it, or a busy stream would starve a slow list.
+        refetchLists();
+        return;
+      }
       void client.invalidateQueries({ queryKey: keys.runsAll });
     }, 250);
   };
@@ -57,7 +63,8 @@ export function createDispatcher(client: QueryClient) {
       if (!result.known) seen.unknown = true;
       return result.page;
     });
-    if (seen.unknown) refetchLists();
+    // An answer on its way may be older than this event and would undo it.
+    if (seen.unknown || client.isFetching({ queryKey: keys.runsAll }) > 0) refetchLists();
   };
 
   // A task.state_changed for a task the cached run does not hold (a snapshot read just before a
@@ -83,21 +90,32 @@ export function createDispatcher(client: QueryClient) {
     refetchRun(event.runId);
   };
 
-  // Updates of a large run are queued and applied together once per frame; small runs apply at once.
+  const isReading = (queryKey: QueryKey) => client.getQueryState(queryKey)?.fetchStatus === 'fetching';
+
+  // Events of a run wait while the run is being read, and are folded into the answer. Applied at
+  // once they would land on a state with a gap before it (the events between two streams), showing a
+  // task running next to a parent that had not ended, or be undone by an answer older than they are.
+  // Updates of a large run are also queued, and applied together once per frame.
   const queued = new Map<string, RunUpdate[]>();
   let frameScheduled = false;
+  const applyQueued = (runId: string) => {
+    const updates = queued.get(runId);
+    if (!updates) return;
+    queued.delete(runId);
+    client.setQueryData<RunDetail>(keys.run(runId), (run) => run && updates.reduce((r, update) => update(r), run));
+  };
   const flush = () => {
     frameScheduled = false;
-    const batches = [...queued.entries()];
-    queued.clear();
-    for (const [runId, updates] of batches) {
-      client.setQueryData<RunDetail>(keys.run(runId), (run) => run && updates.reduce((r, update) => update(r), run));
-    }
+    for (const runId of [...queued.keys()]) if (!isReading(keys.run(runId))) applyQueued(runId);
   };
   const updateRun = (runId: string, update: RunUpdate) => {
     const waiting = queued.get(runId);
     if (waiting) {
       waiting.push(update);
+      return;
+    }
+    if (isReading(keys.run(runId))) {
+      queued.set(runId, [update]);
       return;
     }
     const cached = client.getQueryData<RunDetail>(keys.run(runId));
@@ -112,6 +130,31 @@ export function createDispatcher(client: QueryClient) {
       nextFrame(flush);
     }
   };
+
+  // Log lines that arrive during the first read of a log, until its answer is there to take them.
+  const heldLines = new Map<string, LogLine[]>();
+  const addLogLines = (taskId: string, incoming: LogLine[]) => {
+    const queryKey = keys.taskLogs(taskId);
+    if (client.getQueryData(queryKey)) {
+      client.setQueryData<LogLine[]>(queryKey, (lines) => mergeLogLines(lines, incoming));
+    } else if (isReading(queryKey)) {
+      heldLines.set(hashKey(queryKey), [...(heldLines.get(hashKey(queryKey)) ?? []), ...incoming]);
+    }
+  };
+
+  // A read is over (answered, failed, abandoned or paused): what waited for it goes on top.
+  const stopWatching = client.getQueryCache().subscribe((notice) => {
+    if (notice.type !== 'updated') return;
+    const { action, query } = notice;
+    if (query.state.fetchStatus === 'fetching' || (action.type === 'success' && action.manual)) return;
+    const [scope, id] = query.queryKey as readonly unknown[];
+    if (scope === keys.run('')[0] && typeof id === 'string') applyQueued(id);
+    const lines = heldLines.get(query.queryHash);
+    if (lines && typeof id === 'string') {
+      heldLines.delete(query.queryHash);
+      addLogLines(id, lines);
+    }
+  });
 
   const dispatch = (event: FlowEvent) => {
     // A new control-plane term: fold it in at once, then read the replica list again.
@@ -142,7 +185,7 @@ export function createDispatcher(client: QueryClient) {
     }
     // A re-run: the source's page lists its re-runs, and the lists gain a run.
     if (event.type === 'run.rerun_created') {
-      void client.invalidateQueries({ queryKey: keys.run(event.sourceRunId) });
+      readAgain(client, keys.run(event.sourceRunId));
       refetchLists();
       return;
     }
@@ -160,11 +203,9 @@ export function createDispatcher(client: QueryClient) {
         });
         updateLists((page) => applyTaskStateToList(page, event));
         if (event.state === 'DEAD' || event.previousState === 'DEAD') {
-          void client.invalidateQueries({ queryKey: keys.dlq });
+          readAgain(client, keys.dlq);
         }
-        if (event.taskId && client.getQueryData(keys.task(event.taskId))) {
-          void client.invalidateQueries({ queryKey: keys.task(event.taskId) });
-        }
+        if (event.taskId && client.getQueryState(keys.task(event.taskId))) readAgain(client, keys.task(event.taskId));
         break;
       }
       case 'task.lease_renewed':
@@ -188,9 +229,7 @@ export function createDispatcher(client: QueryClient) {
         }
         break;
       case 'task.log':
-        client.setQueryData<LogLine[]>(keys.taskLogs(event.taskId), (lines) =>
-          lines ? mergeLogLines(lines, [logLineFromEvent(event)]) : lines,
-        );
+        addLogLines(event.taskId, [logLineFromEvent(event)]);
         break;
       case 'run.state_changed':
         updateRun(event.runId, (run) => applyRunStateChanged(run, event));
@@ -203,23 +242,25 @@ export function createDispatcher(client: QueryClient) {
   const resync = (runId: string | null) => {
     flush();
     orphans.clear();
-    void client.invalidateQueries({ queryKey: keys.runsAll });
-    void client.invalidateQueries({ queryKey: keys.dlq });
-    if (runId) void client.invalidateQueries({ queryKey: keys.run(runId) });
-    void client.invalidateQueries({ queryKey: ['task'] });
-    void client.invalidateQueries({ queryKey: ['task-logs'] });
+    readAgain(client, keys.runsAll);
+    readAgain(client, keys.dlq);
+    if (runId) readAgain(client, keys.run(runId));
+    readAgain(client, ['task']);
+    readAgain(client, ['task-logs']);
     // The stream may now be on another replica, and the leader may have changed meanwhile.
-    void client.invalidateQueries({ queryKey: clusterKeys.snapshot });
+    readAgain(client, clusterKeys.snapshot);
     resyncTriggers(client);
-    void client.invalidateQueries({ queryKey: schedulingKeys.all });
+    readAgain(client, schedulingKeys.all);
   };
 
   const dispose = () => {
+    stopWatching();
     if (listRefetch) clearTimeout(listRefetch);
     for (const timer of runRefetch.values()) clearTimeout(timer);
     runRefetch.clear();
     orphans.clear();
     queued.clear();
+    heldLines.clear();
   };
 
   return { dispatch, resync, dispose };
