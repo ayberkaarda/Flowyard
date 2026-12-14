@@ -8,6 +8,7 @@ import java.time.Duration;
 import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.concurrent.Executor;
 import java.util.function.BooleanSupplier;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -50,6 +51,7 @@ public class TriggerHistoryLoop implements LeaderTask {
     private final TriggerProperties properties;
     private final TriggerMetrics metrics;
     private final TransactionTemplate tx;
+    private volatile Term term;
 
     public TriggerHistoryLoop(JdbcClient jdbc, TriggerRepository triggers, SecretBox secrets,
             TriggerProperties properties, TriggerMetrics metrics, PlatformTransactionManager transactions) {
@@ -72,20 +74,23 @@ public class TriggerHistoryLoop implements LeaderTask {
     }
 
     @Override
-    public void termStarted(Term term) {
+    public synchronized void termStarted(Term term) {
+        this.term = term;
         metrics.registerHistoryGauges();
     }
 
     @Override
-    public void termEnded(Term term) {
+    public synchronized void termEnded(Term term, Executor worker) {
+        this.term = null;
         metrics.removeHistoryGauges();
     }
 
     @Override
     public void pass(BooleanSupplier proceed) {
+        Term sampledTerm = term;
         // Counted first, so the gauge leaves "unknown" before the (possibly long) pruning, and again after re-wrapping.
         if (proceed.getAsBoolean()) {
-            metrics.secretsStale(staleCiphertexts());
+            publishStaleCount(sampledTerm, staleCiphertexts());
         }
         long pruned = prune(proceed);
         if (pruned > 0) {
@@ -95,7 +100,13 @@ public class TriggerHistoryLoop implements LeaderTask {
             rewrap(proceed);
         }
         if (proceed.getAsBoolean()) {
-            metrics.secretsStale(staleCiphertexts());
+            publishStaleCount(sampledTerm, staleCiphertexts());
+        }
+    }
+
+    private synchronized void publishStaleCount(Term sampledTerm, long count) {
+        if (sampledTerm == term) {
+            metrics.secretsStale(count);
         }
     }
 

@@ -1,6 +1,7 @@
 package dev.flowyard.api.leader;
 
 import java.time.Duration;
+import java.util.concurrent.Executor;
 import java.util.function.BooleanSupplier;
 
 /**
@@ -22,7 +23,7 @@ public interface LeaderTask {
     default void termStarted(Term term) {
     }
 
-    /** The term ended; runs on the elector thread, must not block. */
-    default void termEnded(Term term) {
+    /** Runs on the elector thread. Queue slow cleanup on the loop's worker before the next term's first pass. */
+    default void termEnded(Term term, Executor worker) {
     }
 }

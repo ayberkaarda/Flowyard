@@ -15,7 +15,6 @@ import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.core.Ordered;
 import org.springframework.jdbc.core.simple.JdbcClient;
-import org.springframework.scheduling.TaskScheduler;
 import org.springframework.transaction.support.TransactionTemplate;
 
 /** Leader election, the leader-only loops, {@code GET /cluster} and the instance header (ADR 0007). */
@@ -38,8 +37,8 @@ class LeaderConfig {
     }
 
     @Bean
-    LeaderJobs leaderJobs(TaskScheduler scheduler, ObjectProvider<LeaderTask> tasks, LoopPasses passes) {
-        return new LeaderJobs(scheduler, tasks.orderedStream().toList(), passes);
+    LeaderJobs leaderJobs(ObjectProvider<LeaderTask> tasks, LoopPasses passes) {
+        return new LeaderJobs(tasks.orderedStream().toList(), passes);
     }
 
     @Bean

@@ -209,16 +209,16 @@ class LeaderJobsIT {
             }
         };
         LoopPasses passes = new LoopPasses(new SimpleMeterRegistry());
-        LeaderJobs jobs = new LeaderJobs(new org.springframework.scheduling.concurrent.ConcurrentTaskScheduler(),
-                List.of(task), passes);
-        Term term = Fixtures.term(1);
-        jobs.runPass(task, term);
-        assertThat(units.get()).isEqualTo(3);
-        assertThat(passes.lastPassMillis("probe")).isPositive();
+        try (LeaderJobs jobs = new LeaderJobs(List.of(task), passes)) {
+            Term term = Fixtures.term(1);
+            jobs.runPass(task, term::isCurrent);
+            assertThat(units.get()).isEqualTo(3);
+            assertThat(passes.lastPassMillis("probe")).isPositive();
 
-        Fixtures.end(term);
-        units.set(0);
-        jobs.runPass(task, term);
-        assertThat(units.get()).isZero();
+            Fixtures.end(term);
+            units.set(0);
+            jobs.runPass(task, term::isCurrent);
+            assertThat(units.get()).isZero();
+        }
     }
 }

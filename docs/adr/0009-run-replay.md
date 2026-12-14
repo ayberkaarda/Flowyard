@@ -1300,8 +1300,7 @@ term ends, or whose thread is interrupted, during the wait stops there.
   later snapshot on the same connection with `xmin > N`. Staging, settling and moving are unchanged, so L1, L2, the gapless
   numbering and the pinned target that lets another replica take over hold as before.
 - *A long transaction* costs the wait once. While an older mark is still unripe, passes do not wait.
-- *Why so short.* The leader's loops share one thread (Spring's scheduler runs all fixed-delay tasks on a single one), so a
-  waiting pass holds up the lease reaper and the sweep.
+- *Why so short.* Only the sequencer waits. The 75 ms limit keeps it working through ready runs even when a writer is slow.
 - *Not chosen.* A shorter interval lowers the same constant, but costs passes and commits all the time; larger batches do not
   help, since a pass moves about 500 to 1,100 entries of the 5,000 one unit may take.
 
