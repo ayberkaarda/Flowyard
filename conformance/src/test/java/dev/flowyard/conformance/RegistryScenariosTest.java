@@ -134,7 +134,7 @@ class RegistryScenariosTest {
         try (Fleet fleet = Fleet.start(Fleet.Kind.MIXED, stack, Duration.ofSeconds(30))) {
             List<String> tasks = new ArrayList<>();
             for (int i = 0; i < 8; i++) {
-                tasks.add("{\"key\":\"s" + i + "\",\"handler\":\"sleep\",\"input\":{\"millis\":12000}}");
+                tasks.add("{\"key\":\"s" + i + "\",\"handler\":\"sleep\",\"input\":{\"millis\":16000}}");
             }
             UUID run = stack.startRun(Stack.MAPPER.readTree("{\"name\":\"c16\",\"tasks\":["
                     + String.join(",", tasks) + "]}"));
@@ -143,7 +143,8 @@ class RegistryScenariosTest {
             OffsetDateTime stoppedAt = time(busy.get(JAVA), "lastSeenAt");
             fleet.workers.forEach(WorkerProcess::stop);
 
-            awaitBoth(fleet, "live", Duration.ofSeconds(11), worker -> worker.path("runningTasks").asInt() == 4
+            // A Go session is heard from every 2 s, so this can take 11 s; the tasks run for 16 s.
+            awaitBoth(fleet, "live", Duration.ofSeconds(14), worker -> worker.path("runningTasks").asInt() == 4
                     && time(worker, "lastSeenAt").isAfter(stoppedAt.plusSeconds(7)));
             Map<String, JsonNode> ended = awaitBoth(fleet, "ended", Duration.ofSeconds(25), worker -> true);
             for (JsonNode worker : ended.values()) {
