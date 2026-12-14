@@ -857,6 +857,11 @@ never becomes a label value, or a credential could create series without limit.
 counted in a second transaction with a lock timeout of 500 ms, so a locked `task_instance` costs the counts and not the
 list. The count reads the `RUNNING` rows through a partial index.
 
+**Bounded by us, not by the worker.** A credential can register any number of instances, each with up to 1,000 handler
+names. The list therefore shows at most 100 rows per credential and 500 in all, and 50 handler names per row with their
+full number; all three limits are applied in the query, so the API never
+holds more of the registry than that.
+
 **Cleaning.** The leader loop `worker-registry` deletes, every 60 s, processes one hour after they were lost and sessions
 one hour after their last heartbeat. Registration already applied the second rule to its own credential; sessions of a
 credential that nobody registers with any more used to stay. The loop skips locked rows, so it cannot deadlock with a

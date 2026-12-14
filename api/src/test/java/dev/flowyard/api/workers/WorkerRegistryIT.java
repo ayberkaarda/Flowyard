@@ -75,6 +75,18 @@ class WorkerRegistryIT {
                 id, kind, startedAgo, seenAgo, endedAgo, replaced);
     }
 
+    /** {@code n} sessions {@code credential:0001} and up of a new credential. */
+    private void sessions(String credential, int n, int seenAgo) {
+        db.jdbc().update("INSERT INTO worker_credential (name, secret_digest) VALUES (?, decode(repeat('00', 32), "
+                + "'hex'))", credential);
+        db.jdbc().update("""
+                INSERT INTO worker_session (session_id, worker_id, credential, incarnation, kind, handlers,
+                                            concurrency, last_seen)
+                SELECT gen_random_uuid(), ? || ':' || lpad(g::text, 4, '0'), ?, gen_random_uuid(), 'go', '{echo}', 1,
+                       now() - ? * interval '1 second'
+                FROM generate_series(1, ?) g""", credential, credential, seenAgo, n);
+    }
+
     private void runningTasks(String workerId, int n) {
         db.jdbc().update("""
                 INSERT INTO task_instance (run_id, task_key, handler, state, attempt, lease_until, lease_token,
@@ -149,7 +161,7 @@ class WorkerRegistryIT {
         session("pool:again", "go", 500, 60, 60, false);
         session("pool:again", "go", 30, 1, null, false);
 
-        assertThat(states(registry.read())).containsExactly("pair live", "pool:again live", "restarted live",
+        assertThat(states(registry.read())).containsExactly("pair live", "restarted live", "pool:again live",
                 "pair lost");
     }
 
@@ -188,12 +200,10 @@ class WorkerRegistryIT {
         for (int i = 0; i < 3; i++) {
             process("live-" + i, 100, 1, null);
         }
-        db.jdbc().update("""
-                INSERT INTO worker_session (session_id, worker_id, credential, incarnation, kind, handlers,
-                                            concurrency, last_seen)
-                SELECT gen_random_uuid(), 'pool:' || lpad(g::text, 4, '0'), 'pool', gen_random_uuid(), 'go', '{echo}',
-                       1, now() - interval '1 minute'
-                FROM generate_series(1, 497) g""");
+        // 497 lost sessions of 5 credentials, none over its own limit.
+        for (int c = 0; c < 5; c++) {
+            sessions("pool" + c, c == 0 ? 97 : 100, 60);
+        }
         assertThat(registry.read()).satisfies(full -> {
             assertThat(full.workers()).hasSize(500);
             assertThat(full.truncated()).isFalse();
@@ -201,17 +211,40 @@ class WorkerRegistryIT {
 
         // Two rows too many, so the last one is not even read. It is lost and still holds a task, but it has a row: it
         // must not come back as unregistered.
-        process("zz-lost", 100, 60, null);
-        process("zy-lost", 100, 60, null);
-        runningTasks("zz-lost", 1);
+        sessions("poolz", 2, 60);
+        runningTasks("poolz:0002", 1);
         runningTasks("unknown", 1);
 
         Workers cut = registry.read();
         assertThat(cut.truncated()).isTrue();
         assertThat(cut.workers()).hasSize(500);
         assertThat(states(cut).subList(0, 5)).containsExactly("live-0 live", "live-1 live", "live-2 live",
-                "unknown unregistered", "pool:0001 lost");
-        assertThat(cut.workers()).extracting(Worker::workerId).doesNotContain("zz-lost");
+                "unknown unregistered", "pool0:0001 lost");
+        assertThat(cut.workers()).extracting(Worker::workerId).doesNotContain("poolz:0002");
+    }
+
+    @Test
+    void oneCredentialWithManyInstancesPushesNobodyOffTheList() {
+        // Ids that sort before all others.
+        sessions("aaa", 500, 1);
+        sessions("bbb", 100, 1);
+        process("java", 100, 1, null);
+        process("java-lost", 100, 60, null);
+        session("pool:live", "go", 100, 1, null, false);
+        runningTasks("old-java", 1);
+        // Registered, beyond the credential's limit and busy.
+        runningTasks("aaa:0400", 1);
+
+        Workers read = registry.read();
+
+        assertThat(read.truncated()).isTrue();
+        assertThat(read.workers().stream().filter(w -> "aaa".equals(w.credential()))).hasSize(100);
+        assertThat(read.workers().stream().filter(w -> "bbb".equals(w.credential()))).hasSize(100);
+        assertThat(states(read).get(0)).isEqualTo("java live");
+        assertThat(states(read)).hasSize(204).endsWith("pool:live live", "old-java unregistered", "java-lost lost");
+
+        db.jdbc().update("DELETE FROM worker_session WHERE worker_id > 'aaa:0100' AND credential = 'aaa'");
+        assertThat(registry.read().truncated()).as("exactly 100 rows of a credential").isFalse();
     }
 
     @Test

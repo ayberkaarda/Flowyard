@@ -297,7 +297,9 @@ answers `404`.
   same in all of them, because a task stores the id only.
 - A lost or ended process is left out once a process with the same id that started later is live (a restart), and so is
   a session that another one replaced.
-- Order: live, unregistered, lost, ended, then by `workerId`. At most 500 entries; `truncated` says that there were more.
+- Order: live, unregistered, lost, ended; in each of them workers of the database first, then by `workerId`. At most 100
+  registered entries per credential (its live ones first), so one credential with many instances does not push the other
+  workers out, and at most 500 in all. `truncated` says that there were more.
 - `503` `unavailable` when the registry cannot be read within a second. A rolled-back or older API answers `404`.
 
 ### Worker credentials
