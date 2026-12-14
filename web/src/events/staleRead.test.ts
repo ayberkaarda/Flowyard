@@ -2,9 +2,11 @@ import { QueryClient, QueryObserver, type QueryKey } from '@tanstack/react-query
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { toRunDetail, toRunSummary } from '../api/normalize';
 import { fetchAllLogs, fetchRun, keys } from '../api/queries';
+import { retryRead } from '../api/retry';
+import { READ_TIMEOUT_MS } from '../api/timeLimit';
 import { triggerKeys } from '../api/triggerQueries';
 import type { LogLine, Page, RunDetail, RunSummary } from '../api/types';
-import { createDispatcher } from './dispatch';
+import { createDispatcher, FAILED_RUN_RETRY_MS, LIST_CATCH_UP_MS } from './dispatch';
 import type { TaskStateChanged, TriggerFired } from './eventTypes';
 
 /**
@@ -157,7 +159,7 @@ describe('other reads while events arrive', () => {
     reads[0]?.answer({ items: [summary('RUNNING', { RUNNING: 1 })], page: 0, size: 50, total: 1 });
     await settle();
     expect(listed()?.state).toBe('RUNNING');
-    await vi.advanceTimersByTimeAsync(300);
+    await vi.advanceTimersByTimeAsync(LIST_CATCH_UP_MS);
     reads[1]?.answer({ items: [summary('SUCCEEDED', { SUCCEEDED: 1 })], page: 0, size: 50, total: 1 });
     await settle();
     expect(listed()?.state).toBe('SUCCEEDED');
@@ -172,12 +174,14 @@ describe('other reads while events arrive', () => {
     expect(client.getQueryData<LogLine[]>(keys.taskLogs('t'))?.map((l) => l.id)).toEqual([1, 2]);
   });
 
-  it('sends the first read of the triggers again when one fires during it', () => {
+  it('reads the triggers again after a first read that one fired during', async () => {
     watch(triggerKeys.list, async ({ signal }) => (await fetch('/triggers', { signal })).json());
     dispatcher.dispatch({
       type: 'trigger.fired', triggerId: 'x', ts: at(2), nextFireAt: null,
       firing: { id: 1, triggerId: 'x', firedAt: at(2) },
     } as TriggerFired);
+    reads[0]?.answer({ items: [] });
+    await vi.advanceTimersByTimeAsync(300);
     expect(reads).toHaveLength(2);
   });
 
@@ -185,5 +189,137 @@ describe('other reads while events arrive', () => {
     watch(keys.task('id-k'), async ({ signal }) => (await fetch('/tasks/id-k', { signal })).json());
     dispatcher.dispatch(changed('k', 'RUNNING', 'SUCCEEDED', 1, 2));
     expect(reads).toHaveLength(2);
+  });
+});
+
+describe('under a constant stream of events', () => {
+  /** Mounts a query whose reads take `ms`, and counts those sent and those answered. */
+  const watchSlow = (queryKey: QueryKey, ms: number, answer: () => unknown) => {
+    const count = { sent: 0, answered: 0 };
+    watch(queryKey, ({ signal }) => {
+      count.sent++;
+      return new Promise((resolve, reject) => {
+        const timer = setTimeout(() => {
+          count.answered++;
+          resolve(answer());
+        }, ms);
+        signal.addEventListener('abort', () => {
+          clearTimeout(timer);
+          reject(new DOMException('aborted', 'AbortError'));
+        });
+      });
+    });
+    return count;
+  };
+  const listOf = (id: string, taskCounts: Record<string, number>) => ({
+    items: [toRunSummary({ id, workflowName: 'wf', workflowVersion: 1, state: 'RUNNING', createdAt: at(0), finishedAt: null, taskCounts })],
+    page: 0, size: 50, total: 1,
+  });
+
+  it('reads the runs list a few times, seconds apart, and once more at the end', async () => {
+    let taskCounts: Record<string, number> = { READY: 5000 };
+    const count = watchSlow(keys.runs(null, 0), 50, () => listOf('r', taskCounts));
+    for (let i = 0; i < 1000; i++) {
+      dispatcher.dispatch(changed(`k${String(i)}`, 'READY', 'RUNNING', 1, 1));
+      await vi.advanceTimersByTimeAsync(10);
+    }
+    expect(count.sent).toBeGreaterThan(1);
+    expect(count.sent).toBeLessThanOrEqual(1 + Math.ceil(10_000 / LIST_CATCH_UP_MS));
+    taskCounts = { RUNNING: 5000 };
+    await vi.advanceTimersByTimeAsync(LIST_CATCH_UP_MS * 2);
+    const atRest = count.sent;
+    expect(client.getQueryData<Page<RunSummary>>(keys.runs(null, 0))?.items[0]?.taskCounts).toEqual({ RUNNING: 5000 });
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(count.sent).toBe(atRest);
+  });
+
+  it('does not read the runs list again for a run it does not show', async () => {
+    const count = watchSlow(keys.runs(null, 0), 50, () => listOf('another', { READY: 1 }));
+    dispatcher.dispatch(changed('k', 'READY', 'RUNNING', 1, 1));
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(count.sent).toBe(1);
+  });
+
+  it('lets the first load of the dead letters arrive', async () => {
+    const count = watchSlow(keys.dlq, 50, () => ({ items: [], total: 1 }));
+    for (let i = 0; i < 500; i++) {
+      dispatcher.dispatch(changed(`k${String(i)}`, 'RUNNING', 'DEAD', 3, 1));
+      await vi.advanceTimersByTimeAsync(20);
+    }
+    expect(client.getQueryData(keys.dlq)).toEqual({ items: [], total: 1 });
+    expect(count.sent - count.answered).toBeLessThanOrEqual(1);
+    expect(count.sent).toBeLessThanOrEqual(41);
+  });
+});
+
+describe('a run read that fails, with the retries of the app', () => {
+  const start = (tasks: unknown[]) => {
+    client.setQueryData(keys.run('r'), toRunDetail(runBody(tasks)));
+    unsubscribes.push(
+      new QueryObserver(client, { queryKey: keys.run('r'), queryFn: ({ signal }) => fetchRun(client, 'r', signal), staleTime: 30_000, retry: retryRead }).subscribe(() => undefined),
+    );
+  };
+
+  it('shows the waiting events, stays out of date and is read again, which closes the gap', async () => {
+    start([task('warm-up', 'RUNNING', 1, 1), task('long-sleep', 'PENDING', 0, 0)]);
+    dispatcher.resync('r');
+    dispatcher.dispatch(changed('long-sleep', 'READY', 'RUNNING', 1, 3));
+    for (const wait of [0, 1000, 2000]) {
+      await vi.advanceTimersByTimeAsync(wait);
+      expect(states()).toEqual(['warm-up RUNNING', 'long-sleep PENDING']);
+      reads.at(-1)?.fail();
+    }
+    await settle();
+    expect(reads).toHaveLength(3);
+    expect(states()).toEqual(['warm-up RUNNING', 'long-sleep RUNNING']);
+    expect(client.getQueryState(keys.run('r'))?.isInvalidated).toBe(true);
+
+    await vi.advanceTimersByTimeAsync(FAILED_RUN_RETRY_MS);
+    expect(reads).toHaveLength(4);
+    reads[3]?.answer(runBody([task('warm-up', 'SUCCEEDED', 1, 2), task('long-sleep', 'RUNNING', 1, 3)]));
+    await settle();
+    expect(states()).toEqual(['warm-up SUCCEEDED', 'long-sleep RUNNING']);
+    expect(client.getQueryState(keys.run('r'))?.isInvalidated).toBe(false);
+  });
+
+  it('gives up a read that hangs, so live updates go on', async () => {
+    start([task('warm-up', 'RUNNING', 1, 1)]);
+    dispatcher.resync('r');
+    dispatcher.dispatch(changed('warm-up', 'RUNNING', 'SUCCEEDED', 1, 2));
+    await vi.advanceTimersByTimeAsync(READ_TIMEOUT_MS - 1);
+    expect(states()).toEqual(['warm-up RUNNING']);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(states()).toEqual(['warm-up SUCCEEDED']);
+    await vi.advanceTimersByTimeAsync(FAILED_RUN_RETRY_MS);
+    expect(reads).toHaveLength(2);
+  });
+});
+
+describe('runs beyond the one on a run page', () => {
+  it('reads a run shown on another page again when its stream opens', () => {
+    watchRun();
+    dispatcher.resync(null);
+    expect(reads.map((r) => r.path)).toEqual(['/api/runs/r', '/api/runs/r']);
+  });
+
+  it('keeps the updates of a large run that wait for a frame when a read starts before it', async () => {
+    const tasks = (state: string, attempt: number, second: number) => Array.from({ length: 250 }, (_, i) => task(`k${String(i)}`, state, attempt, second));
+    client.setQueryData(keys.run('r'), toRunDetail(runBody(tasks('READY', 0, 1))));
+    watchRun();
+    dispatcher.dispatch(changed('k0', 'READY', 'RUNNING', 1, 3));
+    void client.refetchQueries({ queryKey: keys.run('r') });
+    dispatcher.dispatch(changed('k1', 'READY', 'RUNNING', 1, 3));
+    const before = states();
+    await vi.advanceTimersByTimeAsync(100);
+    expect(states()).toEqual(before);
+
+    let writes = 0;
+    unsubscribes.push(client.getQueryCache().subscribe((e) => {
+      if (e.type === 'updated' && e.action.type === 'success' && e.action.manual) writes++;
+    }));
+    reads[0]?.answer(runBody(tasks('READY', 0, 2)));
+    await settle();
+    expect(writes).toBe(1);
+    expect(client.getQueryData<RunDetail>(keys.run('r'))?.taskCounts).toEqual({ READY: 248, RUNNING: 2 });
   });
 });

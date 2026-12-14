@@ -2,7 +2,7 @@ import type { QueryClient } from '@tanstack/react-query';
 import { triggerKeys } from '../../api/triggerQueries';
 import type { Trigger, TriggerList } from '../../api/triggers';
 import type { TriggerChanged, TriggerFired } from '../../events/eventTypes';
-import { readAgain, readAgainIfReading } from '../../events/readAgain';
+import { readAgain, readAgainIfReading, readAgainLater } from '../../events/readAgain';
 import { noteArrival } from './arrivals';
 import { rememberLiveFiring } from './liveFirings';
 import { applyFired, applyFiredToList, prependFiring, removeFromList, type FiringPages } from './triggerView';
@@ -37,7 +37,7 @@ export function dispatchTriggerEvent(client: QueryClient, event: TriggerFired | 
     // The history row is built from the event alone: no refetch.
     client.setQueryData<FiringPages>(triggerKeys.firings(event.triggerId), (data) => data && prependFiring(data, event.firing));
     if (event.firing.runId && client.getQueriesData({ queryKey: triggerKeys.runsAll(event.triggerId) }).length > 0) {
-      readAgain(client, triggerKeys.runsAll(event.triggerId));
+      readAgainLater(client, triggerKeys.runsAll(event.triggerId));
     }
     return;
   }

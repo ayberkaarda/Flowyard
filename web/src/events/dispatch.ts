@@ -2,6 +2,7 @@ import { hashKey, type QueryClient, type QueryKey } from '@tanstack/react-query'
 import { chaosKeys } from '../api/chaos';
 import { clusterKeys } from '../api/cluster';
 import { keys } from '../api/queries';
+import { isRefusal } from '../api/retry';
 import { dispatchTenantChanged, schedulingKeys } from '../api/scheduling';
 import type { LogLine, Page, RunDetail, RunSummary } from '../api/types';
 import { recordRunEvent, recordStreamInjection } from '../features/chaos/journal';
@@ -9,27 +10,31 @@ import { cachedRuns, updateJournal } from '../features/chaos/journalStore';
 import { updateCluster } from '../features/cluster/clusterStore';
 import { applyLeaderChanged } from '../features/cluster/clusterView';
 import { dispatchTriggerEvent, resyncTriggers } from '../features/triggers/triggerDispatch';
-import type { FlowEvent, TaskStateChanged } from './eventTypes';
+import type { FlowEvent, RunGraphExtended, RunStateChanged, TaskStateChanged } from './eventTypes';
 import {
   applyGraphExtended,
   applyGraphExtendedToList,
-  applyLeaseRenewed,
   applyRunStateChanged,
   applyRunStateToList,
-  applyTaskStateChanged,
+  applyTaskEvents,
   applyTaskStateToList,
-  hasTask,
   logLineFromEvent,
   mergeLogLines,
+  type TaskEvent,
 } from './merge';
-import { readAgain } from './readAgain';
+import { readAgain, readAgainLater } from './readAgain';
 
 /** Runs with at least this many tasks get their live updates folded in once per animation frame. */
 export const LARGE_RUN_TASKS = 200;
 /** State changes kept per run for tasks the cache does not hold yet (children before their expansion). */
 const MAX_ORPHANS = 2000;
 
-type RunUpdate = (run: RunDetail) => RunDetail;
+/** A runs list that an event overtook during its read is read again this long after the event, not sooner. */
+export const LIST_CATCH_UP_MS = 3000;
+/** A run whose read failed is read again after this long. */
+export const FAILED_RUN_RETRY_MS = 5000;
+
+type RunEvent = TaskEvent | RunGraphExtended | RunStateChanged;
 
 const nextFrame = (fn: () => void): void => {
   if (typeof requestAnimationFrame === 'function') requestAnimationFrame(fn);
@@ -41,21 +46,47 @@ const nextFrame = (fn: () => void): void => {
  * a run the list has never seen triggers a (debounced) refetch of the list instead.
  */
 export function createDispatcher(client: QueryClient) {
+  const isReadingLists = () => client.isFetching({ queryKey: keys.runsAll }) > 0;
+
+  // Runs that changed while a list was being read: that answer may be older than the change and undo
+  // it. If a list shows one of them, the lists are read once more. The next read is overtaken as well
+  // when the stream is busy, so these reads keep their distance.
+  const overtaken = new Set<string>();
+  let catchUp: ReturnType<typeof setTimeout> | null = null;
+  const stopCatchUp = () => {
+    overtaken.clear();
+    if (catchUp) clearTimeout(catchUp);
+    catchUp = null;
+  };
+  const readLists = () => {
+    stopCatchUp();
+    void client.invalidateQueries({ queryKey: keys.runsAll });
+  };
+  const catchUpLists = () => {
+    catchUp ??= setTimeout(() => {
+      catchUp = null;
+      if (isReadingLists()) {
+        catchUpLists();
+        return;
+      }
+      const shown = client.getQueriesData<Page<RunSummary>>({ queryKey: keys.runsAll }).some(([, page]) => page?.items.some((r) => overtaken.has(r.id)));
+      if (shown) readLists();
+      else overtaken.clear();
+    }, LIST_CATCH_UP_MS);
+  };
+
   let listRefetch: ReturnType<typeof setTimeout> | null = null;
   const refetchLists = () => {
     if (listRefetch) return;
     listRefetch = setTimeout(() => {
       listRefetch = null;
-      if (client.isFetching({ queryKey: keys.runsAll }) > 0) {
-        // Wait for the read on its way rather than restart it, or a busy stream would starve a slow list.
-        refetchLists();
-        return;
-      }
-      void client.invalidateQueries({ queryKey: keys.runsAll });
+      // Wait for a read on its way rather than restart it, or a busy stream would starve a slow list.
+      if (isReadingLists()) refetchLists();
+      else readLists();
     }, 250);
   };
 
-  const updateLists = (fn: (page: Page<RunSummary>) => { page: Page<RunSummary>; known: boolean }) => {
+  const updateLists = (runId: string, fn: (page: Page<RunSummary>) => { page: Page<RunSummary>; known: boolean }) => {
     const seen = { unknown: false };
     client.setQueriesData<Page<RunSummary>>({ queryKey: keys.runsAll }, (page) => {
       if (!page) return page;
@@ -63,8 +94,11 @@ export function createDispatcher(client: QueryClient) {
       if (!result.known) seen.unknown = true;
       return result.page;
     });
-    // An answer on its way may be older than this event and would undo it.
-    if (seen.unknown || client.isFetching({ queryKey: keys.runsAll }) > 0) refetchLists();
+    if (seen.unknown) refetchLists();
+    if (isReadingLists()) {
+      overtaken.add(runId);
+      catchUpLists();
+    }
   };
 
   // A task.state_changed for a task the cached run does not hold (a snapshot read just before a
@@ -72,7 +106,7 @@ export function createDispatcher(client: QueryClient) {
   // read again once, a moment later, in case it never does.
   const orphans = new Map<string, TaskStateChanged[]>();
   const runRefetch = new Map<string, ReturnType<typeof setTimeout>>();
-  const refetchRun = (runId: string) => {
+  const refetchRun = (runId: string, delay = 300) => {
     if (runRefetch.has(runId)) return;
     runRefetch.set(
       runId,
@@ -80,7 +114,7 @@ export function createDispatcher(client: QueryClient) {
         runRefetch.delete(runId);
         orphans.delete(runId);
         void client.invalidateQueries({ queryKey: keys.run(runId) });
-      }, 300),
+      }, delay),
     );
   };
   const keepOrphan = (event: TaskStateChanged) => {
@@ -96,35 +130,65 @@ export function createDispatcher(client: QueryClient) {
   // once they would land on a state with a gap before it (the events between two streams), showing a
   // task running next to a parent that had not ended, or be undone by an answer older than they are.
   // Updates of a large run are also queued, and applied together once per frame.
-  const queued = new Map<string, RunUpdate[]>();
+  const queued = new Map<string, RunEvent[]>();
   let frameScheduled = false;
+  const applyGraph = (run: RunDetail, event: RunGraphExtended): RunDetail => {
+    const next = applyGraphExtended(run, event);
+    const waiting = orphans.get(event.runId);
+    if (!waiting) return next;
+    orphans.delete(event.runId);
+    const left: TaskStateChanged[] = [];
+    const applied = applyTaskEvents(next, waiting, (e) => left.push(e));
+    if (left.length > 0) orphans.set(event.runId, left);
+    return applied;
+  };
+  /** Folds events into a run in order; neighbouring task events go in together. */
+  const applyEvents = (run: RunDetail, events: readonly RunEvent[]): RunDetail => {
+    let next = run;
+    let batch: TaskEvent[] = [];
+    const endBatch = () => {
+      if (batch.length > 0) next = applyTaskEvents(next, batch, keepOrphan);
+      batch = [];
+    };
+    for (const event of events) {
+      if (event.type === 'task.state_changed' || event.type === 'task.lease_renewed') {
+        batch.push(event);
+        continue;
+      }
+      endBatch();
+      next = event.type === 'run.graph_extended' ? applyGraph(next, event) : applyRunStateChanged(next, event);
+    }
+    endBatch();
+    return next;
+  };
   const applyQueued = (runId: string) => {
-    const updates = queued.get(runId);
-    if (!updates) return;
+    const events = queued.get(runId);
+    if (!events) return;
     queued.delete(runId);
-    client.setQueryData<RunDetail>(keys.run(runId), (run) => run && updates.reduce((r, update) => update(r), run));
+    client.setQueryData<RunDetail>(keys.run(runId), (run) => run && applyEvents(run, events));
   };
   const flush = () => {
     frameScheduled = false;
     for (const runId of [...queued.keys()]) if (!isReading(keys.run(runId))) applyQueued(runId);
   };
-  const updateRun = (runId: string, update: RunUpdate) => {
+  const updateRun = (event: RunEvent) => {
+    const { runId } = event;
     const waiting = queued.get(runId);
     if (waiting) {
-      waiting.push(update);
+      waiting.push(event);
       return;
     }
     if (isReading(keys.run(runId))) {
-      queued.set(runId, [update]);
+      queued.set(runId, [event]);
       return;
     }
     const cached = client.getQueryData<RunDetail>(keys.run(runId));
     if (!cached) return;
     if (cached.tasks.length < LARGE_RUN_TASKS) {
-      client.setQueryData<RunDetail>(keys.run(runId), (run) => run && update(run));
+      client.setQueryData<RunDetail>(keys.run(runId), (run) => run && applyEvents(run, [event]));
       return;
     }
-    queued.set(runId, [update]);
+    queued.set(runId, [event]);
     if (!frameScheduled) {
       frameScheduled = true;
       nextFrame(flush);
@@ -148,7 +212,14 @@ export function createDispatcher(client: QueryClient) {
     const { action, query } = notice;
     if (query.state.fetchStatus === 'fetching' || (action.type === 'success' && action.manual)) return;
     const [scope, id] = query.queryKey as readonly unknown[];
-    if (scope === keys.run('')[0] && typeof id === 'string') applyQueued(id);
+    if (scope === keys.runAll[0] && typeof id === 'string') {
+      applyQueued(id);
+      if (action.type === 'error' && query.state.data !== undefined && !isRefusal(action.error)) {
+        // What is shown may have a gap, and folding events in cleared the failure: mark it, and try again.
+        void client.invalidateQueries({ queryKey: keys.run(id), exact: true, refetchType: 'none' });
+        refetchRun(id, FAILED_RUN_RETRY_MS);
+      }
+    }
     const lines = heldLines.get(query.queryHash);
     if (lines && typeof id === 'string') {
       heldLines.delete(query.queryHash);
@@ -194,35 +265,19 @@ export function createDispatcher(client: QueryClient) {
     }
     switch (event.type) {
       case 'task.state_changed': {
-        updateRun(event.runId, (run) => {
-          if (!hasTask(run, event.taskId, event.taskKey)) {
-            keepOrphan(event);
-            return run;
-          }
-          return applyTaskStateChanged(run, event);
-        });
-        updateLists((page) => applyTaskStateToList(page, event));
+        updateRun(event);
+        updateLists(event.runId, (page) => applyTaskStateToList(page, event));
         if (event.state === 'DEAD' || event.previousState === 'DEAD') {
-          readAgain(client, keys.dlq);
+          readAgainLater(client, keys.dlq);
         }
         if (event.taskId && client.getQueryState(keys.task(event.taskId))) readAgain(client, keys.task(event.taskId));
         break;
       }
       case 'task.lease_renewed':
-        updateRun(event.runId, (run) => applyLeaseRenewed(run, event));
+        updateRun(event);
         break;
       case 'run.graph_extended':
-        updateRun(event.runId, (run) => {
-          let next = applyGraphExtended(run, event);
-          const waiting = orphans.get(event.runId);
-          if (waiting) {
-            const left = waiting.filter((e) => !hasTask(next, e.taskId, e.taskKey));
-            for (const e of waiting) if (hasTask(next, e.taskId, e.taskKey)) next = applyTaskStateChanged(next, e);
-            if (left.length > 0) orphans.set(event.runId, left);
-            else orphans.delete(event.runId);
-          }
-          return next;
-        });
+        updateRun(event);
         // Counts of a listed run are read again rather than guessed (see applyGraphExtendedToList).
         if (client.getQueriesData<Page<RunSummary>>({ queryKey: keys.runsAll }).some(([, page]) => page && applyGraphExtendedToList(page, event).refetch)) {
           refetchLists();
@@ -232,8 +287,8 @@ export function createDispatcher(client: QueryClient) {
         addLogLines(event.taskId, [logLineFromEvent(event)]);
         break;
       case 'run.state_changed':
-        updateRun(event.runId, (run) => applyRunStateChanged(run, event));
-        updateLists((page) => applyRunStateToList(page, event));
+        updateRun(event);
+        updateLists(event.runId, (page) => applyRunStateToList(page, event));
         break;
     }
   };
@@ -242,9 +297,11 @@ export function createDispatcher(client: QueryClient) {
   const resync = (runId: string | null) => {
     flush();
     orphans.clear();
+    stopCatchUp();
     readAgain(client, keys.runsAll);
     readAgain(client, keys.dlq);
-    if (runId) readAgain(client, keys.run(runId));
+    // Other pages show single runs too (the dead letters, a trigger's firings).
+    readAgain(client, runId ? keys.run(runId) : keys.runAll);
     readAgain(client, ['task']);
     readAgain(client, ['task-logs']);
     // The stream may now be on another replica, and the leader may have changed meanwhile.
@@ -255,6 +312,7 @@ export function createDispatcher(client: QueryClient) {
 
   const dispose = () => {
     stopWatching();
+    stopCatchUp();
     if (listRefetch) clearTimeout(listRefetch);
     for (const timer of runRefetch.values()) clearTimeout(timer);
     runRefetch.clear();
