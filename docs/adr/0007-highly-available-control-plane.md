@@ -552,5 +552,9 @@ Measured handover times (database clock at the failure against `acquired_at` of 
 
 Each `LeaderTask` runs on its own `leader-<loopName>` thread. It keeps that thread across terms, so a pass and
 its cleanup finish before the next pass starts. The delay is measured from the end of each pass.
-The eight loops together can use seven API pool connections at once. The history sequencer uses a dedicated
-connection outside the pool. Allow room in the pool for requests and other database work.
+
+- *Connections.* Each loop can hold one connection of the API's pool while it works, so most of the pool's 10 can be in use for a
+  moment when all loops run at once. Only the history sequencer has a connection of its own. No loop takes a second one inside
+  a transaction, so the loops cannot block one another through the pool. The pool was not enlarged: with eight workers the
+  connections already come near PostgreSQL's default of 100.
+- *Shutdown.* The API waits up to 5 s for passes that are still running before the pool closes.

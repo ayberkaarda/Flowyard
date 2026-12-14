@@ -1,14 +1,19 @@
 package dev.flowyard.api.leader;
 
+import static java.util.concurrent.TimeUnit.MILLISECONDS;
 import static java.util.concurrent.TimeUnit.SECONDS;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import dev.flowyard.api.leader.LeaderListener.LossReason;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import java.time.Duration;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executor;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.BooleanSupplier;
@@ -110,6 +115,55 @@ class LeaderJobsTest {
     }
 
     @Test
+    void theCleanupOfATermRunsBetweenItsLastPassAndTheFirstOfTheNext() throws Exception {
+        var release = new CountDownLatch(1);
+        var entered = new CountDownLatch(1);
+        var done = new CountDownLatch(1);
+        var steps = new CopyOnWriteArrayList<String>();
+        LeaderTask task = new LeaderTask() {
+            @Override
+            public String loopName() {
+                return "cleanup";
+            }
+
+            @Override
+            public Duration interval() {
+                return LONG_DELAY;
+            }
+
+            @Override
+            public void pass(BooleanSupplier proceed) {
+                if (entered.getCount() > 0) {
+                    entered.countDown();
+                    awaitRelease(release);
+                    steps.add("old pass, proceed " + proceed.getAsBoolean());
+                } else {
+                    steps.add("new pass, proceed " + proceed.getAsBoolean());
+                    done.countDown();
+                }
+            }
+
+            @Override
+            public void termEnded(Term term, Executor worker) {
+                worker.execute(() -> steps.add("cleanup"));
+            }
+        };
+        try (LeaderJobs jobs = jobs(task)) {
+            Term old = Term.constant("one");
+            jobs.onAcquired(old);
+            assertThat(entered.await(5, SECONDS)).isTrue();
+            jobs.onLost(old, LossReason.CONNECTION);
+            jobs.onAcquired(Term.constant("one"));
+            release.countDown();
+            assertThat(done.await(5, SECONDS)).isTrue();
+            // The old term object never ended by its clock: the loss alone refuses the old pass.
+            assertThat(steps).containsExactly("old pass, proceed false", "cleanup", "new pass, proceed true");
+        } finally {
+            release.countDown();
+        }
+    }
+
+    @Test
     void aFailureStillAllowsTheNextPass() throws Exception {
         var attempts = new AtomicInteger();
         var retried = new CountDownLatch(1);
@@ -126,7 +180,7 @@ class LeaderJobsTest {
     }
 
     @Test
-    void closingTheContextLetsThePassFinishAndStopsItsWorker() throws Exception {
+    void closingTheContextWaitsForThePassAndStopsItsWorker() throws Exception {
         var release = new CountDownLatch(1);
         var entered = new CompletableFuture<Thread>();
         var finished = new AtomicBoolean();
@@ -143,10 +197,12 @@ class LeaderJobsTest {
             context.getBean(LeaderJobs.class).onAcquired(Term.constant("one"));
             Thread worker = entered.get(5, SECONDS);
             assertThat(worker.isDaemon()).isTrue();
-            context.close();
+            var closing = CompletableFuture.runAsync(context::close);
+            assertThatThrownBy(() -> closing.get(200, MILLISECONDS)).isInstanceOf(TimeoutException.class);
             release.countDown();
-            assertThat(worker.join(Duration.ofSeconds(5))).isTrue();
+            closing.get(5, SECONDS);
             assertThat(finished).isTrue();
+            assertThat(worker.join(Duration.ofSeconds(5))).isTrue();
             assertThat(passes.get()).isEqualTo(1);
         } finally {
             release.countDown();

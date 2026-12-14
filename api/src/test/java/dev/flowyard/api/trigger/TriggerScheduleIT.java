@@ -360,7 +360,7 @@ class TriggerScheduleIT {
 
     /** A trigger backlog carries over once a pass spends its budget. */
     @Test
-    void aPassYieldsAfterItsBudgetAndOtherLeaderLoopsKeepRunning() throws Exception {
+    void aPassEndsAfterItsBudget() throws Exception {
         String wf = a.workflow("wf");
         Instant slot = a.dbNow().minusSeconds(5);
         for (int i = 0; i < 400; i++) {
@@ -379,34 +379,8 @@ class TriggerScheduleIT {
         Duration took = Duration.ofNanos(System.nanoTime() - start);
         assertThat(took).isLessThan(Duration.ofMillis(2_000));
         assertThat(written).isPositive().isLessThan(400);
-
-        // The other loop gets passes while triggers stay due.
-        AtomicInteger otherPasses = new AtomicInteger();
-        dev.flowyard.api.leader.LeaderTask reaper = new dev.flowyard.api.leader.LeaderTask() {
-            @Override
-            public String loopName() {
-                return "reaper";
-            }
-
-            @Override
-            public Duration interval() {
-                return Duration.ofMillis(100);
-            }
-
-            @Override
-            public void pass(java.util.function.BooleanSupplier proceed) {
-                otherPasses.incrementAndGet();
-            }
-        };
-        Term term = Fixtures.term(9);
-        try (var jobs = new LeaderJobs(List.of(budgeted, reaper), new LoopPasses(new SimpleMeterRegistry()))) {
-            jobs.onAcquired(term);
-            TestDatabases.await("the other loop to pass twice", Duration.ofSeconds(4), () -> otherPasses.get() >= 2);
-            assertThat(db.jdbc().queryForObject("SELECT count(*) FROM trigger_def WHERE next_fire_at <= now()",
-                    Long.class)).as("triggers still due").isPositive();
-        } finally {
-            Fixtures.end(term);
-        }
+        assertThat(db.jdbc().queryForObject("SELECT count(*) FROM trigger_def WHERE next_fire_at <= now()",
+                Long.class)).as("triggers still due").isPositive();
     }
 
     /** 100 triggers whose units keep failing do not starve a healthy one behind them. */

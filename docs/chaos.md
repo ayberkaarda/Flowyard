@@ -88,7 +88,8 @@ when the stalling replica dies), and `busySlots` is `null` (counting them would 
 `chaos_worker`, which the stall does not lock).
 
 A stall also blocks the API's own requests that touch `task_instance` (run and task reads, run creation, cancel),
-each holding a pooled connection while it waits. Under traffic the API's pool (10 connections) can be used up, and
+each holding a pooled connection while it waits. So do the leader's loops that read it (reaper, sweep, gauges, sampler, and
+triggers or pruning when due): each runs on its own thread, so they take four to six connections at once. Under traffic the API's pool (10 connections) can be used up, and
 then unrelated routes, including `/workflows` and health, wait too, for at most the stall's length. This is bounded
 and recovers when the lock is released; it is part of what a stall demonstrates. (A short `statement_timeout` for
 read routes would turn the wait into errors instead; it is not worth it for a demo feature.)

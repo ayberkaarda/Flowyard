@@ -1,5 +1,6 @@
 package dev.flowyard.api.leader;
 
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -21,6 +22,9 @@ public class LeaderJobs implements LeaderListener, AutoCloseable {
 
     private static final Logger log = LoggerFactory.getLogger(LeaderJobs.class);
 
+    /** How long {@link #close} waits for the passes that are still running, all loops together. */
+    static final Duration CLOSE_WAIT = Duration.ofSeconds(5);
+
     // Keep the same worker across terms so a new pass waits for the old one to finish.
     private final Map<LeaderTask, ScheduledThreadPoolExecutor> workers = new LinkedHashMap<>();
     private final LoopPasses passes;
@@ -34,6 +38,8 @@ public class LeaderJobs implements LeaderListener, AutoCloseable {
             var worker = new ScheduledThreadPoolExecutor(1,
                     Thread.ofPlatform().daemon().name("leader-" + task.loopName()).factory());
             worker.setRemoveOnCancelPolicy(true);
+            // A thread that cannot be created stops the start of the API, not the elector in the middle of a term.
+            worker.prestartCoreThread();
             workers.put(task, worker);
         }
     }
@@ -75,13 +81,29 @@ public class LeaderJobs implements LeaderListener, AutoCloseable {
         workers.forEach((task, worker) -> task.termEnded(ended, worker));
     }
 
+    /**
+     * Ends the term and waits a moment for the passes under way: the connection pool closes after this, and would abort
+     * their transactions (harmless, as every unit can be repeated, but noisy).
+     */
     @Override
-    public synchronized void close() {
-        closed = true;
+    public void close() {
+        synchronized (this) {
+            closed = true;
+            try {
+                endScheduledTerm();
+            } finally {
+                workers.values().forEach(ScheduledThreadPoolExecutor::shutdown);
+            }
+        }
+        long deadline = System.nanoTime() + CLOSE_WAIT.toNanos();
         try {
-            endScheduledTerm();
-        } finally {
-            workers.values().forEach(ScheduledThreadPoolExecutor::shutdown);
+            for (Map.Entry<LeaderTask, ScheduledThreadPoolExecutor> e : workers.entrySet()) {
+                if (!e.getValue().awaitTermination(deadline - System.nanoTime(), TimeUnit.NANOSECONDS)) {
+                    log.warn("Leader loop {} is still in a pass; not waiting any longer", e.getKey().loopName());
+                }
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
         }
     }
 

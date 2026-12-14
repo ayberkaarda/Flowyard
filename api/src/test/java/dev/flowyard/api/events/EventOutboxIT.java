@@ -39,7 +39,6 @@ import org.junit.jupiter.api.Timeout;
 import org.springframework.boot.autoconfigure.jdbc.JdbcConnectionDetails;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.datasource.DriverManagerDataSource;
-import org.springframework.scheduling.concurrent.ThreadPoolTaskScheduler;
 import org.testcontainers.containers.PostgreSQLContainer;
 
 /**
@@ -737,8 +736,8 @@ class EventOutboxIT {
     }
 
     /**
-     * The cleaner runs on its own thread, so a pass held up by a large backlog cannot delay the scheduler that runs
-     * the lease reaper and the sweep: while a pass is blocked, other scheduled work goes on.
+     * The cleaner runs on its own thread, so a pass held up by a large backlog cannot delay the lease reaper, the sweep
+     * or any other work.
      */
     @Test
     void cleanerRunsOnItsOwnThread() throws Exception {
@@ -763,21 +762,13 @@ class EventOutboxIT {
                 return 0;
             }
         };
-        ThreadPoolTaskScheduler shared = new ThreadPoolTaskScheduler();
-        shared.setPoolSize(1);
-        shared.initialize();
         try {
             blocking.start();
             assertThat(entered.await(10, TimeUnit.SECONDS)).isTrue();
             assertThat(passThread.get()).isEqualTo(OutboxCleaner.THREAD_NAME);
-            CountDownLatch reaperTick = new CountDownLatch(1);
-            shared.schedule(reaperTick::countDown, java.time.Instant.now());
-            assertThat(reaperTick.await(2, TimeUnit.SECONDS)).as("shared scheduler tick while a pass is blocked")
-                    .isTrue();
         } finally {
             release.countDown();
             blocking.stop();
-            shared.shutdown();
         }
         assertThat(blocking.isRunning()).isFalse();
     }
