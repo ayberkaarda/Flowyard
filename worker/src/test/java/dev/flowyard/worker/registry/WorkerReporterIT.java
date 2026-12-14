@@ -243,6 +243,8 @@ class WorkerReporterIT {
         List<String> args = new ArrayList<>(List.of("--spring.datasource.url=" + POSTGRES.getJdbcUrl(),
                 "--spring.datasource.username=" + POSTGRES.getUsername(),
                 "--spring.datasource.password=" + POSTGRES.getPassword(), "--server.port=0",
+                // Only the tests have Flyway on the classpath; a worker never migrates.
+                "--spring.flyway.enabled=false",
                 "--flowyard.management.port=-1", "--flowyard.worker.id=" + workerId,
                 "--flowyard.worker.concurrency=2", "--flowyard.worker.poll-interval=20ms",
                 "--flowyard.worker.max-poll-interval=50ms", "--flowyard.worker.report-interval=200ms"));
