@@ -180,7 +180,7 @@ func TestABatchThatMayBeStoredIsNeverSentWithoutItsNumber(t *testing.T) {
 		return nil, nil
 	}))
 	waitFor(t, completed(api))
-	want := []logCall{{"t", 1, "a"}, {"t", 1, "a"}, {"t", 0, "b"}}
+	want := []logCall{{"t", 1, "a"}, {"t", 1, "a"}, {"t", 2, "b"}}
 	if s := api.snapshot(); !slices.Equal(s.logCalls, want) {
 		t.Fatalf("calls %v, want %v", s.logCalls, want)
 	}
@@ -192,7 +192,7 @@ func TestAHangingFlushDoesNotDelayTheGiveUp(t *testing.T) {
 	api.heartbeat = func([]client.Lease) (*client.Heartbeat, error) {
 		return nil, &client.Problem{Status: 503, Code: "UNAVAILABLE"}
 	}
-	api.onLogs = func(ctx context.Context, _ logCall) error { <-ctx.Done(); return ctx.Err() }
+	api.onLogs = hanging
 	stopped := make(chan time.Duration, 1)
 	started(t, talker(api, func(ctx context.Context, c *handler.Context) (json.RawMessage, error) {
 		begin := time.Now()
@@ -251,6 +251,189 @@ func TestAHandlerIsNotHeldUpByTheLinesItLogs(t *testing.T) {
 	}
 	if carried := 250 - lineCount(s.logCalls); carried > 100 {
 		t.Fatalf("the outcome carried %d lines, more than one call may", carried)
+	}
+}
+
+func rateLimited(context.Context, logCall) error {
+	return &client.Problem{Status: 429, Code: "RATE_LIMITED"}
+}
+
+func hanging(ctx context.Context, _ logCall) error {
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+func TestLogLinesNeverHoldAnOutcomePastTheAttemptsDeadline(t *testing.T) {
+	for name, onLogs := range map[string]func(context.Context, logCall) error{
+		"rate limited": rateLimited, "hanging": hanging} {
+		t.Run(name, func(t *testing.T) {
+			api := talkingAPI("log-seq")
+			api.onLogs = onLogs
+			api.tasks[0].TimeoutRemainingMillis = 1500
+			begin := time.Now()
+			started(t, talker(api, func(_ context.Context, c *handler.Context) (json.RawMessage, error) {
+				for i := range 250 {
+					c.Log("INFO", fmt.Sprint(i))
+				}
+				time.Sleep(900 * time.Millisecond)
+				return nil, nil
+			}))
+			waitFor(t, completed(api))
+			if d := time.Since(begin); d > 1500*time.Millisecond {
+				t.Fatalf("the success was sent after %s, the attempt ends after 1.5s", d)
+			}
+			// The newest lines go with the outcome.
+			if logs := api.snapshot().logs; len(logs) != 100 || logs[len(logs)-1] != "249" {
+				t.Fatalf("logs %v", logs)
+			}
+		})
+	}
+}
+
+func TestLogLinesHoldAFinishedTaskUpForAShortWhileOnly(t *testing.T) {
+	for name, onLogs := range map[string]func(context.Context, logCall) error{
+		"rate limited": rateLimited, "hanging": hanging} {
+		t.Run(name, func(t *testing.T) {
+			api := talkingAPI("log-seq")
+			api.onLogs = onLogs
+			var ended atomic.Int64
+			started(t, talker(api, func(_ context.Context, c *handler.Context) (json.RawMessage, error) {
+				for i := range 450 {
+					c.Log("INFO", fmt.Sprint(i))
+				}
+				say(api, c, "last", 1)
+				ended.Store(time.Now().UnixNano())
+				return nil, nil
+			}))
+			waitFor(t, completed(api))
+			if d := time.Since(time.Unix(0, ended.Load())); d > 1500*time.Millisecond {
+				t.Fatalf("the success was sent %s after the handler had returned", d)
+			}
+		})
+	}
+}
+
+// logOf is the log of the task t while it runs.
+func logOf(r *Runner) *taskLog {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.held["t"].log
+}
+
+func TestAHandlerThatIgnoresItsCancelledContextDoesNotFillTheBuffer(t *testing.T) {
+	api := talkingAPI("log-seq")
+	api.heartbeat = func(leases []client.Lease) (*client.Heartbeat, error) {
+		out := &client.Heartbeat{}
+		for _, l := range leases {
+			out.Leases = append(out.Leases, client.LeaseResult{TaskID: l.TaskID, Result: "lost"})
+		}
+		return out, nil
+	}
+	kept := make(chan int, 1)
+	r := newRunner(api, 5*time.Second)
+	r.handlers["talk"] = func(ctx context.Context, c *handler.Context) (json.RawMessage, error) {
+		<-ctx.Done()
+		time.Sleep(100 * time.Millisecond)
+		for range 5000 {
+			c.Log("INFO", "still here")
+		}
+		kept <- logOf(r).buffered()
+		return nil, nil
+	}
+	started(t, r)
+	if n := <-kept; n != 0 {
+		t.Fatalf("%d lines of a lost task are kept", n)
+	}
+}
+
+func TestTheBufferIsBoundedAndTheLinesItDoesNotTakeAreReported(t *testing.T) {
+	api := talkingAPI("log-seq")
+	api.onLogs = hanging
+	kept := make(chan int, 1)
+	r := newRunner(api, 5*time.Second)
+	var out lockedBuffer
+	r.log = slog.New(slog.NewTextHandler(&out, nil))
+	r.handlers["talk"] = func(_ context.Context, c *handler.Context) (json.RawMessage, error) {
+		for i := range maxBuffered + 5000 {
+			c.Log("INFO", fmt.Sprint(i))
+		}
+		kept <- logOf(r).buffered()
+		return nil, nil
+	}
+	started(t, r)
+	if n := <-kept; n > maxBuffered {
+		t.Fatalf("%d lines are kept", n)
+	}
+	waitFor(t, completed(api))
+	if !strings.Contains(out.String(), errBufferFull.Error()) {
+		t.Fatalf("the lost lines are not reported: %s", out.String())
+	}
+}
+
+func TestAUsedUpBudgetEndsTheSending(t *testing.T) {
+	api := talkingAPI("log-seq")
+	api.logsResult = "budget_exhausted"
+	started(t, talker(api, func(_ context.Context, c *handler.Context) (json.RawMessage, error) {
+		say(api, c, "a", 1)
+		time.Sleep(50 * time.Millisecond)
+		for range 200 {
+			c.Log("INFO", "b")
+		}
+		time.Sleep(300 * time.Millisecond)
+		return nil, nil
+	}))
+	waitFor(t, completed(api))
+	if s := api.snapshot(); len(s.logCalls) != 1 || len(s.logs) != 1 {
+		t.Fatalf("%d calls, %d lines after the budget was used up", len(s.logCalls), len(s.logs))
+	}
+}
+
+func TestAShutdownStoresTheLinesBeforeTheTaskIsHandedBack(t *testing.T) {
+	api := talkingAPI("log-seq")
+	inFlight := make(chan struct{})
+	api.onLogs = func(ctx context.Context, call logCall) error {
+		if call.lines != "a" {
+			return nil
+		}
+		close(inFlight)
+		select {
+		case <-time.After(400 * time.Millisecond):
+		case <-ctx.Done():
+		}
+		return ctx.Err()
+	}
+	r := talker(api, func(ctx context.Context, c *handler.Context) (json.RawMessage, error) {
+		c.Log("INFO", "a")
+		<-inFlight
+		c.Log("INFO", "b")
+		<-ctx.Done()
+		return nil, ctx.Err()
+	})
+	r.settings.ShutdownGrace = 50 * time.Millisecond
+	runFor(r, 200*time.Millisecond)
+	s := api.snapshot()
+	if !slices.Equal(s.releases, []string{"t/shutdown"}) || strings.Join(s.storedAtRelease, "") != "ab" {
+		t.Fatalf("releases %v with the lines %v", s.releases, s.storedAtRelease)
+	}
+}
+
+func TestABadLineDoesNotSwitchTheNumbersOff(t *testing.T) {
+	api := talkingAPI("log-seq")
+	api.onLogs = func(_ context.Context, call logCall) error {
+		if call.lines == "bad" {
+			return &client.Problem{Status: 400, Code: "INVALID_REQUEST", Detail: "unknown level"}
+		}
+		return nil
+	}
+	started(t, talker(api, func(_ context.Context, c *handler.Context) (json.RawMessage, error) {
+		say(api, c, "bad", 2)
+		say(api, c, "good", 3)
+		return nil, nil
+	}))
+	waitFor(t, completed(api))
+	want := []logCall{{"t", 1, "bad"}, {"t", 0, "bad"}, {"t", 2, "good"}}
+	if s := api.snapshot(); !slices.Equal(s.logCalls, want) {
+		t.Fatalf("calls %v, want %v", s.logCalls, want)
 	}
 }
 

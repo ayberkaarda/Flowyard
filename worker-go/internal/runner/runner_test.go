@@ -31,6 +31,10 @@ type fakeAPI struct {
 	session     *client.Session
 	onLogs      func(ctx context.Context, call logCall) error
 	logCalls    []logCall
+	// logsResult is the result of every call of /logs ("" is written).
+	logsResult string
+	// storedAtRelease are the lines the API had when a task was handed back.
+	storedAtRelease []string
 }
 
 // logCall is one call of /logs as the API saw it.
@@ -110,6 +114,9 @@ func (f *fakeAPI) Logs(ctx context.Context, t *client.Task, seq int, lines []cli
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.logs = append(f.logs, messages...)
+	if f.logsResult != "" {
+		return &client.Result{Result: f.logsResult}, nil
+	}
 	return &client.Result{Result: "written"}, nil
 }
 func (f *fakeAPI) Complete(_ context.Context, t *client.Task, output json.RawMessage, lines []client.LogLine) (*client.Result, error) {
@@ -131,6 +138,7 @@ func (f *fakeAPI) Release(_ context.Context, t *client.Task, reason string) (*cl
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.releases = append(f.releases, t.TaskID+"/"+reason)
+	f.storedAtRelease = append([]string(nil), f.logs...)
 	return &client.Result{Result: "released"}, nil
 }
 
@@ -139,8 +147,9 @@ func (f *fakeAPI) snapshot() fakeAPI {
 	defer f.mu.Unlock()
 	return fakeAPI{completes: append([]string(nil), f.completes...), fails: append([]string(nil), f.fails...),
 		releases: append([]string(nil), f.releases...), logs: append([]string(nil), f.logs...),
-		logCalls: append([]logCall(nil), f.logCalls...),
-		claims:   append([]claimCall(nil), f.claims...), ended: f.ended}
+		logCalls:        append([]logCall(nil), f.logCalls...),
+		storedAtRelease: append([]string(nil), f.storedAtRelease...),
+		claims:          append([]claimCall(nil), f.claims...), ended: f.ended}
 }
 
 func task(id, h, input string, leaseMs, timeoutMs int64) client.Task {
